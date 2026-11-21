@@ -33,7 +33,7 @@ public sealed class RapidOcrOnnxEngine : IOcrInferenceEngine, IDisposable
         }
     }
 
-    public bool IsAvailable => _modelsExist;
+    public bool IsAvailable => CheckModelsExist(_modelDir);
 
     public string EngineName => "RapidOcrOnnxEngine";
 
