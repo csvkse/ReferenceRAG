@@ -1151,6 +1151,11 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const rechunkingDocId = ref(null);
         const ocrDocId = ref(null);
+        const isOcrSupportedDoc = (sourceKey) => {
+            if (!sourceKey) return false;
+            const lower = sourceKey.toLowerCase();
+            return lower.endsWith('.pdf') || lower.endsWith('.png') || lower.endsWith('.jpg') || lower.endsWith('.jpeg') || lower.endsWith('.webp') || lower.endsWith('.bmp');
+        };
         const handleOcrDoc = (doc) => {
             dialog.info({
                 title: '确认启动端侧 OCR 识别',
@@ -1363,7 +1368,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
             router, message, dialog, loading, knowledgeBases, connectorsMap, embeddingSpecs, localSpecs, onlineSpecs, goToModelManagement, resetCreateForm,
             rechunkingDocId, handleRechunkDoc,
-            ocrDocId, handleOcrDoc,
+            ocrDocId, handleOcrDoc, isOcrSupportedDoc,
             bindingModeOptions, specById, kbModelLabel, kbModelHint, defaultTemplateModelLabel,
             chunkingSpecLabel, chunkingSpecHint, currentGlobalModel, loadCurrentGlobalModel,
             showCreateModal, creating, fetchingModels, probingDimension, remoteModelOptions, createForm,
@@ -2054,7 +2059,7 @@ component.template = `
                             <n-button size="small" secondary type="primary" @click="filterChunksByDoc(doc)">
                               查看切片
                             </n-button>
-                            <n-button v-if="doc.sourceKey && doc.sourceKey.toLowerCase().endsWith('.pdf')" size="small" quaternary type="info" :loading="ocrDocId === doc.id" @click="handleOcrDoc(doc)">
+                            <n-button v-if="doc.sourceKey && isOcrSupportedDoc(doc.sourceKey)" size="small" quaternary type="info" :loading="ocrDocId === doc.id" @click="handleOcrDoc(doc)">
                               OCR识别
                             </n-button>
                             <n-button size="small" quaternary type="warning" :loading="rechunkingDocId === doc.id" @click="handleRechunkDoc(doc)">

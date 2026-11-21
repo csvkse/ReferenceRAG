@@ -107,7 +107,19 @@ export const settingsApi = {
     previewChatPerformance: (data) => api.post('/Settings/chat-performance/preview', data),
     testSystemOne: (data) => api.post('/Settings/test-systemone', data),
     testProxy: (data) => api.post('/Settings/test-proxy', data),
-    testCognitiveBackend: (data) => api.post('/Settings/test-cognitive-backend', data)
+    testCognitiveBackend: (data) => api.post('/Settings/test-cognitive-backend', data),
+    getComponentConfig: (key) => api.get(`/Settings/components/${encodeURIComponent(key)}`),
+    saveComponentConfig: (key, config) => api.put(`/Settings/components/${encodeURIComponent(key)}`, config),
+    resetComponentConfig: (key) => api.delete(`/Settings/components/${encodeURIComponent(key)}`),
+    listComponentConfigs: () => api.get('/Settings/components')
+};
+// OCR 多模态视觉感知
+export const ocrApi = {
+    recognize: (data) => api.post('/ocr/recognize', data),
+    getStatus: () => api.get('/ocr/status'),
+    getPackages: () => api.get('/ocr/packages'),
+    downloadPackage: (packageId) => api.post(`/ocr/packages/${encodeURIComponent(packageId)}/download`),
+    getPackageProgress: (packageId) => api.get(`/ocr/packages/${encodeURIComponent(packageId)}/progress`)
 };
 // Performance
 export const performanceApi = {

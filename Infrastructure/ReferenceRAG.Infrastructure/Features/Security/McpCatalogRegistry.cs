@@ -174,7 +174,12 @@ public static class McpCatalogRegistry
                     "Read", "files",
                     WhenToUse: "知道文件名或扩展名模式（如 *.md、*architecture*.cs），只要路径列表时使用。",
                     UseInstead: "要在文件内容里搜关键词用 search_file_content；要看目录层级用 get_file_tree。",
-                    Limits: "maxResults 默认 100、上限 500（超出按 500，响应回显生效值）。")
+                    Limits: "maxResults 默认 100、上限 500（超出按 500，响应回显生效值）。"),
+                new("OcrRecognizeImage", "对图像或文档图片执行本地 OCR 文字检测与识别，返回包含边界框和置信度的识别文本行。",
+                    "Read", "files",
+                    WhenToUse: "需要从截图、扫描图片或包含文字的图像文件中提取文字信息时使用。",
+                    UseInstead: "纯文本文件通读请用 read_note_content；Markdown 大纲请用 get_note_outline。",
+                    Limits: "支持 PNG、JPEG、WEBP、BMP 格式 base64 字符串；受 OCR 并发排队与超时门禁保护。")
             },
             ModuleCode: "files",
             SupportsApi: true,

@@ -2,6 +2,8 @@ using ReferenceRAG.Core.Features.ModelManagement.Services;
 using System.Text.Json;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
+using ReferenceRAG.Core.Features.Configuration;
+using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -853,6 +855,74 @@ public class SettingsController : ControllerBase
                 durationMs = sw.ElapsedMilliseconds
             });
         }
+    }
+
+    /// <summary>
+    /// 列出所有组件的自定配置（组件级配置下沉）
+    /// </summary>
+    [HttpGet("components")]
+    public async Task<ActionResult<IReadOnlyDictionary<string, string>>> ListComponentConfigs(
+        [FromServices] IComponentConfigHub configHub,
+        CancellationToken ct = default)
+    {
+        var configs = await configHub.ListRawConfigsAsync(ct);
+        return Ok(configs);
+    }
+
+    /// <summary>
+    /// 获取指定组件的配置（以强类型或动态 JSON 返回）
+    /// </summary>
+    [HttpGet("components/{key}")]
+    public async Task<ActionResult> GetComponentConfig(
+        string key,
+        [FromServices] IComponentConfigHub configHub,
+        CancellationToken ct = default)
+    {
+        if (string.Equals(key, "ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            var ocrOpts = await configHub.GetOptionsAsync<OcrExecutionOptions>("ocr", ct);
+            return Ok(ocrOpts);
+        }
+        if (string.Equals(key, "extractor.pdf", StringComparison.OrdinalIgnoreCase))
+        {
+            var pdfOpts = await configHub.GetOptionsAsync<PdfExtractorOptions>("extractor.pdf", ct);
+            return Ok(pdfOpts);
+        }
+
+        var raw = await configHub.GetRawJsonAsync(key, ct);
+        if (string.IsNullOrEmpty(raw))
+        {
+            return NotFound(new { error = $"组件配置不存在: {key}" });
+        }
+        return Content(raw, "application/json");
+    }
+
+    /// <summary>
+    /// 保存或更新指定组件的配置
+    /// </summary>
+    [HttpPut("components/{key}")]
+    public async Task<ActionResult> SaveComponentConfig(
+        string key,
+        [FromBody] JsonElement body,
+        [FromServices] IComponentConfigHub configHub,
+        CancellationToken ct = default)
+    {
+        string json = body.GetRawText();
+        await configHub.SaveRawJsonAsync(key, json, ct);
+        return Ok(new { message = $"组件配置已保存: {key}", componentKey = key });
+    }
+
+    /// <summary>
+    /// 重置指定组件配置至默认值
+    /// </summary>
+    [HttpDelete("components/{key}")]
+    public async Task<ActionResult> ResetComponentConfig(
+        string key,
+        [FromServices] IComponentConfigHub configHub,
+        CancellationToken ct = default)
+    {
+        var removed = await configHub.ResetToDefaultAsync(key, ct);
+        return Ok(new { message = $"组件配置已重置: {key}", removed });
     }
 }
 

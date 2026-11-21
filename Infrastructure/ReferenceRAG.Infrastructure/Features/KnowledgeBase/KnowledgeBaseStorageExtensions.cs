@@ -1,5 +1,6 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.Configuration;
 using ReferenceRAG.Core.Features.DocumentExtraction;
 using ReferenceRAG.Core.Features.KnowledgeBase.Profiles;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
@@ -67,6 +68,7 @@ public static class KnowledgeBaseStorageExtensions
             return new ModelRouter(scheduler, loggerFactory, logger);
         });
 
+        services.AddSingleton<IComponentConfigHub, ComponentConfigHub>();
         services.AddSingleton<ISearchFusionStrategy, RrfSearchFusionStrategy>();
         services.AddSingleton<IContentProfileRegistry, ContentProfileRegistry>();
         services.AddDocumentExtractionServices();

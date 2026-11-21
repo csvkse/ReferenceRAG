@@ -760,17 +760,6 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
 
     public async Task<bool> CancelJobAsync(string jobId, CancellationToken ct = default)
     {
-        bool hasRunningWorker = false;
-        if (_coordinator.TryGetCts(jobId, out var cts) && cts != null)
-        {
-            hasRunningWorker = true;
-            try
-            {
-                cts.Cancel();
-            }
-            catch (ObjectDisposedException) { }
-        }
-
         var job = await _catalog.GetJobAsync(jobId, ct);
         if (job == null) return false;
 
@@ -780,12 +769,20 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             return true;
         }
 
+        bool hasRunningWorker = _coordinator.TryGetCts(jobId, out var cts) && cts != null;
+
         if (hasRunningWorker)
         {
             var smLogger = _loggerFactory?.CreateLogger<JobStateMachine>();
             var sm = new JobStateMachine(job, _catalog, smLogger,
                 changed: j => BroadcastReindexJobAsync(j, CancellationToken.None));
             await sm.RequestCancelAsync(CancellationToken.None);
+
+            try
+            {
+                cts!.Cancel();
+            }
+            catch (ObjectDisposedException) { }
         }
         else
         {

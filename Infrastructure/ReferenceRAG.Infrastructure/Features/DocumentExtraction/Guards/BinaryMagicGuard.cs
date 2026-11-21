@@ -9,6 +9,10 @@ namespace ReferenceRAG.Core.Features.DocumentExtraction.Guards;
 public static class BinaryMagicGuard
 {
     private static readonly byte[] PdfMagic = "%PDF-"u8.ToArray();
+    private static readonly byte[] PngMagic = [0x89, 0x50, 0x4E, 0x47];
+    private static readonly byte[] JpegMagic = [0xFF, 0xD8, 0xFF];
+    private static readonly byte[] BmpMagic = [0x42, 0x4D];
+    private static readonly byte[] GifMagic = [0x47, 0x49, 0x46, 0x38];
     private static readonly byte[] ZipMagic = [0x50, 0x4B, 0x03, 0x04]; // docx, xlsx, pptx, zip
     private static readonly byte[] RarMagic = [0x52, 0x61, 0x72, 0x21]; // Rar!
     private static readonly byte[] SevenZMagic = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]; // 7z
@@ -22,12 +26,26 @@ public static class BinaryMagicGuard
         header.Length >= 5 && header.StartsWith(PdfMagic);
 
     /// <summary>
+    /// 判断文件头是否匹配常见图片格式魔数 (PNG, JPEG, BMP, GIF, WEBP)
+    /// </summary>
+    public static bool IsImage(ReadOnlySpan<byte> header)
+    {
+        if (header.Length >= 4 && header.StartsWith(PngMagic)) return true;
+        if (header.Length >= 3 && header.StartsWith(JpegMagic)) return true;
+        if (header.Length >= 2 && header.StartsWith(BmpMagic)) return true;
+        if (header.Length >= 4 && header.StartsWith(GifMagic)) return true;
+        if (header.Length >= 12 && header[..4].SequenceEqual("RIFF"u8) && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return true;
+        return false;
+    }
+
+    /// <summary>
     /// 判断数据头是否包含已知的非纯文本二进制签名或空字节控制符
     /// </summary>
     public static bool IsKnownBinary(ReadOnlySpan<byte> header)
     {
         if (header.IsEmpty) return false;
         if (IsPdf(header)) return true;
+        if (IsImage(header)) return true;
         if (header.Length >= 4 && header.StartsWith(ZipMagic)) return true;
         if (header.Length >= 4 && header.StartsWith(RarMagic)) return true;
         if (header.Length >= 6 && header.StartsWith(SevenZMagic)) return true;

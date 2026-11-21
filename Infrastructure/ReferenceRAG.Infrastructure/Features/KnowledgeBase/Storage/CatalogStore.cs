@@ -157,6 +157,13 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     ('openai-small-default', 'text-embedding-3-small', 1536, 'cosine', '', '', 8191, datetime('now')),
                     ('minilm-default', 'all-MiniLM-L6-v2', 384, 'cosine', '', '', 512, datetime('now')),
                     ('spec_lexical_only', 'Pure Lexical (FTS5 BM25)', 0, 'bm25', '', '', 2048, datetime('now'));
+
+                CREATE TABLE IF NOT EXISTS component_configs (
+                    component_key TEXT PRIMARY KEY,
+                    config_json TEXT NOT NULL,
+                    version INTEGER NOT NULL DEFAULT 1,
+                    updated_at TEXT NOT NULL
+                );
             ";
             await cmd.ExecuteNonQueryAsync(ct);
 
@@ -955,6 +962,79 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             using var cmd = conn.CreateCommand();
             cmd.CommandText = "DELETE FROM chunking_specs WHERE id = @id;";
             cmd.Parameters.AddWithValue("@id", specId);
+            var affected = await cmd.ExecuteNonQueryAsync(ct);
+            return affected > 0;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<string?> GetComponentConfigAsync(string componentKey, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT config_json FROM component_configs WHERE component_key = @key;";
+        cmd.Parameters.AddWithValue("@key", componentKey);
+
+        var res = await cmd.ExecuteScalarAsync(ct);
+        return res != null && res != DBNull.Value ? res.ToString() : null;
+    }
+
+    public async Task SaveComponentConfigAsync(string componentKey, string configJson, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                INSERT INTO component_configs (component_key, config_json, version, updated_at)
+                VALUES (@key, @json, 1, datetime('now'))
+                ON CONFLICT(component_key) DO UPDATE SET
+                    config_json = excluded.config_json,
+                    version = version + 1,
+                    updated_at = excluded.updated_at;
+            ";
+            cmd.Parameters.AddWithValue("@key", componentKey);
+            cmd.Parameters.AddWithValue("@json", configJson);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyDictionary<string, string>> GetAllComponentConfigsAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT component_key, config_json FROM component_configs ORDER BY component_key ASC;";
+
+        var dict = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            dict[reader.GetString(0)] = reader.GetString(1);
+        }
+        return dict;
+    }
+
+    public async Task<bool> DeleteComponentConfigAsync(string componentKey, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM component_configs WHERE component_key = @key;";
+            cmd.Parameters.AddWithValue("@key", componentKey);
             var affected = await cmd.ExecuteNonQueryAsync(ct);
             return affected > 0;
         }
