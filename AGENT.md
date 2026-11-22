@@ -173,4 +173,105 @@ pwsh scripts/install-hooks.ps1
 - **`pre-commit`**：自动运行 [scripts/security-scan.ps1](file:///e:/WorkProject/CSharp/PrivateProject/Web/ReferenceRAG/scripts/security-scan.ps1) 进行安全凭据与敏感信息扫描。
 - **`pre-push`**：作为防呆守门员，拦截不合规的标签推送（非 `v*` 格式）、提醒未提交代码，并确认 MSBuild 动态版本注入状态。
 
+---
+
+## 7. Git 工作树开发与管理规范 (Git Worktree Governance)
+
+为支持多任务并发开发、AI Agent 隔离实验及无缝切换分支，本项目统一采用 **`.worktrees/` 集中工作树架构**。
+
+> [!IMPORTANT]
+> - 所有衍生工作树必须统一存放在根目录的 `.worktrees/` 目录下（如 `.worktrees/feature-xxx`）。
+> - 根目录 `.gitignore` 已配置全局忽略 `.worktrees/`，**严禁将工作树内容提交到主仓库版本库中**。
+> - 同一个 Git 分支不能在多个工作树中被同时检出。
+
+### 1) 目录结构标准
+```text
+ReferenceRAG/
+├── .git/
+├── .gitignore               # 已配置 .worktrees/
+├── Business/
+├── Host/
+├── ...
+└── .worktrees/              # 忽略整个目录，集中管理所有工作树
+    ├── feature-login/       # 业务功能工作树 A
+    ├── fix-onnx-hang/       # 缺陷修复工作树 B
+    └── agent-experiment/    # Agent 隔离实验工作树 C
+```
+
+### 2) 工作树生命周期：创建 -> 合并 -> 删除
+
+```mermaid
+flowchart LR
+    A["1. 创建工作树<br/>git worktree add -b &lt;branch&gt; .worktrees/&lt;dir&gt;"] --> B["2. 独立开发与验证<br/>在 .worktrees/&lt;dir&gt; 下编写/提交代码"]
+    B --> C["3. 确保改动全部提交<br/>git status 确认 clean"]
+    C --> D["4. 切回主工作区合并<br/>git checkout master<br/>git merge &lt;branch&gt;"]
+    D --> E["5. 安全移除工作树<br/>git worktree remove .worktrees/&lt;dir&gt;"]
+    E --> F["6. 清理已合入分支<br/>git branch -d &lt;branch&gt;"]
+```
+
+#### 步骤一：创建工作树
+按任务类型选择对应的创建命令：
+```bash
+# 场景 A：基于主分支创建新功能/修复分支（最常用）
+git worktree add -b feature-xxx .worktrees/feature-xxx
+
+# 场景 B：检出已有的本地或远程分支进行协同
+git worktree add .worktrees/feature-xxx feature-xxx
+
+# 场景 C：临时排障或一次性实验（Detached HEAD，不占用/创建分支）
+git worktree add -d .worktrees/agent-experiment
+```
+
+#### 步骤二：独立开发与提交
+在工作树目录内完成开发、构建与验证，所有提交会自动写入同一底层的 `.git` 仓库中：
+```bash
+cd .worktrees/feature-xxx
+# 正常修改、运行测试与提交
+git add .
+git commit -m "feat: 实现 xxx 功能"
+```
+
+#### 步骤三：合并到目标分支
+合并前**务必先确保工作树中无未提交的改动**：
+1. **本地直接合并**：
+   ```bash
+   # 回到主工作区
+   cd ../..
+   git checkout master
+   git merge feature-xxx
+   ```
+2. **远程 PR/MR 协作**：
+   ```bash
+   # 在工作树中推送到远程，走评审流程
+   git push -u origin feature-xxx
+   ```
+
+#### 步骤四：安全清理与删除
+完成合并后，按规范释放工作树与分支资源：
+```bash
+# 1. 移除工作树目录及 Git 元数据登记（Git 会自动检查未提交改动，有未保存代码时会拒绝删除）
+git worktree remove .worktrees/feature-xxx
+
+# 2. 删除已合并的本地分支（小写 -d 具备未合并保护机制）
+git branch -d feature-xxx
+```
+
+### 3) 异常清理与维护命令
+- **查看当前所有工作树状态**：
+  ```bash
+  git worktree list
+  ```
+- **清理已手动删除的失效工作树信息**（如直接在文件管理器中删除了文件夹）：
+  ```bash
+  git worktree prune
+  ```
+- **强制丢弃未保存的实验工作树**：
+  ```bash
+  git worktree remove -f .worktrees/agent-experiment
+  ```
+
+### 4) 安全防护与避坑机制
+1. **`git clean` 免疫机制**：虽然 `.worktrees/` 在 `.gitignore` 中，但 Git 会识别内部的 `.git` 指针并视其为嵌套仓库，在主工作区执行 `git clean -fdx` 时会自动跳过（`Would skip repository`），不会误删工作树代码。
+2. **分支唯一性冲突防范**：若创建工作树时提示 `fatal: '...' is already checked out at '...'`，说明该分支已在另一个工作树中挂载，不可重复检出。
+
 
