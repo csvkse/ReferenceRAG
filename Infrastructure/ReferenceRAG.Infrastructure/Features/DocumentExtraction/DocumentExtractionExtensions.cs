@@ -14,7 +14,16 @@ public static class DocumentExtractionExtensions
     public static IServiceCollection AddDocumentExtractionServices(this IServiceCollection services)
     {
         services.AddSingleton<GracefulDegradeScannedStrategy>();
-        services.AddSingleton<IOcrInferenceEngine, RapidOcrOnnxEngine>();
+        services.AddSingleton<RapidOcrOnnxEngine>();
+        services.AddSingleton<CloudVlmOcrEngine>();
+        services.AddSingleton<IOcrInferenceEngine>(sp =>
+            new CompositeOcrEngine(
+                new IOcrInferenceEngine[]
+                {
+                    sp.GetRequiredService<CloudVlmOcrEngine>(),
+                    sp.GetRequiredService<RapidOcrOnnxEngine>()
+                },
+                sp.GetService<Microsoft.Extensions.Logging.ILogger<CompositeOcrEngine>>()));
         services.AddSingleton<IOcrService, OcrService>();
         services.AddSingleton<IScannedPdfHandlingStrategy>(sp =>
             new OnnxOcrScannedStrategy(

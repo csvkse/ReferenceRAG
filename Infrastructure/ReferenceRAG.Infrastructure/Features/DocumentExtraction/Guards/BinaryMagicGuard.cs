@@ -39,6 +39,19 @@ public static class BinaryMagicGuard
     }
 
     /// <summary>
+    /// 根据图片魔数嗅探 MIME 类型
+    /// </summary>
+    public static string DetectImageMimeType(ReadOnlySpan<byte> header)
+    {
+        if (header.Length >= 4 && header.StartsWith(PngMagic)) return "image/png";
+        if (header.Length >= 3 && header.StartsWith(JpegMagic)) return "image/jpeg";
+        if (header.Length >= 2 && header.StartsWith(BmpMagic)) return "image/bmp";
+        if (header.Length >= 4 && header.StartsWith(GifMagic)) return "image/gif";
+        if (header.Length >= 12 && header[..4].SequenceEqual("RIFF"u8) && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return "image/webp";
+        return "image/png";
+    }
+
+    /// <summary>
     /// 判断数据头是否包含已知的非纯文本二进制签名或空字节控制符
     /// </summary>
     public static bool IsKnownBinary(ReadOnlySpan<byte> header)

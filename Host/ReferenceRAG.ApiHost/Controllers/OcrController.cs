@@ -81,8 +81,6 @@ public class OcrController : ControllerBase
     /// </summary>
     [HttpPost("recognize")]
     public async Task<ActionResult<OcrResult>> Recognize(
-        [FromForm] IFormFile? file,
-        [FromBody] OcrRecognizeRequest? bodyRequest = null,
         [FromQuery] float? minConfidence = null,
         [FromQuery] int? minMeaningfulChars = null,
         CancellationToken ct = default)
@@ -91,27 +89,43 @@ public class OcrController : ControllerBase
         {
             byte[] imageBytes = Array.Empty<byte>();
 
-            if (file != null && file.Length > 0)
+            if (Request.HasFormContentType)
             {
-                using var ms = new MemoryStream();
-                await file.CopyToAsync(ms, ct);
-                imageBytes = ms.ToArray();
-            }
-            else if (bodyRequest != null)
-            {
-                if (!string.IsNullOrWhiteSpace(bodyRequest.ImageBase64))
+                var form = await Request.ReadFormAsync(ct);
+                var formFile = form.Files.GetFile("file") ?? form.Files.FirstOrDefault();
+                if (formFile != null && formFile.Length > 0)
                 {
-                    var cleanBase64 = bodyRequest.ImageBase64;
-                    var commaIdx = cleanBase64.IndexOf(',');
-                    if (commaIdx >= 0)
-                    {
-                        cleanBase64 = cleanBase64[(commaIdx + 1)..];
-                    }
-                    imageBytes = Convert.FromBase64String(cleanBase64);
+                    using var ms = new MemoryStream();
+                    await formFile.CopyToAsync(ms, ct);
+                    imageBytes = ms.ToArray();
                 }
-                else if (!string.IsNullOrWhiteSpace(bodyRequest.FilePath) && System.IO.File.Exists(bodyRequest.FilePath))
+            }
+            else if (Request.ContentType?.Contains("application/json", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                var bodyRequest = await System.Text.Json.JsonSerializer.DeserializeAsync<OcrRecognizeRequest>(
+                    Request.Body,
+                    new System.Text.Json.JsonSerializerOptions { PropertyNameCaseInsensitive = true },
+                    ct);
+
+                if (bodyRequest != null)
                 {
-                    imageBytes = await System.IO.File.ReadAllBytesAsync(bodyRequest.FilePath, ct);
+                    if (!string.IsNullOrWhiteSpace(bodyRequest.ImageBase64))
+                    {
+                        var cleanBase64 = bodyRequest.ImageBase64;
+                        var commaIdx = cleanBase64.IndexOf(',');
+                        if (commaIdx >= 0)
+                        {
+                            cleanBase64 = cleanBase64[(commaIdx + 1)..];
+                        }
+                        imageBytes = Convert.FromBase64String(cleanBase64);
+                    }
+                    else if (!string.IsNullOrWhiteSpace(bodyRequest.FilePath) && System.IO.File.Exists(bodyRequest.FilePath))
+                    {
+                        imageBytes = await System.IO.File.ReadAllBytesAsync(bodyRequest.FilePath, ct);
+                    }
+
+                    if (bodyRequest.MinConfidence.HasValue) minConfidence = bodyRequest.MinConfidence;
+                    if (bodyRequest.MinMeaningfulChars.HasValue) minMeaningfulChars = bodyRequest.MinMeaningfulChars;
                 }
             }
             else if (Request.Body != null && Request.ContentLength > 0)
@@ -129,8 +143,6 @@ public class OcrController : ControllerBase
             var ocrOptions = await _configHub.GetOptionsAsync<OcrExecutionOptions>("ocr", ct);
             if (minConfidence.HasValue) ocrOptions.ConfidenceThreshold = minConfidence.Value;
             if (minMeaningfulChars.HasValue) ocrOptions.MinMeaningfulCharThreshold = minMeaningfulChars.Value;
-            if (bodyRequest?.MinConfidence.HasValue == true) ocrOptions.ConfidenceThreshold = bodyRequest.MinConfidence.Value;
-            if (bodyRequest?.MinMeaningfulChars.HasValue == true) ocrOptions.MinMeaningfulCharThreshold = bodyRequest.MinMeaningfulChars.Value;
 
             var result = await _ocrService.RecognizeImageAsync(imageBytes, ocrOptions, ct);
             return Ok(result);
