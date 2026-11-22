@@ -7,8 +7,10 @@ namespace ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 /// </summary>
 public sealed record DocumentExtractionOptions(
     bool EnableOcr = false,
-    IProgress<OcrProgressInfo>? Progress = null)
+    IProgress<OcrProgressInfo>? Progress = null,
+    byte[]? RawPdfBytes = null)
 {
     public static DocumentExtractionOptions Default { get; } = new(EnableOcr: false);
-    public static DocumentExtractionOptions WithOcr(IProgress<OcrProgressInfo>? progress = null) => new(EnableOcr: true, Progress: progress);
+    public static DocumentExtractionOptions WithOcr(IProgress<OcrProgressInfo>? progress = null, byte[]? rawPdfBytes = null) =>
+        new(EnableOcr: true, Progress: progress, RawPdfBytes: rawPdfBytes);
 }

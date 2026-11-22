@@ -59,7 +59,8 @@ public sealed class OcrService : IOcrService
         await _inferenceGate.WaitAsync(ct);
         try
         {
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(Math.Max(5, options.TimeoutSeconds)));
+            int effectiveTimeout = options.GetEffectiveTimeoutSeconds(EngineName);
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(effectiveTimeout));
             using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
 
             var rawRes = await _engine.RecognizeImageAsync(imageBytes, linkedCts.Token);
@@ -87,13 +88,29 @@ public sealed class OcrService : IOcrService
                 Lines: lines,
                 AverageConfidence: conf,
                 EngineName: rawRes.ModelName ?? EngineName,
-                ElapsedTime: sw.Elapsed);
+                ElapsedTime: sw.Elapsed,
+                IsSuccess: true);
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
             sw.Stop();
-            _logger?.LogWarning("[OcrService] 图像 OCR 推理超时 ({Timeout}s)", options.TimeoutSeconds);
-            return new OcrResult(string.Empty, Array.Empty<OcrLine>(), 0f, EngineName, sw.Elapsed);
+            int effectiveTimeout = options.GetEffectiveTimeoutSeconds(EngineName);
+            _logger?.LogWarning("[OcrService] 图像 OCR 推理超时 ({Timeout}s，引擎: {Engine})", effectiveTimeout, EngineName);
+            return OcrResult.CreateFailed(
+                $"图像 OCR 推理超时 ({effectiveTimeout}s)",
+                EngineName,
+                sw.Elapsed,
+                isTimeout: true);
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            _logger?.LogError(ex, "[OcrService] 图像 OCR 推理异常（引擎: {Engine}）", EngineName);
+            return OcrResult.CreateFailed(
+                $"图像 OCR 推理异常: {ex.Message}",
+                EngineName,
+                sw.Elapsed,
+                isTimeout: false);
         }
         finally
         {

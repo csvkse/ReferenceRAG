@@ -122,3 +122,4 @@ docs_secret/
 
 # 本地临时工作目录（模板抽取、调试脚本等，不入库）
 support/tmp/
+scratch/

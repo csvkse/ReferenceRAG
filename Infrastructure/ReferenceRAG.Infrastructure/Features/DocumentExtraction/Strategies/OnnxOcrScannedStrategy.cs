@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading;
@@ -17,14 +19,16 @@ namespace ReferenceRAG.Core.Features.DocumentExtraction.Strategies;
 /// 1. 默认状态 (OnDemandManual) 时秒级降级跳过，保护全库同步吞吐；
 /// 2. 自动状态 (AutoIngest) 或显式按需 (EnableOcr=true) 时，逐页智能识别：
 ///    - 若页面已具有足够数字文本层（如双层搜索 PDF），直接提取文字（0ms，不调用 OCR）；
-///    - 若页面为纯图像，调用注入的 IOcrService 进行端侧/云端文字转录，并通过 IProgress 上报页级进度；
-/// 3. 若引擎未配置或不可用，安全回退至 ScannedRequiresOcr，杜绝假死与垃圾数据。
+///    - 双轨图像自适应：优先提取合规嵌入图，遇到多瓦片/JBIG2/无内嵌图时自动启动 Chromium PDFium 整页光栅化兜底；
+///    - 调用注入的 IOcrService 进行端侧/云端文字转录，并通过 IProgress 上报页级/分卷进度；
+/// 3. 非静默容错与同类门禁：准确标识超时与异常页码，杜绝误判为空白文档。
 /// </summary>
 public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
 {
     private readonly IOcrService? _ocrService;
     private readonly IOcrInferenceEngine? _ocrEngine;
     private readonly IComponentConfigHub? _configHub;
+    private readonly IPdfPageRasterizer? _rasterizer;
     private readonly GracefulDegradeScannedStrategy _fallbackStrategy;
     private readonly ILogger<OnnxOcrScannedStrategy>? _logger;
 
@@ -32,21 +36,25 @@ public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
     public OnnxOcrScannedStrategy(
         IOcrService? ocrService = null,
         IComponentConfigHub? configHub = null,
+        IPdfPageRasterizer? rasterizer = null,
         ILogger<OnnxOcrScannedStrategy>? logger = null,
         ILogger<GracefulDegradeScannedStrategy>? fallbackLogger = null)
     {
         _ocrService = ocrService;
         _configHub = configHub;
+        _rasterizer = rasterizer;
         _fallbackStrategy = new GracefulDegradeScannedStrategy(fallbackLogger);
         _logger = logger;
     }
 
     public OnnxOcrScannedStrategy(
         IOcrInferenceEngine? ocrEngine,
+        IPdfPageRasterizer? rasterizer = null,
         ILogger<OnnxOcrScannedStrategy>? logger = null,
         ILogger<GracefulDegradeScannedStrategy>? fallbackLogger = null)
     {
         _ocrEngine = ocrEngine;
+        _rasterizer = rasterizer;
         _fallbackStrategy = new GracefulDegradeScannedStrategy(fallbackLogger);
         _logger = logger;
     }
@@ -114,6 +122,22 @@ public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
         int ocrPagesCount = 0;
         int digitalPagesCount = 0;
         int totalPages = document.NumberOfPages;
+        var timeoutPages = new List<int>();
+        var failedPages = new List<int>();
+
+        // 缓存原始 PDF 二进制数据用于光栅化兜底渲染
+        byte[]? rawPdfBytes = options?.RawPdfBytes;
+        if (rawPdfBytes == null && File.Exists(sourceKey))
+        {
+            try
+            {
+                rawPdfBytes = await File.ReadAllBytesAsync(sourceKey, ct);
+            }
+            catch
+            {
+                // 忽略非关键读取错误
+            }
+        }
 
         foreach (var page in document.GetPages())
         {
@@ -139,14 +163,46 @@ public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
                 continue;
             }
 
-            // 图像提取与端侧 OCR 识别
+            // 双轨图像采集策略（G-OCR-ROBUST-01）：
+            // 轨道 1：若页面内恰好包含 1 个有效图像 XObject（标准 JPEG 或可解码 PNG），快速直接复用
+            byte[]? pageImageBytes = null;
             var images = page.GetImages().ToList();
-            if (images.Count == 0)
+
+            if (images.Count == 1)
+            {
+                var singleImg = images[0];
+                if (singleImg.TryGetPng(out var pngBytes) && pngBytes.Length > 0)
+                {
+                    pageImageBytes = pngBytes;
+                }
+                else
+                {
+                    var raw = singleImg.RawBytes.ToArray();
+                    // 校验 JPEG SOI 标记 (0xFF, 0xD8, 0xFF)
+                    if (raw.Length >= 3 && raw[0] == 0xFF && raw[1] == 0xD8 && raw[2] == 0xFF)
+                    {
+                        pageImageBytes = raw;
+                    }
+                }
+            }
+
+            // 轨道 2：光栅化兜底渲染（针对多瓦片叠加、JBIG2 压缩、二值化图层或无独立 XObject 的物理扫描页）
+            if (pageImageBytes == null && _rasterizer != null && _rasterizer.IsAvailable && rawPdfBytes != null)
+            {
+                pageImageBytes = _rasterizer.RasterizePageToPng(rawPdfBytes, page.Number - 1, ocrOptions.MaxImageDimension);
+                if (pageImageBytes != null)
+                {
+                    _logger?.LogDebug("[OnnxOcrScannedStrategy] 第 {Page} 页已成功应用 PDFium 整页光栅化兜底渲染", page.Number);
+                }
+            }
+
+            // 若仍无法解析出任何页面图像，视为真正空白页
+            if (pageImageBytes == null || pageImageBytes.Length == 0)
             {
                 options?.Progress?.Report(new OcrProgressInfo(
                     CurrentPage: page.Number,
                     TotalPages: totalPages,
-                    StatusMessage: $"第 {page.Number}/{totalPages} 页为空白页，已跳过",
+                    StatusMessage: $"第 {page.Number}/{totalPages} 页未检出有效图像，已跳过",
                     ExtractedChars: totalExtractedChars));
                 continue;
             }
@@ -154,56 +210,81 @@ public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
             sb.AppendLine($"<!-- Page {page.Number} (OCR) -->");
             bool pageRecognizedAny = false;
 
-            foreach (var img in images)
+            if (_ocrService != null)
             {
-                ct.ThrowIfCancellationRequested();
-                byte[] rawBytes;
-                if (img.TryGetPng(out var pngBytes))
+                var ocrRes = await _ocrService.RecognizeImageAsync(pageImageBytes, ocrOptions, ct);
+                if (ocrRes.IsTimeout)
                 {
-                    rawBytes = pngBytes;
+                    timeoutPages.Add(page.Number);
+                    sb.AppendLine($"<!-- Page {page.Number}: [OCR 推理超时，耗时 {ocrRes.ElapsedTime.TotalSeconds:F1}s] -->");
+                    _logger?.LogWarning("[OnnxOcrScannedStrategy] 第 {Page} 页 OCR 推理超时", page.Number);
                 }
-                else
+                else if (ocrRes.IsSuccess && !string.IsNullOrWhiteSpace(ocrRes.FullText))
                 {
-                    rawBytes = img.RawBytes.ToArray();
-                }
-
-                if (rawBytes.Length == 0) continue;
-
-                string recognizedText = string.Empty;
-                if (_ocrService != null)
-                {
-                    var ocrRes = await _ocrService.RecognizeImageAsync(rawBytes, ocrOptions, ct);
-                    recognizedText = ocrRes.FullText;
-                }
-                else if (_ocrEngine != null)
-                {
-                    var ocrRes = await _ocrEngine.RecognizeImageAsync(rawBytes, ct);
-                    recognizedText = ocrRes.Text;
-                }
-
-                if (!string.IsNullOrWhiteSpace(recognizedText))
-                {
-                    sb.AppendLine(recognizedText.Trim());
-                    totalExtractedChars += recognizedText.Length;
+                    sb.AppendLine(ocrRes.FullText.Trim());
+                    totalExtractedChars += ocrRes.FullText.Length;
                     pageRecognizedAny = true;
+                    ocrPagesCount++;
+                }
+                else if (!ocrRes.IsSuccess)
+                {
+                    failedPages.Add(page.Number);
+                    sb.AppendLine($"<!-- Page {page.Number}: [OCR 异常: {ocrRes.ErrorMessage}] -->");
+                }
+            }
+            else if (_ocrEngine != null)
+            {
+                var ocrRes = await _ocrEngine.RecognizeImageAsync(pageImageBytes, ct);
+                if (!string.IsNullOrWhiteSpace(ocrRes.Text))
+                {
+                    sb.AppendLine(ocrRes.Text.Trim());
+                    totalExtractedChars += ocrRes.Text.Length;
+                    pageRecognizedAny = true;
+                    ocrPagesCount++;
                 }
             }
 
-            if (pageRecognizedAny)
-            {
-                ocrPagesCount++;
-            }
             sb.AppendLine();
+
+            string progressMsg = timeoutPages.Contains(page.Number)
+                ? $"第 {page.Number}/{totalPages} 页超时，已自动继续 (累计 {totalExtractedChars} 字)"
+                : $"已完成第 {page.Number}/{totalPages} 页 OCR 转录 (累计 {totalExtractedChars} 字)";
 
             options?.Progress?.Report(new OcrProgressInfo(
                 CurrentPage: page.Number,
                 TotalPages: totalPages,
-                StatusMessage: $"已完成第 {page.Number}/{totalPages} 页 OCR 转录 (累计 {totalExtractedChars} 字)",
+                StatusMessage: progressMsg,
                 ExtractedChars: totalExtractedChars));
         }
 
+        // 质量门禁与容错判定（G-OCR-TIMEOUT-02）
         if (totalExtractedChars == 0)
         {
+            if (timeoutPages.Count > 0)
+            {
+                string pagesList = string.Join(", ", timeoutPages.Take(10)) + (timeoutPages.Count > 10 ? "..." : "");
+                return new DocumentExtractResult(
+                    Status: DocumentParseStatus.ExtractionFailed,
+                    ExtractedText: string.Empty,
+                    PageCount: totalPages,
+                    ExtractedCharCount: 0,
+                    IsScannedPdf: true,
+                    DiagnosticMessage: $"OCR 执行失败：{timeoutPages.Count} 页推理超时（第 {pagesList} 页），请放宽超时阈值或切换端侧高速模型重试"
+                );
+            }
+
+            if (failedPages.Count > 0)
+            {
+                return new DocumentExtractResult(
+                    Status: DocumentParseStatus.ExtractionFailed,
+                    ExtractedText: string.Empty,
+                    PageCount: totalPages,
+                    ExtractedCharCount: 0,
+                    IsScannedPdf: true,
+                    DiagnosticMessage: $"OCR 执行失败：{failedPages.Count} 页推理异常，请检查模型状态与服务配置"
+                );
+            }
+
             return new DocumentExtractResult(
                 Status: DocumentParseStatus.EmptyDocument,
                 ExtractedText: string.Empty,
@@ -217,6 +298,11 @@ public sealed class OnnxOcrScannedStrategy : IScannedPdfHandlingStrategy
         string resultMessage = digitalPagesCount > 0
             ? $"混合自适应 OCR 转录完成：数字提取 {digitalPagesCount} 页，OCR 识别 {ocrPagesCount} 页，共转录 {totalExtractedChars} 字符"
             : $"端侧 OCR 识别成功：共识别 {ocrPagesCount} 页、{totalExtractedChars} 字符（引擎: {EngineName}）";
+
+        if (timeoutPages.Count > 0)
+        {
+            resultMessage += $" [注: {timeoutPages.Count} 页超时跳过]";
+        }
 
         return new DocumentExtractResult(
             Status: DocumentParseStatus.Success,

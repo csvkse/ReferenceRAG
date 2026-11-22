@@ -38,7 +38,7 @@ public sealed class CloudVlmOcrEngine : IOcrInferenceEngine, IDisposable
         }
         else
         {
-            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(120) };
             _ownsHttpClient = true;
         }
 

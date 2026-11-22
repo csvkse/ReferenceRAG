@@ -25,7 +25,14 @@ public sealed record OcrResult(
     IReadOnlyList<OcrLine> Lines,
     float AverageConfidence,
     string EngineName,
-    TimeSpan ElapsedTime);
+    TimeSpan ElapsedTime,
+    bool IsSuccess = true,
+    bool IsTimeout = false,
+    string? ErrorMessage = null)
+{
+    public static OcrResult CreateFailed(string errorMessage, string engineName, TimeSpan elapsed, bool isTimeout = false) =>
+        new(string.Empty, Array.Empty<OcrLine>(), 0f, engineName, elapsed, IsSuccess: false, IsTimeout: isTimeout, ErrorMessage: errorMessage);
+}
 
 public sealed record OcrBatchResult(
     IReadOnlyList<OcrResult> PageResults,

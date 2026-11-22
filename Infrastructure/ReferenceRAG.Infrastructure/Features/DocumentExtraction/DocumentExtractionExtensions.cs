@@ -16,6 +16,7 @@ public static class DocumentExtractionExtensions
         services.AddSingleton<GracefulDegradeScannedStrategy>();
         services.AddSingleton<RapidOcrOnnxEngine>();
         services.AddSingleton<CloudVlmOcrEngine>();
+        services.AddSingleton<IPdfPageRasterizer, PdfiumPageRasterizer>();
         services.AddSingleton<IOcrInferenceEngine>(sp =>
             new CompositeOcrEngine(
                 new IOcrInferenceEngine[]
@@ -29,6 +30,7 @@ public static class DocumentExtractionExtensions
             new OnnxOcrScannedStrategy(
                 sp.GetRequiredService<IOcrService>(),
                 sp.GetRequiredService<ReferenceRAG.Core.Features.Configuration.IComponentConfigHub>(),
+                sp.GetService<IPdfPageRasterizer>(),
                 sp.GetService<Microsoft.Extensions.Logging.ILogger<OnnxOcrScannedStrategy>>(),
                 sp.GetService<Microsoft.Extensions.Logging.ILogger<GracefulDegradeScannedStrategy>>()));
         services.AddSingleton<IDocumentContentExtractor, PdfPigDocumentExtractor>();

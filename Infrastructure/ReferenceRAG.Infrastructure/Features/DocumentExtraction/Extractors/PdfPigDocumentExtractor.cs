@@ -128,7 +128,11 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
             {
                 _logger?.LogInformation("[PdfPigDocumentExtractor] 判定为扫描版 PDF: {Key}, 总页数={Pages}, 总字数={Letters}, 含图页数={Images}",
                     sourceKey, pageCount, totalLetters, pagesWithImages);
-                return await _scannedStrategy.HandleAsync(document, sourceKey, options, ct);
+                byte[]? pdfBytes = ms.ToArray();
+                var optionsWithBytes = options != null
+                    ? options with { RawPdfBytes = pdfBytes }
+                    : new DocumentExtractionOptions(RawPdfBytes: pdfBytes);
+                return await _scannedStrategy.HandleAsync(document, sourceKey, optionsWithBytes, ct);
             }
 
             string extractedText = sb.ToString();

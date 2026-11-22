@@ -49,9 +49,31 @@ public sealed class OcrExecutionOptions
     public int MaxImageDimension { get; set; } = 1536;
 
     /// <summary>
-    /// 单页/单图推理超时时间（秒）
+    /// 单页/单图标准推理超时时间（秒，针对端侧 ONNX 默认 60s）
     /// </summary>
-    public int TimeoutSeconds { get; set; } = 30;
+    public int TimeoutSeconds { get; set; } = 60;
+
+    /// <summary>
+    /// 云端多模态视觉大模型单页推理超时时间（秒，针对稠密文本自回归生成默认 90s）
+    /// </summary>
+    public int VlmTimeoutSeconds { get; set; } = 90;
+
+    /// <summary>
+    /// 大部头书籍/长篇文档处理时的批次大小（默认 20 页一个批次并上报进度）
+    /// </summary>
+    public int BookBatchSize { get; set; } = 20;
+
+    /// <summary>
+    /// 根据当前推理引擎动态获取生效的超时时长
+    /// </summary>
+    public int GetEffectiveTimeoutSeconds(string? engineName)
+    {
+        if (!string.IsNullOrEmpty(engineName) && engineName.Contains("Vlm", StringComparison.OrdinalIgnoreCase))
+        {
+            return Math.Max(TimeoutSeconds, VlmTimeoutSeconds);
+        }
+        return Math.Max(5, TimeoutSeconds);
+    }
 
     /// <summary>
     /// 硬件加速后端 ("CPU", "DirectML", "CUDA")
