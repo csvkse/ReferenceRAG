@@ -352,8 +352,20 @@ export const knowledgeBasesApi = {
     getDocument: (id, docId) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`),
     createDocument: (id, data) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/documents`, data),
     deleteDocument: (id, docId) => api.delete(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`),
-    rechunkDocument: (id, docId, enableOcr = false) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}/rechunk?enableOcr=${enableOcr}`),
-    ocrDocument: (id, docId) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}/ocr`),
+    rechunkDocument: (id, docId, enableOcr = false, startPage = null, maxPages = null) => {
+        let url = `/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}/rechunk?enableOcr=${enableOcr}`;
+        if (startPage) url += `&startPage=${startPage}`;
+        if (maxPages) url += `&maxPages=${maxPages}`;
+        return api.post(url, null, { timeout: 600000 });
+    },
+    ocrDocument: (id, docId, startPage = null, maxPages = null) => {
+        let url = `/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}/ocr`;
+        const params = [];
+        if (startPage) params.push(`startPage=${startPage}`);
+        if (maxPages) params.push(`maxPages=${maxPages}`);
+        if (params.length > 0) url += `?${params.join('&')}`;
+        return api.post(url, null, { timeout: 600000 });
+    },
     getChunks: (id, params) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/chunks`, { params }),
     getChunk: (id, chunkId) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/chunks/${encodeURIComponent(chunkId)}`),
     createChunk: (id, data) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/chunks`, data),

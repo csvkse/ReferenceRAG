@@ -653,11 +653,13 @@ public class KnowledgeBasesController : ControllerBase
         string id,
         string docId,
         [FromQuery] bool enableOcr = false,
+        [FromQuery] int? startPage = null,
+        [FromQuery] int? maxPages = null,
         CancellationToken ct = default)
     {
         try
         {
-            var result = await _kbService.RechunkDocumentAsync(id, docId, enableOcr, ct);
+            var result = await _kbService.RechunkDocumentAsync(id, docId, enableOcr, startPage, maxPages, ct);
             return Ok(result);
         }
         catch (KeyNotFoundException ex)
@@ -674,11 +676,13 @@ public class KnowledgeBasesController : ControllerBase
     public async Task<ActionResult<RechunkDocumentResult>> OcrDocument(
         string id,
         string docId,
+        [FromQuery] int? startPage = null,
+        [FromQuery] int? maxPages = null,
         CancellationToken ct = default)
     {
         try
         {
-            var result = await _kbService.RechunkDocumentAsync(id, docId, enableOcr: true, ct);
+            var result = await _kbService.RechunkDocumentAsync(id, docId, enableOcr: true, startPage, maxPages, ct);
             return Ok(result);
         }
         catch (KeyNotFoundException ex)

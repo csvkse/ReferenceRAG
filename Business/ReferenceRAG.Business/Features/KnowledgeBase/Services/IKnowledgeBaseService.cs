@@ -162,6 +162,8 @@ public interface IKnowledgeBaseService
         string knowledgeBaseId,
         string documentId,
         bool enableOcr = false,
+        int? startPage = null,
+        int? maxPages = null,
         CancellationToken ct = default);
 
     // ==================== 切片增删改查 (HITL) ====================

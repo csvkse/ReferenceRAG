@@ -1076,6 +1076,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         string knowledgeBaseId,
         string documentId,
         bool enableOcr = false,
+        int? startPage = null,
+        int? maxPages = null,
         CancellationToken ct = default)
     {
         var kb = await _catalog.GetKnowledgeBaseAsync(knowledgeBaseId, ct)
@@ -1179,9 +1181,26 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             }
 
             await using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-            var extractResult = enableOcr
-                ? await router.ExtractAsync(stream, doc.SourceKey, DocumentExtractionOptions.WithOcr(), ct)
-                : await router.ExtractAsync(stream, doc.SourceKey, ct);
+            DocumentExtractResult? extractResult;
+            if (enableOcr || startPage.HasValue || maxPages.HasValue)
+            {
+                var extractionOptions = enableOcr
+                    ? DocumentExtractionOptions.WithOcr(startPage: startPage, maxPages: maxPages)
+                    : new DocumentExtractionOptions(StartPage: startPage, MaxPages: maxPages);
+                extractResult = await router.ExtractAsync(stream, doc.SourceKey, extractionOptions, ct);
+            }
+            else
+            {
+                extractResult = await router.ExtractAsync(stream, doc.SourceKey, ct);
+            }
+
+            extractResult ??= new DocumentExtractResult(
+                Status: DocumentParseStatus.ExtractionFailed,
+                ExtractedText: string.Empty,
+                PageCount: 0,
+                ExtractedCharCount: 0,
+                IsScannedPdf: false,
+                DiagnosticMessage: "文档抽取解析器返回空结果");
 
             if (extractResult.Status != DocumentParseStatus.Success)
             {
