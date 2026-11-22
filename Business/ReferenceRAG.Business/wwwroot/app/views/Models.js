@@ -1,5 +1,5 @@
 import { defineComponent as _defineComponent } from 'vue';
-import { ref, h, onMounted, onUnmounted, onActivated, computed } from 'vue';
+import { ref, h, onMounted, onUnmounted, onActivated, computed, watch } from 'vue';
 import { NTag, NButton, NSpace, NProgress, NAlert, NCode, NIcon, NPopconfirm, NRadioGroup, NRadio, NFormItem, NSpin, NSteps, NStep, NSwitch, useMessage } from 'naive-ui';
 import { RefreshOutline, AddOutline, InformationCircleOutline, SearchOutline } from '@vicons/ionicons5';
 import { modelsApi, settingsApi, ocrApi } from '/app/api/index.js';
@@ -2106,7 +2106,14 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
+        watch(activeModelTab, (newTab) => {
+            if (newTab === 'ocr' && ocrPackages.value.length === 0) {
+                loadOcrPackages();
+            }
+        });
+
         onMounted(async () => {
+            loadOcrPackages();
             // 先取自定义名称覆盖，再加载列表（markCustomNames 依赖该数据打标）
             await loadCustomNames();
             loadProviders();
@@ -2134,6 +2141,7 @@ const component = /*@__PURE__*/ _defineComponent({
             window.addEventListener('storage', handleStorageChange);
         });
         onActivated(async () => {
+            loadOcrPackages();
             const initTab = getInitialModelTab();
             if (initTab) {
                 activeModelTab.value = initTab;
