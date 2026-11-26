@@ -31,6 +31,8 @@ public sealed class KnowledgeBaseSyncWorker
     private readonly IMarkdownChunker? _chunker;
     private readonly WikiLinkExtractor _linkExtractor = new();
     private readonly IDocumentExtractorRouter _extractorRouter;
+    private readonly int _confirmationCount;
+    private readonly double _confirmationRatio;
 
     public KnowledgeBaseSyncWorker(
         ICatalogStore catalog,
@@ -40,7 +42,9 @@ public sealed class KnowledgeBaseSyncWorker
         ILoggerFactory? loggerFactory = null,
         bool enableEmbedding = true,
         IMarkdownChunker? chunker = null,
-        IDocumentExtractorRouter? extractorRouter = null)
+        IDocumentExtractorRouter? extractorRouter = null,
+        int confirmationCount = 100,
+        double confirmationRatio = 0.2)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _storageManager = storageManager ?? throw new ArgumentNullException(nameof(storageManager));
@@ -49,16 +53,75 @@ public sealed class KnowledgeBaseSyncWorker
         _loggerFactory = loggerFactory;
         _enableEmbedding = enableEmbedding;
         _chunker = chunker;
+        _confirmationCount = Math.Max(1, confirmationCount);
+        _confirmationRatio = Math.Clamp(confirmationRatio, 0.01, 1);
         _extractorRouter = extractorRouter ?? DocumentExtractorRouter.CreateDefault(
             loggerFactory?.CreateLogger<DocumentExtractorRouter>(),
             loggerFactory?.CreateLogger<PdfPigDocumentExtractor>(),
             loggerFactory?.CreateLogger<GracefulDegradeScannedStrategy>());
     }
 
+    public async Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(
+        ConnectorDefinition connector, CancellationToken ct = default, bool includeExcluded = false)
+        => (await ReadFolderPlanAsync(connector, includeExcluded, ct)).Preview;
+
+    private async Task<FolderReconciliationPlan> ReadFolderPlanAsync(
+        ConnectorDefinition connector, bool includeExcluded, CancellationToken ct)
+    {
+        if (!connector.Enabled || connector.Kind.ToLowerInvariant() is not ("folder" or "localfolder"))
+            throw new InvalidOperationException("文件对账仅适用于已启用的文件夹连接器。");
+
+        var mount = FolderReconciliationPlan.GetMount(connector.TargetPath);
+        var disk = FolderFileInventory.Capture(connector.TargetPath, connector.FilePattern, ct);
+        var index = await _storageManager.ReadConnectorIndexSnapshotAsync(connector.KnowledgeBaseId, connector.Id, ct);
+        return FolderReconciliationPlan.Create(connector, disk, mount, index, _confirmationCount, _confirmationRatio, includeExcluded);
+    }
+
+    private async Task ApplyFolderCleanupAsync(string jobId, FolderReconciliationPlan plan, long nextReadRevision,
+        JobStateMachine stateMachine, int processed, CancellationToken ct)
+    {
+        var connector = plan.Connector;
+        var mount = FolderReconciliationPlan.GetMount(plan.Disk.RootPath);
+        var currentDisk = FolderFileInventory.Capture(connector.TargetPath, connector.FilePattern, ct);
+        if (mount == null || FolderReconciliationPlan.GetDiskToken(currentDisk, mount) != plan.DiskToken)
+            throw new InvalidOperationException("同步期间磁盘清单或挂载已变更，旧索引已保留。");
+
+        var deleted = 0;
+        foreach (var batch in plan.Deletes.Chunk(50))
+        {
+            ct.ThrowIfCancellationRequested();
+            await using var lease = await _storageManager.AcquireLeaseAsync(connector.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
+            var result = await lease.Store.DeleteConnectorIndexDocumentsAsync(connector.Id, plan.Index.IndexEpoch,
+                nextReadRevision, batch, ct, async token =>
+                    await _catalog.GetConnectorAsync(connector.Id, token) == connector &&
+                    FolderReconciliationPlan.GetMount(plan.Disk.RootPath) == mount &&
+                    batch.All(candidate => plan.CanDelete(candidate.SourceKey)));
+            if (!result.Applied)
+                throw new InvalidOperationException("清理期间连接器、挂载、候选路径或索引版本已变更，已停止后续清理。");
+
+            deleted += result.DeletedCount;
+            nextReadRevision = result.ReadRevision;
+            _logger?.LogInformation("文件对账作业 {JobId} 已清理 {Deleted}/{Candidates} 条索引", jobId, deleted, plan.Deletes.Count);
+            await stateMachine.UpdateProgressAsync(processed + deleted, ct: ct);
+        }
+
+        if (await _catalog.GetConnectorAsync(connector.Id, ct) != connector)
+            throw new InvalidOperationException("对账期间连接器设置已变更，请重新预览。");
+        var final = await ReadFolderPlanAsync(connector, plan.Preview.IncludeExcluded, ct);
+        _logger?.LogInformation(
+            "文件对账作业 {JobId} 复核：完整 {Complete}，仅磁盘 {DiskOnly}，仅索引 {IndexOnly}，排除 {Excluded}，歧义 {Ambiguous}，解析失败 {ParseFailures}",
+            jobId, final.Preview.IsComplete, final.Preview.DiskOnly.Count, final.Preview.IndexOnly.Count,
+            final.Preview.ExcludedByRule.Count, final.Preview.Ambiguous.Count, final.Preview.ParseFailures.Count);
+        if (!final.Preview.IsComplete || final.Preview.DiskOnly.Count > 0 || final.Preview.IndexOnly.Count > 0 ||
+            final.Preview.Modified.Count > 0 || (plan.Preview.IncludeExcluded && final.Preview.ExcludedByRule.Count > 0))
+            throw new InvalidOperationException("对账收尾时仍有待处理的路径，请重新预览。");
+    }
+
     public async Task<JobDefinition> ExecuteSyncAsync(
         JobDefinition job,
         IDataConnector connector,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        FolderReconciliationRequest? reconciliation = null)
     {
         var smLogger = _loggerFactory?.CreateLogger<JobStateMachine>();
         var stateMachine = new JobStateMachine(job, _catalog, smLogger);
@@ -76,18 +139,48 @@ public sealed class KnowledgeBaseSyncWorker
 
             // 1. 扫描全部变更项
             var changes = new List<SourceChange>();
-            await foreach (var change in connector.ScanAsync(new SyncRequest(FullScan: true), ct))
+            FolderReconciliationPlan? plan = null;
+            long nextReadRevision = 0;
+            if (reconciliation != null)
             {
-                changes.Add(change);
+                var definition = await _catalog.GetConnectorAsync(connector.Id, ct);
+                if (definition == null || definition.KnowledgeBaseId != job.KnowledgeBaseId)
+                    throw new InvalidOperationException("连接器已变更，请重新预览。");
+                plan = await ReadFolderPlanAsync(definition, reconciliation.IncludeExcluded, ct);
+                if (plan.Preview.PlanToken == null || plan.Preview.PlanToken != reconciliation.PlanToken)
+                    throw new InvalidOperationException("对账预览已过期或文件清单不完整，请重新预览。");
+                if (plan.Preview.RequiresConfirmation && !reconciliation.Confirm)
+                    throw new InvalidOperationException("本次删除规模需要确认，请重新预览后确认。");
+
+                nextReadRevision = plan.Index.ReadRevision;
+                changes.AddRange(plan.Upserts.Select(file => new SourceChange(
+                    ConnectorId: connector.Id, SourceKey: file.SourceKey, Kind: ChangeKind.Upsert,
+                    Locator: file.Locator, SourceRevision: file.SourceRevision)));
+            }
+            else
+            {
+                await foreach (var change in connector.ScanAsync(new SyncRequest(FullScan: true), ct))
+                    changes.Add(change);
             }
 
-            await stateMachine.UpdateProgressAsync(0, changes.Count, ct);
+            await stateMachine.UpdateProgressAsync(0, changes.Count + (plan?.Deletes.Count ?? 0), ct);
 
             // 2. 依次处理并分块提交
             await stateMachine.TransitionToAsync(OperationPhase.Chunking, ct: ct);
 
             int processed = 0;
             int errors = 0;
+            var failureExamples = new List<string>(3);
+            void RecordFailure(string path, string? diagnostic)
+            {
+                errors++;
+                if (plan != null && failureExamples.Count < 3)
+                {
+                    var reason = diagnostic ?? "未返回错误详情";
+                    failureExamples.Add($"{path}（{reason[..Math.Min(reason.Length, 160)]}）");
+                }
+            }
+
 
             foreach (var change in changes)
             {
@@ -120,6 +213,14 @@ public sealed class KnowledgeBaseSyncWorker
 
                     if (extractResult.Status != DocumentParseStatus.Success)
                     {
+                        if (plan != null)
+                        {
+                            RecordFailure(change.SourceKey, $"{extractResult.Status} {extractResult.DiagnosticMessage}");
+                            processed++;
+                            await stateMachine.UpdateProgressAsync(processed, ct: ct);
+                            continue;
+                        }
+
                         _logger?.LogInformation("[KnowledgeBaseSyncWorker] 文档未生成有效文本切片 [{Status}]: {Key}, 诊断信息: {Msg}",
                             extractResult.Status, change.SourceKey, extractResult.DiagnosticMessage);
 
@@ -194,6 +295,8 @@ public sealed class KnowledgeBaseSyncWorker
                         docStatus = "QualityRejected";
                         docDiag = "切片包含过多底层语法噪音或乱码字符，未通过质量准入门禁";
                     }
+                    if (plan != null && chunks.Count == 0)
+                        throw new InvalidOperationException("对账文档未生成可检索切片。");
 
                     // 可选向量提取（纯词法模式下直接旁路跳过）
                     var isPureLexical = string.Equals(specId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase);
@@ -212,6 +315,7 @@ public sealed class KnowledgeBaseSyncWorker
                         }
                         catch (Exception ex)
                         {
+                            if (plan != null) throw;
                             _logger?.LogDebug("[KnowledgeBaseSyncWorker] 模型向量提取未就绪，降级为纯文本索引: {Msg}", ex.Message);
                         }
                     }
@@ -219,9 +323,16 @@ public sealed class KnowledgeBaseSyncWorker
                     await using var lease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
 
                     if (!_enableEmbedding || isPureLexical) await lease.Store.EnsureLexicalIndexAsync(ct);
+                    Func<CancellationToken, Task<bool>>? validateCommit = null;
+                    if (plan is { } currentPlan)
+                        validateCommit = async token =>
+                            await _catalog.GetConnectorAsync(connector.Id, token) == currentPlan.Connector &&
+                            FolderReconciliationPlan.GetMount(currentPlan.Disk.RootPath) == currentPlan.Mount &&
+                            currentPlan.IsCurrentFile(change);
+
                     var batch = new IndexBatch(
                         KnowledgeBaseId: job.KnowledgeBaseId,
-                        ExpectedIndexEpoch: lease.IndexEpochSnapshot,
+                        ExpectedIndexEpoch: plan?.Index.IndexEpoch ?? lease.IndexEpochSnapshot,
                         ExpectedDocumentVersion: 0,
                         ConnectorId: connector.Id,
                         SourceKey: change.SourceKey,
@@ -232,62 +343,28 @@ public sealed class KnowledgeBaseSyncWorker
                         Vectors: vectors,
                         ProducerCohort: specId,
                         ParseStatus: docStatus,
-                        DiagnosticMessage: docDiag
+                        DiagnosticMessage: docDiag,
+                        ExpectedReadRevision: plan != null ? nextReadRevision : null,
+                        Graph: plan != null ? BuildFileGraph(change.SourceKey, textContent, chunks) : null,
+                        ValidateBeforeCommit: validateCommit
                     );
 
                     var commitResult = await lease.Store.CommitDocumentAsync(batch, ct);
                     if (!commitResult.Success)
                     {
                         _logger?.LogWarning("[KnowledgeBaseSyncWorker] 提交文档失败: {Key}, 错误: {Err}", change.SourceKey, commitResult.ErrorMessage);
-                        errors++;
+                        RecordFailure(change.SourceKey, commitResult.ErrorMessage);
+                    }
+                    else if (plan != null)
+                    {
+                        nextReadRevision = commitResult.PublishedReadRevision;
                     }
                     else
                     {
-                        // 提取并同步写入物理单库图谱节点与拓扑边
                         try
                         {
-                            var graphLinks = _linkExtractor.Extract(textContent);
-                            var fileNode = new GraphNode
-                            {
-                                Id = change.SourceKey,
-                                Title = Path.GetFileNameWithoutExtension(change.SourceKey),
-                                Type = "document",
-                                ChunkIds = chunks.Select(c => c.ChunkId).ToList()
-                            };
-                            var extraNodes = new List<GraphNode>();
-                            var edges = new List<GraphEdge>();
-                            foreach (var (target, heading, type, line) in graphLinks)
-                            {
-                                var targetId = target;
-                                if (!string.IsNullOrEmpty(heading))
-                                {
-                                    targetId = $"{target}#{heading}";
-                                    extraNodes.Add(new GraphNode
-                                    {
-                                        Id = targetId,
-                                        Title = heading,
-                                        Type = "heading"
-                                    });
-                                }
-                                else if (type == "tag")
-                                {
-                                    targetId = $"#{target}";
-                                    extraNodes.Add(new GraphNode
-                                    {
-                                        Id = targetId,
-                                        Title = target,
-                                        Type = "tag"
-                                    });
-                                }
-                                edges.Add(new GraphEdge
-                                {
-                                    FromId = change.SourceKey,
-                                    ToId = targetId,
-                                    Type = type,
-                                    LineNumber = line
-                                });
-                            }
-                            await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, fileNode, extraNodes, edges, ct);
+                            var graph = BuildFileGraph(change.SourceKey, textContent, chunks);
+                            await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, graph.Node, graph.ExtraNodes, graph.Edges, ct);
                         }
                         catch (Exception gEx)
                         {
@@ -295,10 +372,10 @@ public sealed class KnowledgeBaseSyncWorker
                         }
                     }
                 }
-                catch (Exception ex)
+                catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _logger?.LogError(ex, "[KnowledgeBaseSyncWorker] 处理文档异常: {Key}", change.SourceKey);
-                    errors++;
+                    RecordFailure(change.SourceKey, ex.Message);
                 }
 
                 processed++;
@@ -306,6 +383,8 @@ public sealed class KnowledgeBaseSyncWorker
             }
 
             await stateMachine.TransitionToAsync(OperationPhase.Publishing, ct: ct);
+            if (plan != null && errors == 0)
+                await ApplyFolderCleanupAsync(job.Id, plan, nextReadRevision, stateMachine, processed, ct);
 
             var finalStatus = errors == 0 ? JobStatus.Succeeded :
                 (errors < processed ? JobStatus.PartiallySucceeded : JobStatus.Failed);
@@ -313,7 +392,10 @@ public sealed class KnowledgeBaseSyncWorker
             await stateMachine.TransitionToAsync(
                 OperationPhase.None,
                 finalStatus,
-                errorMessage: errors > 0 ? $"{errors} 个文档处理失败" : null,
+                errorMessage: errors > 0
+                    ? (plan == null ? $"{errors} 个文档处理失败"
+                        : $"{errors} 个文档处理失败，旧索引已保留。{string.Join("、", failureExamples)}")
+                    : null,
                 ct: ct);
 
             return stateMachine.CurrentJob;
@@ -329,6 +411,52 @@ public sealed class KnowledgeBaseSyncWorker
             await stateMachine.TransitionToAsync(OperationPhase.None, JobStatus.Failed, errorMessage: ex.Message, ct: CancellationToken.None);
             return stateMachine.CurrentJob;
         }
+    }
+
+    private IndexFileGraph BuildFileGraph(string sourceKey, string textContent, IReadOnlyList<ChunkData> chunks)
+    {
+        var graphLinks = _linkExtractor.Extract(textContent);
+        var fileNode = new GraphNode
+        {
+            Id = sourceKey,
+            Title = Path.GetFileNameWithoutExtension(sourceKey),
+            Type = "document",
+            ChunkIds = chunks.Select(c => c.ChunkId).ToList()
+        };
+        var extraNodes = new List<GraphNode>();
+        var edges = new List<GraphEdge>();
+        foreach (var (target, heading, type, line) in graphLinks)
+        {
+            var targetId = target;
+            if (!string.IsNullOrEmpty(heading))
+            {
+                targetId = $"{target}#{heading}";
+                extraNodes.Add(new GraphNode
+                {
+                    Id = targetId,
+                    Title = heading,
+                    Type = "heading"
+                });
+            }
+            else if (type == "tag")
+            {
+                targetId = $"#{target}";
+                extraNodes.Add(new GraphNode
+                {
+                    Id = targetId,
+                    Title = target,
+                    Type = "tag"
+                });
+            }
+            edges.Add(new GraphEdge
+            {
+                FromId = sourceKey,
+                ToId = targetId,
+                Type = type,
+                LineNumber = line
+            });
+        }
+        return new(fileNode, extraNodes, edges);
     }
 
     public static IReadOnlyList<ChunkData> ChunkTextWithSpec(

@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using ReferenceRAG.Core.Models;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 
@@ -277,7 +278,12 @@ public sealed record IndexBatch(
     string? ProducerCohort = null,
     string? EmbeddingSpecHash = null,
     string? ParseStatus = null,
-    string? DiagnosticMessage = null);
+    string? DiagnosticMessage = null,
+    long? ExpectedReadRevision = null,
+    IndexFileGraph? Graph = null,
+    [property: JsonIgnore] Func<CancellationToken, Task<bool>>? ValidateBeforeCommit = null);
+
+public sealed record IndexFileGraph(GraphNode Node, IReadOnlyList<GraphNode> ExtraNodes, IReadOnlyList<GraphEdge> Edges);
 
 /// <summary>
 /// 文档提交结果

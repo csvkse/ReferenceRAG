@@ -11,10 +11,11 @@ import { useAsyncJob } from '/core/jobs/useAsyncJob.js';
 import { createReindexDrawerMachine } from '/core/jobs/ReindexDrawerMachine.js';
 import { normalizeReindexJob, toReindexShape, isTerminalStatus } from '/core/jobs/reindex-model.js';
 import FolderPickerModal from '/app/components/FolderPickerModal.js';
+import FolderReconciliationModal from '/app/components/FolderReconciliationModal.js';
 
 const component = /*@__PURE__*/ _defineComponent({
     ...{ name: 'KnowledgeBases' },
-    components: { FolderPickerModal },
+    components: { FolderPickerModal, FolderReconciliationModal },
     __name: 'KnowledgeBases',
     setup(__props, { expose: __expose }) {
         __expose();
@@ -856,6 +857,16 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
+        const reconciliationTarget = ref(null);
+        const openFolderReconciliation = (conn) => {
+            reconciliationTarget.value = { kbId: currentKb.value.id, connectorId: conn.id, targetPath: conn.targetPath };
+        };
+        const onReconciliationSubmitted = (jobId) => {
+            reconciliationTarget.value = null;
+            message.success('已提交对账同步作业 ' + jobId);
+        };
+        const { getFolderReconciliation, applyFolderReconciliation } = knowledgeBasesApi;
+
         // 同步当前知识库的所有连接器
         const handleSyncAllConnectors = async () => {
             if (!currentKb.value || currentConnectors.value.length === 0) return;
@@ -1377,6 +1388,7 @@ const component = /*@__PURE__*/ _defineComponent({
             loadKnowledgeBases, loadEmbeddingSpecs, handleProviderChange, handleDiscoverRemoteModels, handleProbeDimension,
             handleCreateSubmit, openConnectorsDrawer, loadCurrentConnectors, handleAddConnector, handleDeleteConnector,
             handleTriggerSync, handleSyncAllConnectors, getReachabilityTagType, getReachabilityText, handleDeleteKnowledgeBase,
+            reconciliationTarget, openFolderReconciliation, onReconciliationSubmitted, getFolderReconciliation, applyFolderReconciliation,
             get FolderPickerModal() { return FolderPickerModal; },
             get NTag() { return NTag; },
             get NButton() { return NButton; },
@@ -1874,6 +1886,9 @@ component.template = `
                           <template #icon><n-icon :component="PlayOutline" /></template>
                           立即同步
                         </n-button>
+                        <n-button v-if="['folder', 'localfolder'].includes(conn.kind?.toLowerCase())" size="small" secondary @click="openFolderReconciliation(conn)">
+                          对账预览
+                        </n-button>
                         <n-button size="small" secondary @click="openEditConnectorModal(conn)">
                           <template #icon><n-icon :component="CreateOutline" /></template>
                           编辑
@@ -1895,6 +1910,10 @@ component.template = `
         </n-space>
       </n-drawer-content>
     </n-drawer>
+
+    <folder-reconciliation-modal v-if="reconciliationTarget" :target="reconciliationTarget"
+      :load-preview="getFolderReconciliation" :submit-plan="applyFolderReconciliation"
+      @close="reconciliationTarget = null" @submitted="onReconciliationSubmitted" />
 
     <!-- Folder Picker Modal for Web Mode -->
     <folder-picker-modal

@@ -287,4 +287,30 @@ public sealed class JobRecoveryAndLifecycleGateTests : IDisposable
         Assert.NotNull(secondJob);
         Assert.NotEqual(firstJob.Id, secondJob.Id);
     }
+
+    [Fact]
+    public async Task CancelledEnqueue_EndsSavedJobAndReleasesKnowledgeBase()
+    {
+        var now = DateTime.UtcNow;
+        const string kbId = "kb-enqueue-cancel";
+        await _catalogStore.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition(kbId, "Queue test", null, true,
+            1, 1, "spec_lexical_only", now, now));
+        await _catalogStore.SaveConnectorAsync(new ConnectorDefinition("conn", kbId, "LocalFolder", _tempDir,
+            "*.md", 1, true, now, now));
+        var queue = new Mock<IKnowledgeBaseJobQueue>();
+        queue.SetupSequence(q => q.EnqueueAsync(It.IsAny<KnowledgeBaseJobRequest>(), It.IsAny<CancellationToken>()))
+            .Throws(new OperationCanceledException()).Returns(ValueTask.CompletedTask);
+        var coordinator = new KnowledgeBaseJobCoordinator();
+        var service = new KnowledgeBaseService(_catalogStore, Mock.Of<IKnowledgeBaseStorageManager>(),
+            jobCoordinator: coordinator, jobQueue: queue.Object);
+
+        await Assert.ThrowsAsync<OperationCanceledException>(() => service.TriggerSyncJobAsync(kbId, "conn"));
+        var cancelled = Assert.Single(await service.ListJobsAsync(kbId));
+        Assert.Equal(JobStatus.Cancelled, cancelled.Status);
+        Assert.NotNull(cancelled.FinishedAt);
+
+        var retry = await service.TriggerSyncJobAsync(kbId, "conn");
+        Assert.Equal(JobStatus.Queued, retry.Status);
+        coordinator.EndJob(kbId, retry.Id);
+    }
 }

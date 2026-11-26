@@ -970,6 +970,12 @@ public class RerankConfig
 /// </summary>
 public class IndexingConfig
 {
+    /// <summary>文件夹对账达到此删除数量时需要额外确认。</summary>
+    public int ReconciliationConfirmationCount { get; set; } = 100;
+
+    /// <summary>文件夹对账达到此删除比例时需要额外确认。</summary>
+    public double ReconciliationConfirmationRatio { get; set; } = 0.2;
+
     /// <summary>是否在索引时生成向量；关闭时使用词法索引。</summary>
     public bool EmbeddingEnabled { get; set; } = true;
 

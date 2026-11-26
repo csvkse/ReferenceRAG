@@ -326,6 +326,12 @@ export const knowledgeBasesApi = {
     addConnector: (id, data) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/connectors`, data),
     updateConnector: (id, connectorId, data) => api.put(`/knowledge-bases/${encodeURIComponent(id)}/connectors/${encodeURIComponent(connectorId)}`, data),
     deleteConnector: (id, connectorId, cascade = true) => api.delete(`/knowledge-bases/${encodeURIComponent(id)}/connectors/${encodeURIComponent(connectorId)}`, { params: { cascade } }),
+    getFolderReconciliation: (id, connectorId, includeExcluded) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/connectors/${encodeURIComponent(connectorId)}/reconciliation`, {
+        params: includeExcluded ? { includeExcluded: true } : undefined
+    }),
+    applyFolderReconciliation: (id, connectorId, reconciliationToken, confirmReconciliation, includeExcluded) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/jobs`, {
+        connectorId, reconciliationToken, confirmReconciliation, includeExcluded
+    }),
     triggerSync: (id, connectorId) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/jobs`, { connectorId }),
     getEmbeddingSpecs: () => api.get('/knowledge-bases/embedding-specs'),
     createEmbeddingSpec: (spec) => api.post('/knowledge-bases/embedding-specs', spec),

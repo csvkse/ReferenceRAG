@@ -1187,6 +1187,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             }
 
             // 2. 查询当前文档版本
+            if (batch.ExpectedReadRevision is long expectedRevision && currentManifest.ReadRevision != expectedRevision)
+                return new CommitResult(false, 0, currentManifest.ReadRevision, "索引读取修订已变更，请重新预览。");
+
             long nextDocVersion = 1;
             string docId;
             using (var checkCmd = conn.CreateCommand())
@@ -1370,6 +1373,19 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 await lexGen.ExecuteNonQueryAsync(ct);
             }
 
+            if (batch.Graph is { } graph)
+            {
+                if (await HasFileGraphOwnerAsync(conn, tx, batch.SourceKey, batch.ConnectorId, ct))
+                    await UpsertGraphNodeRowsAsync(conn, tx, graph.Node, preserveExisting: true, ct);
+                else
+                    await UpsertFileGraphRowsAsync(conn, tx, batch.SourceKey, graph, ct);
+
+                await RefreshFileGraphChunksAsync(conn, tx, batch.SourceKey, ct);
+            }
+
+            if (batch.ValidateBeforeCommit != null && !await batch.ValidateBeforeCommit(ct))
+                return new CommitResult(false, nextDocVersion - 1, currentManifest.ReadRevision, "源文件或连接器已变更，请重新预览。");
+            ct.ThrowIfCancellationRequested();
             tx.Commit();
             InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId).Invalidate();
             return new CommitResult(true, nextDocVersion, nextReadRevision);
@@ -2276,35 +2292,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
             if (docId == null) return false;
 
-            await InvalidateShadowRowsAsync(conn, tx, chunkId: null, documentId: docId, connectorId: null, ct);
-
-            if (await HasLexicalIndexAsync(conn, tx, ct))
-            {
-                using var lexicalDelete = conn.CreateCommand();
-                lexicalDelete.Transaction = tx;
-                lexicalDelete.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id=@doc_id";
-                lexicalDelete.Parameters.AddWithValue("@doc_id", docId);
-                await lexicalDelete.ExecuteNonQueryAsync(ct);
-            }
-
-            using (var delCmd = conn.CreateCommand())
-            {
-                delCmd.Transaction = tx;
-                delCmd.CommandText = @"
-                    DELETE FROM fts_chunks WHERE document_id = @doc_id;
-                    DELETE FROM chunk_vectors WHERE document_id = @doc_id;
-                    DELETE FROM chunks WHERE document_id = @doc_id;
-                    DELETE FROM documents WHERE id = @doc_id;
-                    UPDATE kb_manifest
-                    SET read_revision = read_revision + 1,
-                        updated_at = @now
-                    WHERE kb_id = @kb_id;
-                ";
-                delCmd.Parameters.AddWithValue("@doc_id", docId);
-                delCmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
-                delCmd.Parameters.AddWithValue("@kb_id", KnowledgeBaseId);
-                await delCmd.ExecuteNonQueryAsync(ct);
-            }
+            var hasLexical = await HasLexicalIndexAsync(conn, tx, ct);
+            await DeleteDocumentRowsAsync(conn, tx, docId, hasLexical, ct);
+            await AdvanceDeletedDocumentRevisionAsync(conn, tx, advanceVectorGeneration: false, ct);
 
             tx.Commit();
             return true;
@@ -2313,6 +2303,217 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         {
             _writeGate.Release();
         }
+    }
+
+    public async Task<ConnectorIndexSnapshot> GetConnectorIndexSnapshotAsync(string connectorId, CancellationToken ct = default)
+    {
+        ct.ThrowIfCancellationRequested();
+        using var conn = CreateConnection(readOnly: true);
+        using var tx = conn.BeginTransaction(deferred: true);
+        var (indexEpoch, readRevision) = await GetIndexFenceAsync(conn, tx, ct);
+        var documents = new List<ConnectorIndexedDocument>();
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT id, source_key, locator, source_revision, document_version, parse_status
+            FROM documents
+            WHERE connector_id = @connector
+            ORDER BY source_key;
+            """;
+        cmd.Parameters.AddWithValue("@connector", connectorId);
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            ct.ThrowIfCancellationRequested();
+            documents.Add(new ConnectorIndexedDocument(
+                reader.GetString(0), reader.GetString(1),
+                reader.IsDBNull(2) ? null : reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetInt64(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5)));
+        }
+        return new ConnectorIndexSnapshot(indexEpoch, readRevision, documents.AsReadOnly());
+    }
+
+    public async Task<ConnectorIndexDeleteResult> DeleteConnectorIndexDocumentsAsync(
+        string connectorId,
+        long expectedIndexEpoch,
+        long expectedReadRevision,
+        IReadOnlyList<ConnectorIndexDeleteCandidate> candidates,
+        CancellationToken ct = default,
+        Func<CancellationToken, Task<bool>>? validateBeforeCommit = null)
+    {
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(candidates.Count, 100, nameof(candidates));
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var tx = conn.BeginTransaction();
+            var (indexEpoch, readRevision) = await GetIndexFenceAsync(conn, tx, ct);
+            if (expectedIndexEpoch != indexEpoch || expectedReadRevision != readRevision)
+                return new ConnectorIndexDeleteResult(false, 0, readRevision);
+            if (candidates.Count == 0)
+                return new ConnectorIndexDeleteResult(true, 0, readRevision);
+
+            using var check = conn.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = """
+                SELECT 1 FROM documents
+                WHERE id = @id AND connector_id = @connector AND source_key = @key AND document_version = @version;
+                """;
+            check.Parameters.AddWithValue("@connector", connectorId);
+            var id = check.Parameters.Add("@id", SqliteType.Text);
+            var key = check.Parameters.Add("@key", SqliteType.Text);
+            var version = check.Parameters.Add("@version", SqliteType.Integer);
+            var hasLexical = await HasLexicalIndexAsync(conn, tx, ct);
+
+            foreach (var candidate in candidates)
+            {
+                ct.ThrowIfCancellationRequested();
+                id.Value = candidate.DocumentId;
+                key.Value = candidate.SourceKey;
+                version.Value = candidate.Version;
+                if (await check.ExecuteScalarAsync(ct) == null)
+                    return new ConnectorIndexDeleteResult(false, 0, readRevision);
+
+                await DeleteDocumentRowsAsync(conn, tx, candidate.DocumentId, hasLexical, ct);
+                await DeleteUnownedFileGraphAsync(conn, tx, candidate.SourceKey, ct);
+            }
+
+            // 向量代次使旧读事务载入的内存投影在后续召回时自动失效。
+            await AdvanceDeletedDocumentRevisionAsync(conn, tx, advanceVectorGeneration: true, ct);
+            if (validateBeforeCommit != null && !await validateBeforeCommit(ct))
+                return new ConnectorIndexDeleteResult(false, 0, readRevision);
+            ct.ThrowIfCancellationRequested();
+            tx.Commit();
+            return new ConnectorIndexDeleteResult(true, candidates.Count, readRevision + 1);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    private async Task<(long IndexEpoch, long ReadRevision)> GetIndexFenceAsync(
+        SqliteConnection conn, SqliteTransaction tx, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT index_epoch, read_revision FROM kb_manifest WHERE kb_id = @kb_id;";
+        cmd.Parameters.AddWithValue("@kb_id", KnowledgeBaseId);
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        if (!await reader.ReadAsync(ct)) throw new InvalidOperationException("知识库索引清单不存在。");
+        return (reader.GetInt64(0), reader.GetInt64(1));
+    }
+
+    private static async Task DeleteDocumentRowsAsync(
+        SqliteConnection conn, SqliteTransaction tx, string docId, bool hasLexical, CancellationToken ct)
+    {
+        await InvalidateShadowRowsAsync(conn, tx, chunkId: null, documentId: docId, connectorId: null, ct);
+
+        if (hasLexical)
+        {
+            using var lexicalDelete = conn.CreateCommand();
+            lexicalDelete.Transaction = tx;
+            lexicalDelete.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id = @doc_id;";
+            lexicalDelete.Parameters.AddWithValue("@doc_id", docId);
+            await lexicalDelete.ExecuteNonQueryAsync(ct);
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            DELETE FROM fts_chunks WHERE document_id = @doc_id;
+            DELETE FROM chunk_vectors WHERE document_id = @doc_id;
+            DELETE FROM chunks WHERE document_id = @doc_id;
+            DELETE FROM documents WHERE id = @doc_id;
+            """;
+        cmd.Parameters.AddWithValue("@doc_id", docId);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private async Task AdvanceDeletedDocumentRevisionAsync(
+        SqliteConnection conn, SqliteTransaction tx, bool advanceVectorGeneration, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE kb_manifest
+            SET read_revision = read_revision + 1,
+                vector_generation = vector_generation + @vector_delta,
+                updated_at = @now
+            WHERE kb_id = @kb_id;
+            """;
+        cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+        cmd.Parameters.AddWithValue("@kb_id", KnowledgeBaseId);
+        cmd.Parameters.AddWithValue("@vector_delta", advanceVectorGeneration ? 1 : 0);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task DeleteUnownedFileGraphAsync(
+        SqliteConnection conn, SqliteTransaction tx, string sourceKey, CancellationToken ct)
+    {
+        if (await HasFileGraphOwnerAsync(conn, tx, sourceKey, excludingConnector: null, ct))
+            await RefreshFileGraphChunksAsync(conn, tx, sourceKey, ct);
+        else
+            await DeleteFileGraphRowsAsync(conn, tx, sourceKey, deleteFileNode: true, ct);
+    }
+
+    private static async Task<bool> HasFileGraphOwnerAsync(
+        SqliteConnection conn, SqliteTransaction tx, string sourceKey, string? excludingConnector, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            SELECT 1 FROM documents
+            WHERE source_key = @key AND (@connector IS NULL OR connector_id <> @connector)
+            LIMIT 1;
+            """;
+        cmd.Parameters.AddWithValue("@key", sourceKey);
+        cmd.Parameters.AddWithValue("@connector", (object?)excludingConnector ?? DBNull.Value);
+        return await cmd.ExecuteScalarAsync(ct) != null;
+    }
+
+    private static async Task RefreshFileGraphChunksAsync(
+        SqliteConnection conn, SqliteTransaction tx, string sourceKey, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            UPDATE graph_nodes SET chunk_ids = (
+                SELECT json_group_array(id) FROM (
+                    SELECT c.id FROM chunks c JOIN documents d ON d.id = c.document_id
+                    WHERE d.source_key = @key ORDER BY d.connector_id, c.ordinal, c.id
+                )
+            ) WHERE id = @key;
+            """;
+        cmd.Parameters.AddWithValue("@key", sourceKey);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    private static async Task DeleteFileGraphRowsAsync(
+        SqliteConnection conn, SqliteTransaction tx, string sourceKey, bool deleteFileNode, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            WITH removed_headings(id) AS (
+                SELECT id FROM graph_nodes
+                WHERE type = 'heading' AND id >= @heading_start AND id < @heading_end
+            )
+            DELETE FROM graph_edges
+            WHERE from_id = @key OR (@deleteFileNode AND to_id = @key)
+                OR from_id IN (SELECT id FROM removed_headings) OR to_id IN (SELECT id FROM removed_headings);
+            DELETE FROM graph_nodes
+            WHERE (@deleteFileNode AND id = @key) OR (type = 'heading' AND id >= @heading_start AND id < @heading_end);
+            """;
+        cmd.Parameters.AddWithValue("@key", sourceKey);
+        cmd.Parameters.AddWithValue("@deleteFileNode", deleteFileNode);
+        // 节点 ID 按二进制排序，“#” 的下一个字符是 “$”。范围查询只匹配该文件的标题前缀。
+        cmd.Parameters.AddWithValue("@heading_start", sourceKey + "#");
+        cmd.Parameters.AddWithValue("@heading_end", sourceKey + "$");
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private static async Task<IndexManifest> GetManifestInternalAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken ct)
@@ -2625,85 +2826,71 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         CancellationToken ct = default)
     {
         await InitializeAsync(ct);
-        var nodeList = extraNodes.ToList();
-        var edgeList = edges.ToList();
-        var prefix = EscapeLikePattern(fileNodeId) + "#%";
+        var graph = new IndexFileGraph(fileNode, extraNodes.ToArray(), edges.ToArray());
 
         await _writeGate.WaitAsync(ct);
         try
         {
             using var conn = CreateConnection();
             using var tx = conn.BeginTransaction();
-
-            void Exec(string sql, Action<SqliteCommand>? bind = null)
-            {
-                using var c = conn.CreateCommand();
-                c.CommandText = sql;
-                c.Transaction = tx;
-                bind?.Invoke(c);
-                c.ExecuteNonQuery();
-            }
-
-            Exec("DELETE FROM graph_edges WHERE from_id = @id",
-                c => c.Parameters.AddWithValue("@id", fileNodeId));
-            Exec("DELETE FROM graph_edges WHERE from_id LIKE @p ESCAPE '\\' OR to_id LIKE @p ESCAPE '\\'",
-                c => c.Parameters.AddWithValue("@p", prefix));
-            Exec("DELETE FROM graph_nodes WHERE id LIKE @p ESCAPE '\\'",
-                c => c.Parameters.AddWithValue("@p", prefix));
-
-            const string upsertNodeSql = """
-                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
-                VALUES (@id, @title, @type, @chunkIds, @metadata)
-                ON CONFLICT(id) DO UPDATE SET
-                    title     = excluded.title,
-                    type      = excluded.type,
-                    chunk_ids = excluded.chunk_ids,
-                    metadata  = excluded.metadata
-                """;
-
-            void UpsertNode(GraphNode node)
-            {
-                using var c = conn.CreateCommand();
-                c.CommandText = upsertNodeSql;
-                c.Transaction = tx;
-                c.Parameters.AddWithValue("@id", node.Id);
-                c.Parameters.AddWithValue("@title", node.Title);
-                c.Parameters.AddWithValue("@type", node.Type);
-                c.Parameters.AddWithValue("@chunkIds", JsonSerializer.Serialize(node.ChunkIds));
-                c.Parameters.AddWithValue("@metadata", JsonSerializer.Serialize(node.Metadata));
-                c.ExecuteNonQuery();
-            }
-
-            UpsertNode(fileNode);
-            foreach (var n in nodeList) UpsertNode(n);
-
-            if (edgeList.Count > 0)
-            {
-                const string upsertEdgeSql = """
-                    INSERT INTO graph_edges (from_id, to_id, type, line_number)
-                    VALUES (@from, @to, @type, @line)
-                    ON CONFLICT(from_id, to_id, type) DO UPDATE SET line_number = excluded.line_number
-                    """;
-                using var ec = conn.CreateCommand();
-                ec.CommandText = upsertEdgeSql;
-                ec.Transaction = tx;
-                var pFrom = ec.Parameters.Add("@from", SqliteType.Text);
-                var pTo = ec.Parameters.Add("@to", SqliteType.Text);
-                var pType = ec.Parameters.Add("@type", SqliteType.Text);
-                var pLine = ec.Parameters.Add("@line", SqliteType.Integer);
-                foreach (var e in edgeList)
-                {
-                    pFrom.Value = e.FromId;
-                    pTo.Value = e.ToId;
-                    pType.Value = e.Type;
-                    pLine.Value = e.LineNumber;
-                    ec.ExecuteNonQuery();
-                }
-            }
-
+            await UpsertFileGraphRowsAsync(conn, tx, fileNodeId, graph, ct);
             tx.Commit();
         }
         finally { _writeGate.Release(); }
+    }
+
+    private static async Task UpsertFileGraphRowsAsync(
+        SqliteConnection conn, SqliteTransaction tx, string fileNodeId, IndexFileGraph graph, CancellationToken ct)
+    {
+        await DeleteFileGraphRowsAsync(conn, tx, fileNodeId, deleteFileNode: false, ct);
+        await UpsertGraphNodeRowsAsync(conn, tx, graph.Node, preserveExisting: false, ct);
+        foreach (var node in graph.ExtraNodes)
+            await UpsertGraphNodeRowsAsync(conn, tx, node, preserveExisting: false, ct);
+
+        if (graph.Edges.Count == 0) return;
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO graph_edges (from_id, to_id, type, line_number)
+            VALUES (@from, @to, @type, @line)
+            ON CONFLICT(from_id, to_id, type) DO UPDATE SET line_number = excluded.line_number
+            """;
+        var from = cmd.Parameters.Add("@from", SqliteType.Text);
+        var to = cmd.Parameters.Add("@to", SqliteType.Text);
+        var type = cmd.Parameters.Add("@type", SqliteType.Text);
+        var line = cmd.Parameters.Add("@line", SqliteType.Integer);
+        foreach (var edge in graph.Edges)
+        {
+            from.Value = edge.FromId;
+            to.Value = edge.ToId;
+            type.Value = edge.Type;
+            line.Value = edge.LineNumber;
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+    }
+
+    private static async Task UpsertGraphNodeRowsAsync(
+        SqliteConnection conn, SqliteTransaction tx, GraphNode node, bool preserveExisting, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
+            VALUES (@id, @title, @type, @chunkIds, @metadata)
+            ON CONFLICT(id) DO UPDATE SET
+                title     = excluded.title,
+                type      = excluded.type,
+                chunk_ids = excluded.chunk_ids,
+                metadata  = excluded.metadata
+            WHERE NOT @preserveExisting;
+            """;
+        cmd.Parameters.AddWithValue("@id", node.Id);
+        cmd.Parameters.AddWithValue("@title", node.Title);
+        cmd.Parameters.AddWithValue("@type", node.Type);
+        cmd.Parameters.AddWithValue("@chunkIds", JsonSerializer.Serialize(node.ChunkIds));
+        cmd.Parameters.AddWithValue("@metadata", JsonSerializer.Serialize(node.Metadata));
+        cmd.Parameters.AddWithValue("@preserveExisting", preserveExisting);
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     public async Task<GraphNode?> GetNodeAsync(string nodeId, CancellationToken ct = default)

@@ -169,6 +169,8 @@ public sealed class KnowledgeBaseScopePropagationGateTests : IDisposable
         }
 
         public Task<bool> ExistsAsync(string knowledgeBaseId, CancellationToken ct = default) => Task.FromResult(_stores.ContainsKey(knowledgeBaseId));
+        public Task<ConnectorIndexSnapshot> ReadConnectorIndexSnapshotAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default)
+            => throw new NotSupportedException();
         public Task DeleteKnowledgeBaseAsync(string knowledgeBaseId, CancellationToken ct = default) => Task.CompletedTask;
         public Task BackupKnowledgeBaseAsync(string knowledgeBaseId, string backupFilePath, CancellationToken ct = default) => Task.CompletedTask;
         public Task RestoreKnowledgeBaseAsync(string knowledgeBaseId, string backupFilePath, CancellationToken ct = default) => Task.CompletedTask;

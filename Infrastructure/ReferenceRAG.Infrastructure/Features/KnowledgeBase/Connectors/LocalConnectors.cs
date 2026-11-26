@@ -38,63 +38,19 @@ public sealed class LocalFolderConnector : IDataConnector
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
 
-        if (!Directory.Exists(RootPath))
+        var snapshot = FolderFileInventory.Capture(RootPath, FilePattern, ct);
+        if (!snapshot.IsComplete)
         {
-            _logger?.LogWarning("[LocalFolderConnector] 目标目录不存在: {RootPath}", RootPath);
-            yield break;
+            _logger?.LogWarning("[LocalFolderConnector] 目录清单不完整: {RootPath} ({ErrorCount} 个错误)",
+                RootPath, snapshot.Errors.Count);
+            throw new IOException($"目录清单不完整 ({snapshot.Errors.Count} 个错误): {snapshot.Errors[0]}");
         }
 
-        var patterns = FilePattern.Split([';', '|', ','], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (patterns.Length == 0) patterns = ["*.*"];
-
-        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-
-        foreach (var pattern in patterns)
+        foreach (var file in snapshot.Files)
         {
-            IEnumerable<string> files;
-            try
-            {
-                files = Directory.EnumerateFiles(RootPath, pattern, SearchOption.AllDirectories);
-            }
-            catch (Exception ex)
-            {
-                _logger?.LogError(ex, "[LocalFolderConnector] 枚举文件失败: {Path} ({Pattern})", RootPath, pattern);
-                continue;
-            }
-
-            foreach (var filePath in files)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                string sourceKey;
-                try
-                {
-                    sourceKey = Path.GetRelativePath(RootPath, filePath).Replace('\\', '/');
-                }
-                catch
-                {
-                    sourceKey = Path.GetFileName(filePath);
-                }
-
-                if (!seenKeys.Add(sourceKey)) continue;
-
-                string? revision = null;
-                try
-                {
-                    var fileInfo = new FileInfo(filePath);
-                    revision = $"{fileInfo.LastWriteTimeUtc.Ticks}_{fileInfo.Length}";
-                }
-                catch { }
-
-                yield return new SourceChange(
-                    ConnectorId: Id,
-                    SourceKey: sourceKey,
-                    Kind: ChangeKind.Upsert,
-                    Locator: filePath,
-                    SourceRevision: revision);
-
-                await Task.Yield();
-            }
+            ct.ThrowIfCancellationRequested();
+            yield return new SourceChange(Id, file.SourceKey, ChangeKind.Upsert, file.Locator, file.SourceRevision);
+            await Task.Yield();
         }
     }
 

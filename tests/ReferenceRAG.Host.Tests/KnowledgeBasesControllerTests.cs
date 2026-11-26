@@ -1,9 +1,12 @@
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging.Abstractions;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Features.Search.Fusion;
+using ReferenceRAG.Core.Models;
 using ReferenceRAG.Service.Controllers;
 using Xunit;
 
@@ -43,6 +46,43 @@ public class KnowledgeBasesControllerTests : IDisposable
             }
         }
         catch { }
+    }
+
+    [Fact]
+    public async Task FolderReconciliationPreview_PreservesIndexAndEnforcesKnowledgeBaseScope()
+    {
+        var controller = new KnowledgeBasesController(_kbService, NullLogger<KnowledgeBasesController>.Instance)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        var kb = await _kbService.CreateKnowledgeBaseAsync("Preview test", null);
+        var root = Directory.CreateDirectory(Path.Combine(_tempDir, "notes")).FullName;
+        var connector = await _kbService.AddConnectorAsync(kb.Id, "LocalFolder", root, "*.md");
+        await File.WriteAllTextAsync(Path.Combine(root, "new.md"), "new local file");
+        var ct = CancellationToken.None;
+
+        controller.HttpContext.Items["CurrentApiKey"] = new ApiKeyEntity
+        {
+            SourceScopeMode = "custom",
+            AllowedKnowledgeBaseIds = "[\"other-kb\"]"
+        };
+        var deniedPreview = await controller.PreviewFolderReconciliation(kb.Id, connector.Id, false, ct);
+        Assert.Equal(StatusCodes.Status403Forbidden, Assert.IsType<ObjectResult>(deniedPreview.Result).StatusCode);
+        var deniedApply = await controller.TriggerSyncJob(kb.Id, new TriggerJobRequest(connector.Id, "token", true), ct);
+        Assert.Equal(StatusCodes.Status403Forbidden, Assert.IsType<ObjectResult>(deniedApply.Result).StatusCode);
+
+        controller.HttpContext.Items.Remove("CurrentApiKey");
+        var result = await controller.PreviewFolderReconciliation(kb.Id, connector.Id, false, ct);
+        var preview = Assert.IsType<FolderReconciliationPreview>(Assert.IsType<OkObjectResult>(result.Result).Value);
+        Assert.True(preview.IsComplete);
+        Assert.Equal(0, preview.IndexCount);
+        Assert.Equal("new.md", Assert.Single(preview.DiskOnly));
+        Assert.Empty(await _kbService.ListJobsAsync(kb.Id));
+
+        await File.WriteAllTextAsync(Path.Combine(root, "another.md"), "preview became stale");
+        var stale = await controller.TriggerSyncJob(kb.Id, new TriggerJobRequest(connector.Id, preview.PlanToken, true), ct);
+        Assert.IsType<ConflictObjectResult>(stale.Result);
+        Assert.Empty(await _kbService.ListJobsAsync(kb.Id));
     }
 
     [Fact]

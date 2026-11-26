@@ -374,7 +374,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 })
             },
             {
-                title: '文件数',
+                title: '索引文档数',
                 key: 'fileCount',
                 width: 100,
                 // 连接器行同样展示物理计数：计数已由 per-KB kb.db 聚合而来，
@@ -548,6 +548,10 @@ const component = /*@__PURE__*/ _defineComponent({
                 const response = await sourcesApi.scan(source.name);
                 loadingMsg.destroy();
                 const res = response.data;
+                const scanComplete = res.isComplete !== false;
+                const countDifference = scanComplete && Number.isInteger(source.fileCount)
+                    ? source.fileCount - res.totalFiles
+                    : null;
                 const extSummary = Object.entries(res.extensions || {})
                     .map(([ext, count]) => `${ext} (${count}个)`)
                     .join(', ') || '无';
@@ -569,11 +573,18 @@ const component = /*@__PURE__*/ _defineComponent({
                         h('div', { style: 'background: rgba(128,128,128,0.06); padding: 8px 12px; border-radius: 6px; font-size: 13px;' }, [
                             h('div', `📂 物理路径: ${source.path}`),
                             h('div', `🎯 匹配规则: ${Array.isArray(source.filePatterns) ? source.filePatterns.join(', ') : (source.filePatterns || '*.md, *.txt')}`),
-                            h('div', { style: 'margin-top: 4px; font-weight: bold; color: ' + (res.totalFiles > 0 ? '#18a058' : '#d03050') }, `📊 ${res.message || (res.totalFiles + ' 个文件匹配')}`)
+                            h('div', { style: 'margin-top: 4px; font-weight: bold; color: ' + (scanComplete ? '#18a058' : '#d03050') }, `📊 ${res.message || (res.totalFiles + ' 个文件匹配')}`)
                         ]),
                         h('div', { style: 'font-size: 12px;' }, [
                             h('div', `磁盘总文件数: ${res.totalDiskFiles ?? res.totalFiles} 个 (包含的所有后缀: ${diskExtSummary})`),
-                            h('div', `规则匹配文件数: ${res.totalFiles} 个 (匹配的后缀: ${extSummary})`)
+                            h('div', `规则匹配文件数: ${res.totalFiles} 个 (匹配的后缀: ${extSummary})`),
+                            Number.isInteger(source.fileCount)
+                                ? h('div', `列表索引文档数 ${source.fileCount.toLocaleString()} 条`)
+                                : null,
+                            countDifference != null
+                                ? h('div', `索引文档数减去匹配文件数为 ${countDifference.toLocaleString()}`)
+                                : null,
+                            ...(!scanComplete ? (res.errors || []).slice(0, 3).map(error => h('div', error)) : [])
                         ]),
                         res.files && res.files.length > 0 ? h('div', [
                             h('div', { style: 'font-size: 12px; font-weight: bold; margin-bottom: 4px;' }, `匹配文件预览 (前 ${fileItems.length} 个):`),

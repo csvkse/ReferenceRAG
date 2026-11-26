@@ -114,6 +114,19 @@ public sealed class KnowledgeBaseStorageManager : IKnowledgeBaseStorageManager, 
         return Task.FromResult(File.Exists(dbPath));
     }
 
+    public async Task<ConnectorIndexSnapshot> ReadConnectorIndexSnapshotAsync(
+        string knowledgeBaseId, string connectorId, CancellationToken ct = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var databasePath = GetKbDbPath(knowledgeBaseId);
+        if (!File.Exists(databasePath))
+            throw new InvalidOperationException("知识库索引文件不可访问，无法生成对账预览。");
+
+        // Preview must never initialize or create a database.
+        using var store = new SqliteKnowledgeBaseStore(knowledgeBaseId, databasePath);
+        return await store.GetConnectorIndexSnapshotAsync(connectorId, ct);
+    }
+
     public async Task DeleteKnowledgeBaseAsync(string knowledgeBaseId, CancellationToken ct = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);

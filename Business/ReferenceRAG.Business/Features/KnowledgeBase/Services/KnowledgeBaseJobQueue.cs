@@ -1,5 +1,6 @@
 using System.Threading.Channels;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 
 namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
 
@@ -17,10 +18,12 @@ public sealed record KnowledgeBaseJobRequest(
     JobDefinition Job,
     ConnectorDefinition? Connector,
     IReadOnlyList<ConnectorDefinition>? AllConnectors,
-    CancellationTokenSource JobCts)
+    CancellationTokenSource JobCts,
+    FolderReconciliationRequest? Reconciliation = null)
 {
-    public static KnowledgeBaseJobRequest ForSync(JobDefinition job, ConnectorDefinition connector, CancellationTokenSource cts)
-        => new(KnowledgeBaseJobKind.Sync, job, connector, null, cts);
+    public static KnowledgeBaseJobRequest ForSync(JobDefinition job, ConnectorDefinition connector, CancellationTokenSource cts,
+        FolderReconciliationRequest? reconciliation = null)
+        => new(KnowledgeBaseJobKind.Sync, job, connector, null, cts, reconciliation);
 
     public static KnowledgeBaseJobRequest ForRechunk(JobDefinition job, IReadOnlyList<ConnectorDefinition> connectors, CancellationTokenSource cts)
         => new(KnowledgeBaseJobKind.Rechunk, job, null, connectors, cts);

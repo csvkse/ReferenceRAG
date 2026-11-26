@@ -676,7 +676,42 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         return response;
     }
 
-    public async Task<JobDefinition> TriggerSyncJobAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default)
+    public Task<JobDefinition> TriggerSyncJobAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default)
+        => TriggerSyncJobCoreAsync(knowledgeBaseId, connectorId, null, ct);
+
+    public async Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(
+        string knowledgeBaseId, string connectorId, CancellationToken ct = default, bool includeExcluded = false)
+    {
+        var connector = await _catalog.GetConnectorAsync(connectorId, ct);
+        if (connector == null || connector.KnowledgeBaseId != knowledgeBaseId)
+            throw new KeyNotFoundException("知识库连接器不存在。");
+
+        return await CreateSyncWorker().PreviewFolderReconciliationAsync(connector, ct, includeExcluded);
+    }
+
+    public async Task<JobDefinition> ApplyFolderReconciliationAsync(string knowledgeBaseId, string connectorId,
+        FolderReconciliationRequest request, CancellationToken ct = default)
+    {
+        var preview = await PreviewFolderReconciliationAsync(knowledgeBaseId, connectorId, ct, request.IncludeExcluded);
+        if (preview.PlanToken == null || preview.PlanToken != request.PlanToken)
+            throw new KnowledgeBaseJobConflictException("对账预览已过期或文件清单不完整，请重新预览。");
+        if (preview.RequiresConfirmation && !request.Confirm)
+            throw new InvalidOperationException("本次删除规模需要确认。");
+
+        return await TriggerSyncJobCoreAsync(knowledgeBaseId, connectorId, request, ct);
+    }
+
+    private KnowledgeBaseSyncWorker CreateSyncWorker()
+    {
+        var settings = _configManager?.Load().Indexing;
+        return new KnowledgeBaseSyncWorker(_catalog, _storageManager, _modelRouter,
+            _loggerFactory?.CreateLogger<KnowledgeBaseSyncWorker>(), _loggerFactory,
+            settings?.EmbeddingEnabled ?? true, _markdownChunker, _extractorRouter,
+            settings?.ReconciliationConfirmationCount ?? 100, settings?.ReconciliationConfirmationRatio ?? 0.2);
+    }
+
+    private async Task<JobDefinition> TriggerSyncJobCoreAsync(string knowledgeBaseId, string connectorId,
+        FolderReconciliationRequest? reconciliation, CancellationToken ct)
     {
         var kb = await _catalog.GetKnowledgeBaseAsync(knowledgeBaseId, ct);
         if (kb == null) throw new InvalidOperationException($"知识库未找到: {knowledgeBaseId}");
@@ -684,13 +719,6 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         var connectors = await _catalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBaseId, ct);
         var connectorDef = connectors.FirstOrDefault(c => c.Id == connectorId)
             ?? throw new InvalidOperationException($"连接器未找到: {connectorId}");
-
-        // 创建连接器实例
-        IDataConnector connectorInstance = connectorDef.Kind.ToLowerInvariant() switch
-        {
-            "singlefile" or "file" => new SingleFileConnector(connectorDef.Id, knowledgeBaseId, connectorDef.TargetPath),
-            _ => new LocalFolderConnector(connectorDef.Id, knowledgeBaseId, connectorDef.TargetPath, connectorDef.FilePattern)
-        };
 
         var jobId = Guid.NewGuid().ToString("N")[..16];
         var cts = new CancellationTokenSource();
@@ -718,32 +746,61 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             FinishedAt: null
         );
 
-        await _catalog.SaveJobAsync(job, ct);
-
-        if (_jobQueue != null)
+        var saved = false;
+        try
         {
-            await _jobQueue.EnqueueAsync(KnowledgeBaseJobRequest.ForSync(job, connectorDef, cts), ct);
-        }
-        else
-        {
-            // 降级回退（无托管队列环境，如单元测试单例未注册）
-            var enableEmbedding = _configManager?.Load().Indexing.EmbeddingEnabled ?? true;
-            _ = Task.Run(async () =>
+            await _catalog.SaveJobAsync(job, ct);
+            saved = true;
+            if (_jobQueue != null)
             {
-                try
-                {
-                    var workerLogger = _loggerFactory?.CreateLogger<KnowledgeBaseSyncWorker>();
-                    var worker = new KnowledgeBaseSyncWorker(_catalog, _storageManager, _modelRouter, workerLogger, _loggerFactory, enableEmbedding, _markdownChunker, _extractorRouter);
-                    await worker.ExecuteSyncAsync(job, connectorInstance, cts.Token);
-                }
-                finally
-                {
-                    _coordinator.EndJob(knowledgeBaseId, jobId);
-                    cts.Dispose();
-                    await connectorInstance.DisposeAsync();
-                }
-            });
+                await _jobQueue.EnqueueAsync(KnowledgeBaseJobRequest.ForSync(job, connectorDef, cts, reconciliation), ct);
+                return job;
+            }
         }
+        catch (Exception ex)
+        {
+            try
+            {
+                if (saved)
+                {
+                    await _catalog.SaveJobAsync(job with
+                    {
+                        Status = ex is OperationCanceledException ? JobStatus.Cancelled : JobStatus.Failed,
+                        ErrorMessage = "同步任务未能入队。",
+                        FinishedAt = DateTime.UtcNow
+                    }, CancellationToken.None);
+                }
+            }
+            catch (Exception saveError)
+            {
+                _logger?.LogError(saveError, "无法记录同步任务 {JobId} 的入队失败状态。", jobId);
+            }
+            finally
+            {
+                _coordinator.EndJob(knowledgeBaseId, jobId);
+                cts.Dispose();
+            }
+            throw;
+        }
+
+        // 无受管队列的宿主仍以相同工作者执行同步。
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await using IDataConnector connectorInstance = connectorDef.Kind.ToLowerInvariant() switch
+                {
+                    "singlefile" or "file" => new SingleFileConnector(connectorDef.Id, knowledgeBaseId, connectorDef.TargetPath),
+                    _ => new LocalFolderConnector(connectorDef.Id, knowledgeBaseId, connectorDef.TargetPath, connectorDef.FilePattern)
+                };
+                await CreateSyncWorker().ExecuteSyncAsync(job, connectorInstance, cts.Token, reconciliation);
+            }
+            finally
+            {
+                _coordinator.EndJob(knowledgeBaseId, jobId);
+                cts.Dispose();
+            }
+        });
 
         return job;
     }

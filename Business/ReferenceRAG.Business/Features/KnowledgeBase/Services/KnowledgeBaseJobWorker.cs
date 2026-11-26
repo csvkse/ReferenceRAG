@@ -83,7 +83,8 @@ public sealed class KnowledgeBaseJobWorker : BackgroundService
                 return;
             }
 
-            var enableEmbedding = configManager?.Load().Indexing.EmbeddingEnabled ?? true;
+            var settings = configManager?.Load().Indexing;
+            var enableEmbedding = settings?.EmbeddingEnabled ?? true;
             var syncWorker = new KnowledgeBaseSyncWorker(
                 catalog,
                 storageManager,
@@ -92,14 +93,16 @@ public sealed class KnowledgeBaseJobWorker : BackgroundService
                 loggerFactory,
                 enableEmbedding,
                 markdownChunker,
-                extractorRouter);
+                extractorRouter,
+                settings?.ReconciliationConfirmationCount ?? 100,
+                settings?.ReconciliationConfirmationRatio ?? 0.2);
 
             if (request.Kind == KnowledgeBaseJobKind.Sync && request.Connector != null)
             {
                 var connectorInstance = CreateConnectorInstance(request.Connector, request.Job.KnowledgeBaseId);
                 try
                 {
-                    await syncWorker.ExecuteSyncAsync(freshJob, connectorInstance, linkedToken);
+                    await syncWorker.ExecuteSyncAsync(freshJob, connectorInstance, linkedToken, request.Reconciliation);
                 }
                 finally
                 {

@@ -76,6 +76,18 @@ public interface IKnowledgeBaseStore
 
     Task<bool> DeleteDocumentAsync(string connectorId, string sourceKey, CancellationToken ct = default);
 
+    /// <summary>在同一个读事务中获取索引代次、读取修订和指定连接器的文档记录。</summary>
+    Task<ConnectorIndexSnapshot> GetConnectorIndexSnapshotAsync(string connectorId, CancellationToken ct = default);
+
+    /// <summary>当清单代次、读取修订和整批文档身份仍匹配时，原子删除最多 100 份文档及其索引。</summary>
+    Task<ConnectorIndexDeleteResult> DeleteConnectorIndexDocumentsAsync(
+        string connectorId,
+        long expectedIndexEpoch,
+        long expectedReadRevision,
+        IReadOnlyList<ConnectorIndexDeleteCandidate> candidates,
+        CancellationToken ct = default,
+        Func<CancellationToken, Task<bool>>? validateBeforeCommit = null);
+
     Task<long> RebuildFtsIndexAsync(CancellationToken ct = default);
 
     /// <summary>
@@ -184,6 +196,23 @@ public interface IKnowledgeBaseStore
     Task<VectorGenerationInfo> GetVectorGenerationInfoAsync(CancellationToken ct = default);
 }
 
+public sealed record ConnectorIndexSnapshot(
+    long IndexEpoch,
+    long ReadRevision,
+    IReadOnlyList<ConnectorIndexedDocument> Documents);
+
+public sealed record ConnectorIndexedDocument(
+    string DocumentId,
+    string SourceKey,
+    string? Locator,
+    string? SourceRevision,
+    long Version,
+    string? ParseStatus);
+
+public sealed record ConnectorIndexDeleteCandidate(string DocumentId, string SourceKey, long Version);
+
+public sealed record ConnectorIndexDeleteResult(bool Applied, int DeletedCount, long ReadRevision);
+
 /// <summary>
 /// 知识库存储管理器（按库提供 Lease，隔离物理句柄与连接）
 /// </summary>
@@ -195,6 +224,8 @@ public interface IKnowledgeBaseStorageManager
         CancellationToken ct = default);
 
     Task<bool> ExistsAsync(string knowledgeBaseId, CancellationToken ct = default);
+    Task<ConnectorIndexSnapshot> ReadConnectorIndexSnapshotAsync(
+        string knowledgeBaseId, string connectorId, CancellationToken ct = default);
 
     Task DeleteKnowledgeBaseAsync(string knowledgeBaseId, CancellationToken ct = default);
 

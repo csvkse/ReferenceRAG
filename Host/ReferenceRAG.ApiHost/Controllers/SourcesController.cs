@@ -1,5 +1,7 @@
+using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
+using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
@@ -331,7 +333,9 @@ public class SourcesController : ControllerBase
                             Name = displayName,
                             Path = conn.TargetPath,
                             Enabled = conn.Enabled,
-                            FilePatterns = SplitPatterns(conn.FilePattern),
+                            FilePatterns = IsFolderKind(conn.Kind)
+                                ? FolderFileInventory.SplitPatterns(conn.FilePattern).ToList()
+                                : SplitPatterns(conn.FilePattern),
                             Type = SourceType.Markdown
                         };
                         return (projected, conn, kb);
@@ -381,6 +385,10 @@ public class SourcesController : ControllerBase
             .ToList();
         return patterns.Count > 0 ? patterns : new List<string> { "*.md", "*.txt" };
     }
+
+    private static bool IsFolderKind(string kind) =>
+        kind.Equals("LocalFolder", StringComparison.OrdinalIgnoreCase) ||
+        kind.Equals("Folder", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// 连接器是知识库的从属实体，写操作必须回到知识库管理，返回 409 并附带定位信息。
@@ -473,12 +481,43 @@ public class SourcesController : ControllerBase
     /// 获取源文件列表
     /// </summary>
     [HttpGet("{name}/files")]
-    public async Task<ActionResult<List<FileDetail>>> GetFiles(string name, [FromQuery] int page = 1, [FromQuery] int pageSize = 50)
+    public async Task<ActionResult<List<FileDetail>>> GetFiles(
+        string name, [FromQuery] int page = 1, [FromQuery] int pageSize = 50, CancellationToken ct = default)
     {
         var (source, connector, _) = await ResolveSourceAsync(name);
 
         if (source == null)
             return NotFound(new { error = $"源 '{name}' 不存在" });
+
+        if (connector is not null && IsFolderKind(connector.Kind))
+        {
+            var inventory = FolderFileInventory.Capture(connector.TargetPath, connector.FilePattern, ct);
+            if (!inventory.IsComplete)
+            {
+                return StatusCode(StatusCodes.Status503ServiceUnavailable, new
+                {
+                    error = "无法读取完整的文件夹清单。",
+                    errors = inventory.Errors
+                });
+            }
+
+            var safePage = Math.Max(1, page);
+            var safePageSize = Math.Clamp(pageSize, 1, 500);
+            var offset = (long)(safePage - 1) * safePageSize;
+            var entries = inventory.Files
+                .OrderBy(file => file.SourceKey, FolderFileInventory.SourceKeyComparer)
+                .Skip((int)Math.Min(offset, inventory.Files.Count))
+                .Take(safePageSize)
+                .Select(file => new FileDetail
+                {
+                    Path = file.Locator.Replace(Path.DirectorySeparatorChar, '/'),
+                    ChunkCount = 0,
+                    LastModified = file.LastWriteTimeUtc.ToLocalTime(),
+                    Hash = ""
+                })
+                .ToList();
+            return Ok(entries);
+        }
 
         // 连接器不在 config.Sources 中，索引侧的 source 字段命名也不保证一致，
         // 因此只读文件列表直接按目录枚举，避免「源存在但文件为空」的误导。
@@ -837,13 +876,19 @@ public class SourcesController : ControllerBase
     /// 扫描源文件（不索引）
     /// </summary>
     [HttpGet("{name}/scan")]
-    public async Task<ActionResult<ScanResult>> Scan(string name)
+    public async Task<ActionResult<ScanResult>> Scan(string name, CancellationToken ct = default)
     {
-        var (source, _, _) = await ResolveSourceAsync(name);
+        var (source, connector, _) = await ResolveSourceAsync(name);
 
         if (source == null)
         {
             return NotFound(new { error = $"源 '{name}' 不存在" });
+        }
+
+        if (connector is not null && IsFolderKind(connector.Kind))
+        {
+            var inventory = FolderFileInventory.Capture(connector.TargetPath, connector.FilePattern, ct);
+            return Ok(BuildFolderScanResult(inventory, FolderFileInventory.SplitPatterns(connector.FilePattern)));
         }
 
         // 转换路径格式（WSL 环境下将 Windows 路径转为 /mnt/x/ 格式）
@@ -939,6 +984,53 @@ public class SourcesController : ControllerBase
         };
 
         return Ok(result);
+    }
+
+    private static ScanResult BuildFolderScanResult(FolderFileSnapshot inventory, IReadOnlyList<string> patterns)
+    {
+        var diskExtensions = CountExtensions(inventory.AllFiles);
+        string message;
+        if (!inventory.IsComplete)
+        {
+            message = $"扫描未完成，有 {inventory.Errors.Count} 个路径或规则错误。当前统计仅包含已读取的文件。";
+        }
+        else if (inventory.AllFiles.Count == 0)
+        {
+            message = "磁盘目录为空。";
+        }
+        else if (inventory.Files.Count == 0)
+        {
+            var summary = string.Join(", ", diskExtensions.Select(extension => $"{extension.Key} ({extension.Value}个)"));
+            message = $"磁盘探查到 {inventory.AllFiles.Count} 个文件，但无文件匹配当前规则 [{string.Join(", ", patterns)}]。发现的文件扩展名: {summary}。";
+        }
+        else
+        {
+            message = $"成功匹配到 {inventory.Files.Count} 个文件 (磁盘总文件数: {inventory.AllFiles.Count})";
+        }
+
+        return new ScanResult
+        {
+            TotalFiles = inventory.Files.Count,
+            TotalSize = inventory.Files.Sum(file => file.Length),
+            Extensions = CountExtensions(inventory.Files),
+            Files = inventory.Files.Take(100).Select(file => new FileItem
+            {
+                Path = file.SourceKey,
+                Size = file.Length,
+                Modified = file.LastWriteTimeUtc.ToLocalTime()
+            }).ToList(),
+            TotalDiskFiles = inventory.AllFiles.Count,
+            DiskExtensions = diskExtensions,
+            Message = message,
+            IsComplete = inventory.IsComplete,
+            Errors = inventory.Errors
+        };
+
+        static Dictionary<string, int> CountExtensions(IReadOnlyList<FolderFileEntry> files) => files
+            .Select(file => Path.GetExtension(file.Locator).ToLowerInvariant())
+            .Where(extension => extension.Length > 0)
+            .GroupBy(extension => extension)
+            .ToDictionary(group => group.Key, group => group.Count());
     }
 
 
@@ -1221,6 +1313,10 @@ public class ScanResult
     public int TotalDiskFiles { get; set; }
     public Dictionary<string, int> DiskExtensions { get; set; } = new();
     public string Message { get; set; } = "";
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? IsComplete { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? Errors { get; set; }
 }
 
 /// <summary>

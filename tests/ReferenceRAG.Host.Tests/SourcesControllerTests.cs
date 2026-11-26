@@ -72,7 +72,7 @@ public class SourcesControllerTests : IDisposable
     }
 
     private static (Mock<ICatalogStore> Catalog, KnowledgeBaseDefinition Kb, ConnectorDefinition Connector)
-        CreateConnectorFixture()
+        CreateConnectorFixture(string targetPath = "/app/sources/full", string? filePattern = "*.md;*.txt")
     {
         var now = DateTime.UtcNow;
         var kb = new KnowledgeBaseDefinition(
@@ -89,8 +89,8 @@ public class SourcesControllerTests : IDisposable
             Id: "conn-test",
             KnowledgeBaseId: kb.Id,
             Kind: "LocalFolder",
-            TargetPath: "/app/sources/full",
-            FilePattern: "*.md;*.txt",
+            TargetPath: targetPath,
+            FilePattern: filePattern,
             ConfigRevision: 1,
             Enabled: true,
             CreatedAt: now,
@@ -102,6 +102,43 @@ public class SourcesControllerTests : IDisposable
         catalog.Setup(c => c.GetConnectorsByKnowledgeBaseAsync(kb.Id, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<ConnectorDefinition> { connector });
         return (catalog, kb, connector);
+    }
+
+    [Fact]
+    public async Task FolderConnector_ScanAndFileListShareTheConnectorPattern()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_tempDir, "folder")).FullName;
+        var notes = Directory.CreateDirectory(Path.Combine(root, "notes")).FullName;
+        File.WriteAllText(Path.Combine(notes, "note.md"), "note");
+        File.WriteAllText(Path.Combine(root, "other.md"), "other");
+        var (catalog, _, _) = CreateConnectorFixture(root, "notes/*.md");
+        var (controller, _) = CreateController(new ObsidianRagConfig { Sources = [] }, catalog.Object);
+
+        var scan = await controller.Scan(root);
+        var list = await controller.GetFiles(root);
+
+        var scanResult = Assert.IsType<ScanResult>(Assert.IsType<OkObjectResult>(scan.Result).Value);
+        Assert.True(scanResult.IsComplete);
+        Assert.Equal(2, scanResult.TotalDiskFiles);
+        Assert.Equal("notes/note.md", Assert.Single(scanResult.Files).Path);
+        var entries = Assert.IsType<List<FileDetail>>(Assert.IsType<OkObjectResult>(list.Result).Value);
+        Assert.Equal(Path.Combine(notes, "note.md").Replace(Path.DirectorySeparatorChar, '/'), Assert.Single(entries).Path);
+    }
+
+    [Fact]
+    public async Task FolderConnector_ScanReportsUnavailableRootAsIncomplete()
+    {
+        var root = Path.Combine(_tempDir, "missing");
+        var (catalog, _, _) = CreateConnectorFixture(root);
+        var (controller, _) = CreateController(new ObsidianRagConfig { Sources = [] }, catalog.Object);
+
+        var scan = await controller.Scan(root);
+        var list = await controller.GetFiles(root);
+
+        var scanResult = Assert.IsType<ScanResult>(Assert.IsType<OkObjectResult>(scan.Result).Value);
+        Assert.False(scanResult.IsComplete);
+        Assert.Single(scanResult.Errors!);
+        Assert.Equal(503, Assert.IsType<ObjectResult>(list.Result).StatusCode);
     }
 
     [Fact]

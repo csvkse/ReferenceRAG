@@ -4,6 +4,7 @@ using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.Extensions.DependencyInjection;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -797,20 +798,53 @@ public class KnowledgeBasesController : ControllerBase
         return NoContent();
     }
 
+    [HttpGet("{id}/connectors/{connectorId}/reconciliation")]
+    public async Task<ActionResult<FolderReconciliationPreview>> PreviewFolderReconciliation(
+        string id, string connectorId, [FromQuery] bool includeExcluded, CancellationToken ct)
+    {
+        var key = ControllerContext.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
+        if (key != null && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, id))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "无权访问指定的知识库" });
+
+        try
+        {
+            return Ok(await _kbService.PreviewFolderReconciliationAsync(id, connectorId, ct, includeExcluded));
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
+        catch (InvalidOperationException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+    }
+
     [HttpPost("{id}/jobs")]
     public async Task<ActionResult<JobDefinition>> TriggerSyncJob(
         string id,
         [FromBody] TriggerJobRequest request,
         CancellationToken ct)
     {
+        var key = ControllerContext.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
+        if (key != null && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, id))
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = "无权访问指定的知识库" });
+
         try
         {
-            var job = await _kbService.TriggerSyncJobAsync(id, request.ConnectorId, ct);
+            var job = request.ReconciliationToken is { } token
+                ? await _kbService.ApplyFolderReconciliationAsync(id, request.ConnectorId,
+                    new FolderReconciliationRequest(token, request.ConfirmReconciliation, request.IncludeExcluded), ct)
+                : await _kbService.TriggerSyncJobAsync(id, request.ConnectorId, ct);
             return Accepted($"/api/jobs/{job.Id}", job);
         }
         catch (KnowledgeBaseJobConflictException ex)
         {
             return Conflict(new { message = ex.Message });
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
         }
         catch (InvalidOperationException ex)
         {
@@ -1239,7 +1273,8 @@ public sealed record CreateKnowledgeBaseRequest(
     ChunkingSpec? ChunkingSpec = null);
 public sealed record TriggerReindexRequest(string? TargetEmbeddingSpecId = null);
 public sealed record AddConnectorRequest(string? Kind, string TargetPath, string? FilePattern = null);
-public sealed record TriggerJobRequest(string ConnectorId);
+public sealed record TriggerJobRequest(string ConnectorId, string? ReconciliationToken = null,
+    bool ConfirmReconciliation = false, bool IncludeExcluded = false);
 
 public sealed record ToggleKnowledgeBaseRequest(bool Enabled);
 public sealed record ToggleChunkRequest(bool Enabled);

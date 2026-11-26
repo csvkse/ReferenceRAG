@@ -1,4 +1,5 @@
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 using ReferenceRAG.Core.Models;
 
 namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
@@ -117,6 +118,8 @@ public interface IKnowledgeBaseService
         CancellationToken ct = default);
 
     Task<JobDefinition> TriggerSyncJobAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default);
+    Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default, bool includeExcluded = false);
+    Task<JobDefinition> ApplyFolderReconciliationAsync(string knowledgeBaseId, string connectorId, FolderReconciliationRequest request, CancellationToken ct = default);
 
     Task<JobDefinition?> GetJobAsync(string jobId, CancellationToken ct = default);
 
