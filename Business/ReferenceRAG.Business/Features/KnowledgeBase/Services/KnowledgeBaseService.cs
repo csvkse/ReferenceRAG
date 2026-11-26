@@ -680,23 +680,26 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         => TriggerSyncJobCoreAsync(knowledgeBaseId, connectorId, null, ct);
 
     public async Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(
-        string knowledgeBaseId, string connectorId, CancellationToken ct = default, bool includeExcluded = false)
+        string knowledgeBaseId, string connectorId, CancellationToken ct = default, bool includeExcluded = false,
+        IReadOnlyList<string>? deferredPaths = null, IReadOnlyList<string>? retainedIndexPaths = null)
     {
         var connector = await _catalog.GetConnectorAsync(connectorId, ct);
         if (connector == null || connector.KnowledgeBaseId != knowledgeBaseId)
             throw new KeyNotFoundException("知识库连接器不存在。");
 
-        return await CreateSyncWorker().PreviewFolderReconciliationAsync(connector, ct, includeExcluded);
+        return await CreateSyncWorker().PreviewFolderReconciliationAsync(connector, ct, includeExcluded,
+            deferredPaths, retainedIndexPaths);
     }
 
     public async Task<JobDefinition> ApplyFolderReconciliationAsync(string knowledgeBaseId, string connectorId,
         FolderReconciliationRequest request, CancellationToken ct = default)
     {
-        var preview = await PreviewFolderReconciliationAsync(knowledgeBaseId, connectorId, ct, request.IncludeExcluded);
+        var preview = await PreviewFolderReconciliationAsync(knowledgeBaseId, connectorId, ct, request.IncludeExcluded,
+            request.DeferredPaths, request.RetainedIndexPaths);
         if (preview.PlanToken == null || preview.PlanToken != request.PlanToken)
             throw new KnowledgeBaseJobConflictException("对账预览已过期或文件清单不完整，请重新预览。");
         if (preview.RequiresConfirmation && !request.Confirm)
-            throw new InvalidOperationException("本次删除规模需要确认。");
+            throw new InvalidOperationException("本次对账范围需要确认。");
 
         return await TriggerSyncJobCoreAsync(knowledgeBaseId, connectorId, request, ct);
     }

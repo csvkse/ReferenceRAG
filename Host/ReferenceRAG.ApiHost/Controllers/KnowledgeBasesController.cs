@@ -800,7 +800,8 @@ public class KnowledgeBasesController : ControllerBase
 
     [HttpGet("{id}/connectors/{connectorId}/reconciliation")]
     public async Task<ActionResult<FolderReconciliationPreview>> PreviewFolderReconciliation(
-        string id, string connectorId, [FromQuery] bool includeExcluded, CancellationToken ct)
+        string id, string connectorId, [FromQuery] bool includeExcluded, CancellationToken ct,
+        [FromQuery] string[]? deferredPaths = null, [FromQuery] string[]? retainedIndexPaths = null)
     {
         var key = ControllerContext.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
         if (key != null && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, id))
@@ -808,7 +809,8 @@ public class KnowledgeBasesController : ControllerBase
 
         try
         {
-            return Ok(await _kbService.PreviewFolderReconciliationAsync(id, connectorId, ct, includeExcluded));
+            return Ok(await _kbService.PreviewFolderReconciliationAsync(id, connectorId, ct, includeExcluded,
+                deferredPaths, retainedIndexPaths));
         }
         catch (KeyNotFoundException ex)
         {
@@ -832,9 +834,14 @@ public class KnowledgeBasesController : ControllerBase
 
         try
         {
+            if (request.ReconciliationToken == null &&
+                (request.DeferredPaths is { Count: > 0 } || request.RetainedIndexPaths is { Count: > 0 }))
+                return BadRequest(new { message = "文件对账暂缓项或索引保留项需要已确认的对账预览。" });
+
             var job = request.ReconciliationToken is { } token
                 ? await _kbService.ApplyFolderReconciliationAsync(id, request.ConnectorId,
-                    new FolderReconciliationRequest(token, request.ConfirmReconciliation, request.IncludeExcluded), ct)
+                    new FolderReconciliationRequest(token, request.ConfirmReconciliation, request.IncludeExcluded,
+                        request.DeferredPaths, request.RetainedIndexPaths), ct)
                 : await _kbService.TriggerSyncJobAsync(id, request.ConnectorId, ct);
             return Accepted($"/api/jobs/{job.Id}", job);
         }
@@ -1274,7 +1281,8 @@ public sealed record CreateKnowledgeBaseRequest(
 public sealed record TriggerReindexRequest(string? TargetEmbeddingSpecId = null);
 public sealed record AddConnectorRequest(string? Kind, string TargetPath, string? FilePattern = null);
 public sealed record TriggerJobRequest(string ConnectorId, string? ReconciliationToken = null,
-    bool ConfirmReconciliation = false, bool IncludeExcluded = false);
+    bool ConfirmReconciliation = false, bool IncludeExcluded = false, IReadOnlyList<string>? DeferredPaths = null,
+    IReadOnlyList<string>? RetainedIndexPaths = null);
 
 public sealed record ToggleKnowledgeBaseRequest(bool Enabled);
 public sealed record ToggleChunkRequest(bool Enabled);

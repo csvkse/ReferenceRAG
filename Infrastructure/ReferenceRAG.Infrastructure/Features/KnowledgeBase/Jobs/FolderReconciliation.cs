@@ -6,7 +6,8 @@ using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 
-public sealed record FolderReconciliationRequest(string PlanToken, bool Confirm, bool IncludeExcluded = false);
+public sealed record FolderReconciliationRequest(string PlanToken, bool Confirm, bool IncludeExcluded = false,
+    IReadOnlyList<string>? DeferredPaths = null, IReadOnlyList<string>? RetainedIndexPaths = null);
 
 public sealed record FolderReconciliationPreview(
     bool IsComplete,
@@ -22,7 +23,9 @@ public sealed record FolderReconciliationPreview(
     string? PlanToken,
     IReadOnlyList<string> Modified,
     IReadOnlyList<string> ParseFailures,
-    bool IncludeExcluded);
+    bool IncludeExcluded,
+    IReadOnlyList<string> DeferredPaths,
+    IReadOnlyList<string> RetainedIndexPaths);
 
 internal sealed record FolderReconciliationPlan(
     ConnectorDefinition Connector,
@@ -38,7 +41,8 @@ internal sealed record FolderReconciliationPlan(
     private static readonly StringComparer Keys = FolderFileInventory.SourceKeyComparer;
 
     public static FolderReconciliationPlan Create(ConnectorDefinition connector, FolderFileSnapshot disk,
-        string? initialMount, ConnectorIndexSnapshot index, int confirmationCount, double confirmationRatio, bool includeExcluded)
+        string? initialMount, ConnectorIndexSnapshot index, int confirmationCount, double confirmationRatio,
+        bool includeExcluded, IReadOnlyList<string>? deferredPaths, IReadOnlyList<string>? retainedIndexPaths)
     {
         var errors = disk.Errors.ToList();
         var diskToken = GetDiskToken(disk, initialMount);
@@ -124,20 +128,32 @@ internal sealed record FolderReconciliationPlan(
         }
 
         deletes.Sort((a, b) => StringComparer.Ordinal.Compare(a.SourceKey, b.SourceKey));
+        var deferred = (deferredPaths ?? []).ToHashSet(StringComparer.Ordinal);
+        var diskOnlyKeys = diskOnly.ToHashSet(StringComparer.Ordinal);
+        if (!deferred.IsSubsetOf(diskOnlyKeys))
+            throw new InvalidOperationException("暂缓项必须是本次预览中仅磁盘存在的完整相对路径。");
+        var sortedDeferred = Sort(deferred);
+        var retained = (retainedIndexPaths ?? []).ToHashSet(StringComparer.Ordinal);
+        if (!retained.IsSubsetOf(missing.ToHashSet(StringComparer.Ordinal)))
+            throw new InvalidOperationException("保留项必须是本次预览中仅索引存在的完整相对路径。");
+        var sortedRetained = Sort(retained);
+        deletes.RemoveAll(candidate => retained.Contains(candidate.SourceKey));
         var isComplete = disk.IsComplete && diskToken != null;
-        var requiresConfirmation = deletes.Count > 0 && (excludedFiles.Count > 0 || disk.Files.Count == 0 ||
-            deletes.Count >= confirmationCount || deletes.Count >= index.Documents.Count * confirmationRatio);
+        var requiresConfirmation = deferred.Count > 0 || retained.Count > 0 ||
+            (deletes.Count > 0 && (excludedFiles.Count > 0 || disk.Files.Count == 0 ||
+            deletes.Count >= confirmationCount || deletes.Count >= index.Documents.Count * confirmationRatio));
         var planToken = isComplete
             ? Fingerprint(new { connector.Id, connector.KnowledgeBaseId, connector.TargetPath, connector.FilePattern,
                 connector.ConfigRevision, connector.Kind, connector.Enabled,
-                diskToken, index.IndexEpoch, index.ReadRevision, deletes, requiresConfirmation, includeExcluded,
+                diskToken, index.IndexEpoch, index.ReadRevision, deletes, requiresConfirmation, includeExcluded, sortedDeferred, sortedRetained,
                 Excluded = excludedFiles.Values.OrderBy(f => f.SourceKey, StringComparer.Ordinal) })
             : null;
         var preview = new FolderReconciliationPreview(isComplete, errors, index.Documents.Count, disk.Files.Count,
             matchedCount, Sort(missing), Sort(diskOnly), Sort(excluded), Sort(ambiguous.Distinct(Keys)),
-            requiresConfirmation, planToken, Sort(modified), Sort(failures), includeExcluded);
+            requiresConfirmation, planToken, Sort(modified), Sort(failures), includeExcluded, sortedDeferred, sortedRetained);
         return new(connector, disk, initialMount, diskToken ?? "", index, preview,
-            upserts.OrderBy(f => f.SourceKey, StringComparer.Ordinal).ToArray(), deletes, excludedFiles);
+            upserts.Where(f => !deferred.Contains(f.SourceKey)).OrderBy(f => f.SourceKey, StringComparer.Ordinal).ToArray(),
+            deletes, excludedFiles);
     }
 
     public static string? GetDiskToken(FolderFileSnapshot disk, string? initialMount)

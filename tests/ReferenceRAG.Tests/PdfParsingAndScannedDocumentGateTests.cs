@@ -180,6 +180,9 @@ public class PdfParsingAndScannedDocumentGateTests : IDisposable
         Assert.False(NoiseChunkDetector.IsPdfSyntaxNoise(normalText));
         Assert.False(NoiseChunkDetector.IsCorruptedNoise(normalText));
         Assert.False(NoiseChunkDetector.IsNoiseOrSeparator(normalText));
+        const string markdown = "## Stream\n\nConvert a C# byte array to a Stream\nusing MemoryStream.";
+        Assert.False(NoiseChunkDetector.IsNoiseOrSeparator(markdown));
+        Assert.True(NoiseChunkDetector.IsPdfSyntaxNoise("xref\n0 2\n0000000000 65535 f"));
 
         // 4. 验证 SeparatorNoiseAdapter 将 PDF 语法与乱码噪音丢弃 (Discard)
         var adapter = new SeparatorNoiseAdapter();

@@ -14,7 +14,7 @@ public static class NoiseChunkDetector
         RegexOptions.Compiled);
 
     private static readonly Regex PdfSyntaxPattern = new(
-        @"(?:trailer\s*<<|startxref\s*\d+|%%EOF|\b\d+\s+\d+\s+obj\b|/Filter\s*/FlateDecode|/XObject\b|\bendobj\b|\bstream\s*[\r\n]+|\bxref\s*[\r\n]+)",
+        @"(?:trailer\s*<<|startxref\s*\d+|%%EOF|\b\d+\s+\d+\s+obj\b|/Filter\s*/FlateDecode|/XObject\b|\bendobj\b|>>\s*stream[ \t]*[\r\n]+|\bxref[ \t]*[\r\n]+[ \t]*\d+[ \t]+\d+)",
         RegexOptions.Compiled | RegexOptions.IgnoreCase);
 
     /// <summary>

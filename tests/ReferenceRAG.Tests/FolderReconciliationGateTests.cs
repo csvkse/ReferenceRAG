@@ -127,6 +127,8 @@ public sealed class FolderReconciliationGateTests : IDisposable
         var root = Directory.CreateDirectory(Path.Combine(_temp, "notes")).FullName;
         var oldPath = Path.Combine(root, "existing.md");
         await File.WriteAllTextAsync(oldPath, "prior content remains searchable");
+        var fallbackPath = Path.Combine(root, "fallback.md");
+        await File.WriteAllTextAsync(fallbackPath, "fallback content remains searchable");
         using var storage = new KnowledgeBaseStorageManager(_temp);
         using var catalog = new CatalogStore(Path.Combine(_temp, "catalog.db"));
         var now = DateTime.UtcNow;
@@ -137,13 +139,37 @@ public sealed class FolderReconciliationGateTests : IDisposable
         var worker = new KnowledgeBaseSyncWorker(catalog, storage, enableEmbedding: false);
         Assert.Equal(JobStatus.Succeeded, (await worker.ExecuteSyncAsync(NewJob(), connector)).Status);
         File.Delete(oldPath);
+        File.Delete(fallbackPath);
         await File.WriteAllTextAsync(Path.Combine(root, "broken.pdf"), "invalid PDF content");
 
         var preview = await worker.PreviewFolderReconciliationAsync(definition);
         var applied = await worker.ExecuteSyncAsync(NewJob(), connector, reconciliation: new(preview.PlanToken!, true));
         Assert.Equal(JobStatus.Failed, applied.Status);
-        await using var lease = await storage.AcquireLeaseAsync("kb", StorageAccess.ReadOnly);
-        Assert.Equal("existing.md", Assert.Single((await lease.Store.GetDocumentsAsync(connectorId: "conn")).Documents).SourceKey);
+        await using (var lease = await storage.AcquireLeaseAsync("kb", StorageAccess.ReadOnly))
+            Assert.Equal(2, (await lease.Store.GetDocumentsAsync(connectorId: "conn")).TotalCount);
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            worker.PreviewFolderReconciliationAsync(definition, deferredPaths: ["existing.md"]));
+        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+            worker.PreviewFolderReconciliationAsync(definition, retainedIndexPaths: ["broken.pdf"]));
+        var deferred = await worker.PreviewFolderReconciliationAsync(definition, deferredPaths: ["broken.pdf"],
+            retainedIndexPaths: ["fallback.md"]);
+        Assert.Equal("broken.pdf", Assert.Single(deferred.DeferredPaths));
+        Assert.Equal("fallback.md", Assert.Single(deferred.RetainedIndexPaths));
+        Assert.NotEqual(preview.PlanToken, deferred.PlanToken);
+        var stale = await worker.ExecuteSyncAsync(NewJob(), connector, reconciliation: new(preview.PlanToken!, true,
+            DeferredPaths: ["broken.pdf"]));
+        Assert.Equal(JobStatus.Failed, stale.Status);
+        var changed = await worker.ExecuteSyncAsync(NewJob(), connector, reconciliation: new(deferred.PlanToken!, true,
+            DeferredPaths: ["broken.pdf"]));
+        Assert.Equal(JobStatus.Failed, changed.Status);
+        var recovered = await worker.ExecuteSyncAsync(NewJob(), connector, reconciliation: new(deferred.PlanToken!, true,
+            DeferredPaths: ["broken.pdf"], RetainedIndexPaths: ["fallback.md"]));
+        Assert.True(recovered.Status == JobStatus.Succeeded, recovered.ErrorMessage);
+        Assert.True(File.Exists(Path.Combine(root, "broken.pdf")));
+        var after = await worker.PreviewFolderReconciliationAsync(definition);
+        Assert.Equal("fallback.md", Assert.Single(after.IndexOnly));
+        Assert.Equal("broken.pdf", Assert.Single(after.DiskOnly));
     }
 
     [Fact]

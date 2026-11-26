@@ -62,11 +62,13 @@ public sealed class KnowledgeBaseSyncWorker
     }
 
     public async Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(
-        ConnectorDefinition connector, CancellationToken ct = default, bool includeExcluded = false)
-        => (await ReadFolderPlanAsync(connector, includeExcluded, ct)).Preview;
+        ConnectorDefinition connector, CancellationToken ct = default, bool includeExcluded = false,
+        IReadOnlyList<string>? deferredPaths = null, IReadOnlyList<string>? retainedIndexPaths = null)
+        => (await ReadFolderPlanAsync(connector, includeExcluded, deferredPaths, retainedIndexPaths, ct)).Preview;
 
     private async Task<FolderReconciliationPlan> ReadFolderPlanAsync(
-        ConnectorDefinition connector, bool includeExcluded, CancellationToken ct)
+        ConnectorDefinition connector, bool includeExcluded, IReadOnlyList<string>? deferredPaths,
+        IReadOnlyList<string>? retainedIndexPaths, CancellationToken ct)
     {
         if (!connector.Enabled || connector.Kind.ToLowerInvariant() is not ("folder" or "localfolder"))
             throw new InvalidOperationException("文件对账仅适用于已启用的文件夹连接器。");
@@ -74,7 +76,8 @@ public sealed class KnowledgeBaseSyncWorker
         var mount = FolderReconciliationPlan.GetMount(connector.TargetPath);
         var disk = FolderFileInventory.Capture(connector.TargetPath, connector.FilePattern, ct);
         var index = await _storageManager.ReadConnectorIndexSnapshotAsync(connector.KnowledgeBaseId, connector.Id, ct);
-        return FolderReconciliationPlan.Create(connector, disk, mount, index, _confirmationCount, _confirmationRatio, includeExcluded);
+        return FolderReconciliationPlan.Create(connector, disk, mount, index, _confirmationCount, _confirmationRatio,
+            includeExcluded, deferredPaths, retainedIndexPaths);
     }
 
     private async Task ApplyFolderCleanupAsync(string jobId, FolderReconciliationPlan plan, long nextReadRevision,
@@ -107,12 +110,14 @@ public sealed class KnowledgeBaseSyncWorker
 
         if (await _catalog.GetConnectorAsync(connector.Id, ct) != connector)
             throw new InvalidOperationException("对账期间连接器设置已变更，请重新预览。");
-        var final = await ReadFolderPlanAsync(connector, plan.Preview.IncludeExcluded, ct);
+        var final = await ReadFolderPlanAsync(connector, plan.Preview.IncludeExcluded, plan.Preview.DeferredPaths,
+            plan.Preview.RetainedIndexPaths, ct);
         _logger?.LogInformation(
             "文件对账作业 {JobId} 复核：完整 {Complete}，仅磁盘 {DiskOnly}，仅索引 {IndexOnly}，排除 {Excluded}，歧义 {Ambiguous}，解析失败 {ParseFailures}",
             jobId, final.Preview.IsComplete, final.Preview.DiskOnly.Count, final.Preview.IndexOnly.Count,
             final.Preview.ExcludedByRule.Count, final.Preview.Ambiguous.Count, final.Preview.ParseFailures.Count);
-        if (!final.Preview.IsComplete || final.Preview.DiskOnly.Count > 0 || final.Preview.IndexOnly.Count > 0 ||
+        if (!final.Preview.IsComplete || final.Preview.DiskOnly.Count != final.Preview.DeferredPaths.Count ||
+            final.Preview.IndexOnly.Count != final.Preview.RetainedIndexPaths.Count ||
             final.Preview.Modified.Count > 0 || (plan.Preview.IncludeExcluded && final.Preview.ExcludedByRule.Count > 0))
             throw new InvalidOperationException("对账收尾时仍有待处理的路径，请重新预览。");
     }
@@ -146,11 +151,12 @@ public sealed class KnowledgeBaseSyncWorker
                 var definition = await _catalog.GetConnectorAsync(connector.Id, ct);
                 if (definition == null || definition.KnowledgeBaseId != job.KnowledgeBaseId)
                     throw new InvalidOperationException("连接器已变更，请重新预览。");
-                plan = await ReadFolderPlanAsync(definition, reconciliation.IncludeExcluded, ct);
+                plan = await ReadFolderPlanAsync(definition, reconciliation.IncludeExcluded, reconciliation.DeferredPaths,
+                    reconciliation.RetainedIndexPaths, ct);
                 if (plan.Preview.PlanToken == null || plan.Preview.PlanToken != reconciliation.PlanToken)
                     throw new InvalidOperationException("对账预览已过期或文件清单不完整，请重新预览。");
                 if (plan.Preview.RequiresConfirmation && !reconciliation.Confirm)
-                    throw new InvalidOperationException("本次删除规模需要确认，请重新预览后确认。");
+                    throw new InvalidOperationException("本次对账范围需要确认，请重新预览后确认。");
 
                 nextReadRevision = plan.Index.ReadRevision;
                 changes.AddRange(plan.Upserts.Select(file => new SourceChange(

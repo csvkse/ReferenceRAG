@@ -118,7 +118,9 @@ public interface IKnowledgeBaseService
         CancellationToken ct = default);
 
     Task<JobDefinition> TriggerSyncJobAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default);
-    Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(string knowledgeBaseId, string connectorId, CancellationToken ct = default, bool includeExcluded = false);
+    Task<FolderReconciliationPreview> PreviewFolderReconciliationAsync(string knowledgeBaseId, string connectorId,
+        CancellationToken ct = default, bool includeExcluded = false, IReadOnlyList<string>? deferredPaths = null,
+        IReadOnlyList<string>? retainedIndexPaths = null);
     Task<JobDefinition> ApplyFolderReconciliationAsync(string knowledgeBaseId, string connectorId, FolderReconciliationRequest request, CancellationToken ct = default);
 
     Task<JobDefinition?> GetJobAsync(string jobId, CancellationToken ct = default);
