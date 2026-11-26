@@ -141,6 +141,68 @@ public class PdfParsingAndScannedDocumentGateTests : IDisposable
     }
 
     [Fact]
+    public async Task PdfPigExtractor_ShouldRemoveControlCodesFromFontMapping()
+    {
+        const string content = "BT /F1 12 Tf 50 700 Td <004C006500730073006F006E0058005800580020006F006E00650059> Tj ET";
+        const string unicodeMap = """
+            /CIDInit /ProcSet findresource begin
+            12 dict begin
+            begincmap
+            /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def
+            /CMapName /TestUnicode def
+            /CMapType 2 def
+            1 begincodespacerange
+            <0000> <FFFF>
+            endcodespacerange
+            8 beginbfchar
+            <0020> <0020>
+            <004C> <004C>
+            <0058> <0001>
+            <0059> <FFFD>
+            <0065> <0065>
+            <006E> <006E>
+            <006F> <006F>
+            <0073> <0073>
+            endbfchar
+            endcmap
+            CMapName currentdict /CMap defineresource pop
+            end
+            end
+            """;
+        string[] objects =
+        [
+            "<< /Type /Catalog /Pages 2 0 R >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+            "<< /Type /Font /Subtype /Type0 /BaseFont /TestFont /Encoding /Identity-H /DescendantFonts [7 0 R] /ToUnicode 6 0 R >>",
+            $"<< /Length {content.Length} >>\nstream\n{content}\nendstream",
+            $"<< /Length {unicodeMap.Length} >>\nstream\n{unicodeMap}\nendstream",
+            "<< /Type /Font /Subtype /CIDFontType2 /BaseFont /TestFont /CIDSystemInfo << /Registry (Adobe) /Ordering (Identity) /Supplement 0 >> /FontDescriptor 8 0 R /DW 500 >>",
+            "<< /Type /FontDescriptor /FontName /TestFont /Flags 4 /FontBBox [0 -200 1000 900] /ItalicAngle 0 /Ascent 900 /Descent -200 /CapHeight 700 /StemV 80 >>"
+        ];
+        var pdf = new StringBuilder("%PDF-1.4\n");
+        var offsets = new List<int>();
+        foreach (var item in objects)
+        {
+            offsets.Add(pdf.Length);
+            pdf.Append($"{offsets.Count} 0 obj\n{item}\nendobj\n");
+        }
+        var xrefOffset = pdf.Length;
+        pdf.Append($"xref\n0 {offsets.Count + 1}\n0000000000 65535 f \n");
+        foreach (var offset in offsets)
+            pdf.Append($"{offset:D10} 00000 n \n");
+        pdf.Append($"trailer\n<< /Size {offsets.Count + 1} /Root 1 0 R >>\nstartxref\n{xrefOffset}\n%%EOF\n");
+
+        using var stream = new MemoryStream(Encoding.ASCII.GetBytes(pdf.ToString()));
+        var result = await new PdfPigDocumentExtractor().ExtractAsync(stream, "font-mapping.pdf");
+
+        Assert.Equal(DocumentParseStatus.Success, result.Status);
+        Assert.Contains("Lesson one\uFFFD", result.ExtractedText);
+        Assert.DoesNotContain('\u0001', result.ExtractedText);
+        Assert.Contains("<!-- Page 1 -->", result.ExtractedText);
+    }
+
+    [Fact]
     public async Task Gate4_PdfPigExtractor_ShouldDetectScannedPdf_AndDegradeGracefully()
     {
         var degradeStrategy = new GracefulDegradeScannedStrategy();

@@ -94,6 +94,12 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
                 }
 
                 var text = page.Text;
+                // 有些 PDF 字体将字形映射到不可打印的 ASCII 控制码。
+                // 保留正常换行和制表符，也保留替换字符供切片质量门禁判断。
+                if (!string.IsNullOrEmpty(text) && text.Any(IsUnexpectedControlCode))
+                {
+                    text = string.Concat(text.Where(c => !IsUnexpectedControlCode(c)));
+                }
                 if (!string.IsNullOrWhiteSpace(text))
                 {
                     sb.AppendLine($"<!-- Page {page.Number} -->");
@@ -161,4 +167,7 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
             );
         }
     }
+
+    private static bool IsUnexpectedControlCode(char c)
+        => c < ' ' && c is not ('\t' or '\r' or '\n');
 }
