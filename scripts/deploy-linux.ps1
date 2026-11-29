@@ -205,7 +205,7 @@ $extraDockerArgs = if ($envMap["EXTRA_DOCKER_ARGS"]) { $envMap["EXTRA_DOCKER_ARG
 $selectedHardware = if ($Hardware) { $Hardware.ToLower() } elseif ($envMap["HARDWARE_ACCELERATION"]) { $envMap["HARDWARE_ACCELERATION"].ToLower() } else { "cpu" }
 
 # Mode-dependent properties
-if ($FrontendOnly) {
+if ($FrontendOnly -and -not $PSBoundParameters.ContainsKey('Mode')) {
     $Mode = "Dev"
 }
 
