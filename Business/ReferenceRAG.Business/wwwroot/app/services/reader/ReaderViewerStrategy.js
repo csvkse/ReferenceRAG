@@ -6,7 +6,8 @@
 export const ViewerMode = Object.freeze({
     CODE: 'code',
     MARKDOWN: 'markdown',
-    TEXT: 'text'
+    TEXT: 'text',
+    BINARY: 'binary'
 });
 
 export const ReaderTier = Object.freeze({
@@ -41,6 +42,20 @@ export class CodeViewerStrategy {
     }
 }
 
+export const MARKDOWN_EXTENSIONS = Object.freeze(['.md', '.markdown', '.mdown', '.mkd']);
+const MARKDOWN_EXT_SET = new Set(MARKDOWN_EXTENSIONS);
+
+export class BinaryViewerStrategy {
+    constructor() {
+        this.name = ViewerMode.BINARY;
+        this.label = '二进制文件';
+    }
+
+    canHandle(_ext, isBinary) {
+        return Boolean(isBinary);
+    }
+}
+
 export class MarkdownViewerStrategy {
     constructor() {
         this.name = ViewerMode.MARKDOWN;
@@ -49,7 +64,7 @@ export class MarkdownViewerStrategy {
 
     canHandle(ext, isBinary) {
         if (isBinary) return false;
-        return ext === '.md' || ext === '.markdown' || ext === '.mdown';
+        return MARKDOWN_EXT_SET.has(ext);
     }
 }
 
@@ -67,6 +82,7 @@ export class PlainTextViewerStrategy {
 export class ReaderStrategyFactory {
     static getStrategies() {
         return [
+            new BinaryViewerStrategy(),
             new MarkdownViewerStrategy(),
             new CodeViewerStrategy(),
             new PlainTextViewerStrategy()
@@ -74,20 +90,29 @@ export class ReaderStrategyFactory {
     }
 
     /**
-     * 根据文件路径及元数据匹配最合适的初始展示模式
+     * 判断该视图模式是否走虚拟滚动行渲染器
+     * @param {string} mode
+     * @returns {boolean}
+     */
+    static isLineBasedMode(mode) {
+        return mode === ViewerMode.CODE || mode === ViewerMode.TEXT;
+    }
+
+    /**
+     * 根据文件路径及元数据匹配最合适的初始展示模式（统一通过 getStrategies() 分派）
      * @param {string} filePath
      * @param {boolean} isBinary
      * @returns {string} ViewerMode
      */
-    static resolveMode(filePath, isBinary = false) {
-        if (isBinary) return ViewerMode.TEXT;
-        const ext = '.' + (filePath.split('.').pop() || '').toLowerCase();
-        if (ext === '.md' || ext === '.markdown') {
-            return ViewerMode.MARKDOWN;
-        }
-        const codeStrategy = new CodeViewerStrategy();
-        if (codeStrategy.canHandle(ext, isBinary)) {
-            return ViewerMode.CODE;
+    static resolveMode(filePath = '', isBinary = false) {
+        if (isBinary) return ViewerMode.BINARY;
+        const baseName = String(filePath || '').split('/').pop() || '';
+        const dotIdx = baseName.lastIndexOf('.');
+        const ext = dotIdx > 0 ? baseName.slice(dotIdx).toLowerCase() : '';
+        for (const strategy of this.getStrategies()) {
+            if (strategy.canHandle(ext, Boolean(isBinary))) {
+                return strategy.name;
+            }
         }
         return ViewerMode.TEXT;
     }

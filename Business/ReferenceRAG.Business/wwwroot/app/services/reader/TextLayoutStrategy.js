@@ -44,3 +44,53 @@ export function resolveRowStyle() {
         alignItems: 'flex-start'
     };
 }
+
+/**
+ * 纯文本安全的关键词高亮分段器（不生成 HTML 字符串，彻底杜绝 XSS）。
+ * @param {string} text 单行原始文本
+ * @param {string} pattern 高亮关键词或正则模式
+ * @param {boolean} isRegex 是否作为正则匹配
+ * @returns {Array<{text: string, match: boolean}>}
+ */
+export function splitHighlightSegments(text, pattern = '', isRegex = false) {
+    const str = text == null ? '' : String(text);
+    const query = typeof pattern === 'string' ? pattern.trim() : '';
+    if (!str || !query) {
+        return [{ text: str, match: false }];
+    }
+
+    let regex = null;
+    try {
+        const source = isRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        regex = new RegExp(source, 'gi');
+    } catch {
+        // 非法正则回退为字面量大小写不敏感匹配
+        const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        regex = new RegExp(escaped, 'gi');
+    }
+
+    const segments = [];
+    let lastIndex = 0;
+    let matchCount = 0;
+    let m;
+    while ((m = regex.exec(str)) !== null && matchCount < 64) {
+        if (m[0].length === 0) {
+            regex.lastIndex += 1;
+            continue;
+        }
+        if (m.index > lastIndex) {
+            segments.push({ text: str.slice(lastIndex, m.index), match: false });
+        }
+        segments.push({ text: m[0], match: true });
+        lastIndex = m.index + m[0].length;
+        matchCount += 1;
+    }
+
+    if (segments.length === 0) {
+        return [{ text: str, match: false }];
+    }
+    if (lastIndex < str.length) {
+        segments.push({ text: str.slice(lastIndex), match: false });
+    }
+    return segments;
+}

@@ -11,7 +11,10 @@ import { pickAnchorRow, computeViewportState } from '../app/services/reader/Virt
 import { ReaderViewportSentinel } from '../app/services/reader/ReaderViewportSentinel.js';
 import { ReaderWindowStrategy, LineChunkCache } from '../app/services/reader/ReaderWindowStrategy.js';
 import { ContinuationAction, resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '../app/services/reader/ContinuationPolicy.js';
-import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle } from '../app/services/reader/TextLayoutStrategy.js';
+import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '../app/services/reader/TextLayoutStrategy.js';
+import { knowledgeBaseResponse } from '../app/views/lexical-search-template.js';
+import { extractComponentTemplate, checkExhaustiveTemplateEnum } from '../check.mjs';
+import { compile, createRenderer } from 'vue';
 import { shouldPrefetch, PREFETCH_THRESHOLD_PX } from '../app/services/reader/PrefetchPolicy.js';
 import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from '../app/services/reader/LayoutPreference.js';
 
@@ -108,11 +111,21 @@ test('ReaderStateMachine correctly transitions states and stores execution conte
 test('ReaderStrategyFactory correctly selects optimal viewer mode based on extension', () => {
     assert.equal(ReaderStrategyFactory.resolveMode('docs/readme.md', false), ViewerMode.MARKDOWN);
     assert.equal(ReaderStrategyFactory.resolveMode('docs/readme.markdown', false), ViewerMode.MARKDOWN);
+    assert.equal(ReaderStrategyFactory.resolveMode('docs/note.mdown', false), ViewerMode.MARKDOWN);
+    assert.equal(ReaderStrategyFactory.resolveMode('docs/note.mkd', false), ViewerMode.MARKDOWN);
     assert.equal(ReaderStrategyFactory.resolveMode('src/program.cs', false), ViewerMode.CODE);
     assert.equal(ReaderStrategyFactory.resolveMode('app/main.js', false), ViewerMode.CODE);
     assert.equal(ReaderStrategyFactory.resolveMode('config.json', false), ViewerMode.CODE);
     assert.equal(ReaderStrategyFactory.resolveMode('notes.txt', false), ViewerMode.TEXT);
-    assert.equal(ReaderStrategyFactory.resolveMode('binary.dll', true), ViewerMode.TEXT);
+    assert.equal(ReaderStrategyFactory.resolveMode('server.log', false), ViewerMode.TEXT);
+    assert.equal(ReaderStrategyFactory.resolveMode('Dockerfile', false), ViewerMode.TEXT);
+    assert.equal(ReaderStrategyFactory.resolveMode('.env', false), ViewerMode.TEXT);
+    assert.equal(ReaderStrategyFactory.resolveMode('binary.dll', true), ViewerMode.BINARY);
+
+    assert.equal(ReaderStrategyFactory.isLineBasedMode(ViewerMode.CODE), true);
+    assert.equal(ReaderStrategyFactory.isLineBasedMode(ViewerMode.TEXT), true);
+    assert.equal(ReaderStrategyFactory.isLineBasedMode(ViewerMode.MARKDOWN), false);
+    assert.equal(ReaderStrategyFactory.isLineBasedMode(ViewerMode.BINARY), false);
 });
 
 test('ReaderStrategyFactory resolves tiered loading modes for small vs large files', () => {
@@ -560,4 +573,265 @@ test('TimingWaterfall collapses by default and remembers the user choice', () =>
     // 折叠态仍要告知有多少条明细，否则用户不知道里面还有内容
     assert.ok(src.includes('共 {{ spanCount }} 个 Span'),
         'collapsed state must hint how many spans are hidden');
+});
+
+// ---------------------------------------------------------------------------
+// G-R2 / G-R3 / G-R4 门禁：枚举穷举、契约一致性与 Vue 运行时渲染防空白
+// ---------------------------------------------------------------------------
+
+test('G-R2: Reader.js template exhaustively handles all ViewerMode enum values and has v-else fallback', () => {
+    const readerSrc = fs.readFileSync(path.resolve(__dirname, '../app/views/Reader.js'), 'utf8');
+    const template = extractComponentTemplate(readerSrc);
+    assert.ok(template, 'Reader.js template must be extractable');
+
+    const issues = checkExhaustiveTemplateEnum(template, 'viewerMode', Object.values(ViewerMode), 'app/views/Reader.js');
+    assert.deepEqual(issues, [], `Exhaustive template enum check failed: ${issues.join('; ')}`);
+
+    assert.ok(readerSrc.includes('ReaderStrategyFactory.isLineBasedMode(viewerMode.value)'),
+        'scrollToTargetLine must route both CODE and TEXT through isLineBasedMode');
+    assert.ok(readerSrc.includes('router.replace('),
+        'handleSelectSibling must synchronize URL query when switching sibling files');
+    assert.ok(readerSrc.includes('splitHighlightSegments'),
+        'Reader.js must highlight matched query segments safely');
+});
+
+test('G-R3: knowledgeBaseResponse never leaks document sourceKey as chunk.source and splitHighlightSegments is safe', () => {
+    const mapped = knowledgeBaseResponse({
+        hits: [{
+            chunkId: 'c1',
+            documentId: 'd1',
+            sourceKey: '.claude/skills/novel-scraper/chapters/ch_03.txt',
+            connectorName: 'novel-source',
+            excerpt: '一声亮亮绝顶的闷绝猪滚叫',
+            score: 0.9,
+            scoreKind: 'BM25',
+            startLine: 3,
+            endLine: 3
+        }]
+    }, 'Lexical');
+
+    assert.equal(mapped.chunks.length, 1);
+    assert.equal(mapped.chunks[0].filePath, '.claude/skills/novel-scraper/chapters/ch_03.txt');
+    assert.equal(mapped.chunks[0].source, 'novel-source');
+    assert.notEqual(mapped.chunks[0].source, mapped.chunks[0].filePath);
+
+    // 缺失连接器名时回退为空字符串，绝不回落为 sourceKey
+    const mappedNoSource = knowledgeBaseResponse({
+        hits: [{ chunkId: 'c2', sourceKey: 'docs/a.txt', excerpt: 'abc', score: 0.5 }]
+    }, 'Lexical');
+    assert.equal(mappedNoSource.chunks[0].source, '');
+
+    // 高亮分段器（普通子串、正则、非法正则回退）
+    assert.deepEqual(splitHighlightSegments('hello world', 'world', false), [
+        { text: 'hello ', match: false },
+        { text: 'world', match: true }
+    ]);
+    assert.deepEqual(splitHighlightSegments('abc123def', '\\d+', true), [
+        { text: 'abc', match: false },
+        { text: '123', match: true },
+        { text: 'def', match: false }
+    ]);
+    assert.deepEqual(splitHighlightSegments('a[b', '[', true), [
+        { text: 'a', match: false },
+        { text: '[', match: true },
+        { text: 'b', match: false }
+    ]);
+});
+
+function renderReaderTemplateSnapshot(ctxOverrides = {}) {
+    const readerSrc = fs.readFileSync(path.resolve(__dirname, '../app/views/Reader.js'), 'utf8');
+    const template = extractComponentTemplate(readerSrc);
+    const renderFn = compile(template, { decodeEntities: v => v });
+
+    function makeNode(type, tag = '') {
+        return { type, tag, props: {}, text: '', children: [] };
+    }
+    const { createApp: createTreeApp } = createRenderer({
+        patchProp(el, key, _prev, next) { el.props[key] = next; },
+        insert(child, parent) { parent.children.push(child); },
+        remove() {},
+        createElement(tag) { return makeNode('el', tag); },
+        createText(text) { return Object.assign(makeNode('text'), { text }); },
+        createComment(text) { return Object.assign(makeNode('comment'), { text }); },
+        setText(node, text) { node.text = text; },
+        setElementText(el, text) { el.children = [Object.assign(makeNode('text'), { text })]; },
+        parentNode() { return null; },
+        nextSibling() { return null; }
+    });
+
+    const passThrough = (name) => ({
+        name,
+        props: ['show', 'items', 'description', 'title', 'type', 'modelValue', 'value', 'disabled', 'loading', 'size', 'round', 'bordered', 'secondary', 'text', 'min', 'max', 'itemSize', 'itemResizable', 'keyField', 'onScroll', 'justifyContent', 'tab', 'name', 'align', 'component', 'color'],
+        setup(props, { slots }) {
+            return () => {
+                if (name === 'NVirtualList') {
+                    const items = Array.isArray(props.items) ? props.items : [];
+                    return items.map(item => slots.default ? slots.default({ item }) : null);
+                }
+                if (name === 'NEmpty') {
+                    return [Object.assign(makeNode('empty'), { text: props.description || '' })];
+                }
+                const out = [];
+                if (slots.default) out.push(slots.default());
+                if (slots.icon) out.push(slots.icon());
+                return out;
+            };
+        }
+    });
+
+    const components = {
+        'n-card': passThrough('NCard'),
+        'n-space': passThrough('NSpace'),
+        'n-button': passThrough('NButton'),
+        'n-icon': passThrough('NIcon'),
+        'n-text': passThrough('NText'),
+        'n-tag': passThrough('NTag'),
+        'n-input-number': passThrough('NInputNumber'),
+        'n-switch': passThrough('NSwitch'),
+        'n-radio-group': passThrough('NRadioGroup'),
+        'n-radio-button': passThrough('NRadioButton'),
+        'n-alert': passThrough('NAlert'),
+        'n-tabs': passThrough('NTabs'),
+        'n-tab-pane': passThrough('NTabPane'),
+        'n-empty': {
+            props: ['description'],
+            render() { return this.description || ''; }
+        },
+        'n-spin': passThrough('NSpin'),
+        'n-virtual-list': passThrough('NVirtualList')
+    };
+
+    const ctx = {
+        themeVars: { cardColor: '#18181c', textColorBase: '#fff', textColor3: '#999' },
+        wrapLines: true,
+        isMobile: false,
+        lineTextStyle: resolveLineStyle(TextLayout.WRAP),
+        lineGutterBaseStyle: resolveGutterStyle(),
+        lineRowBaseStyle: resolveRowStyle(),
+        getHighlightSegments: (text) => splitHighlightSegments(text, ctxOverrides.highlightQuery || '', false),
+        currentPath: '/sources/ch_03.txt',
+        currentSource: '',
+        fileName: 'ch_03.txt',
+        totalLines: 2,
+        fileSizeBytes: 120,
+        isMarkdownFile: false,
+        viewerMode: ViewerMode.TEXT,
+        targetLine: 1,
+        highlightQuery: '',
+        lineJumpInput: 1,
+        isLinePulsing: false,
+        loading: false,
+        errorMessage: '',
+        fileLines: [{ line: 1, text: '第一行测试文本' }, { line: 2, text: '第二行内容' }],
+        rawContent: '第一行测试文本\n第二行内容',
+        renderedHtml: '',
+        headings: [],
+        siblingFiles: [],
+        sidebarTab: 'toc',
+        sidebarCollapsed: false,
+        isStreamingWindow: false,
+        windowStartLine: 1,
+        windowEndLine: 2,
+        loadingMore: false,
+        loadMoreDirection: '',
+        autoLoadEnabled: true,
+        lastLoadedHint: '',
+        formatBytes: (b) => `${b} B`,
+        handleGoBack: () => {},
+        handleJumpInputSubmit: () => {},
+        handleDownload: () => {},
+        handleTOCClick: () => {},
+        handleSelectSibling: () => {},
+        handleLoadMore: () => {},
+        handleVirtualScroll: () => {},
+        DocumentTextOutline: {},
+        OpenOutline: {},
+        ...ctxOverrides
+    };
+
+    const root = makeNode('root');
+    const app = createTreeApp({
+        setup() { return ctx; },
+        render: renderFn
+    });
+    for (const [tag, comp] of Object.entries(components)) {
+        app.component(tag, comp);
+    }
+    app.mount(root);
+
+    const collectText = (n) => {
+        if (!n) return '';
+        let out = '';
+        if (n.text) out += n.text + ' ';
+        if (n.props?.['innerHTML']) out += n.props['innerHTML'] + ' ';
+        if (Array.isArray(n.children)) {
+            for (const c of n.children) out += collectText(c);
+        }
+        return out;
+    };
+    const collectAttrValues = (n, attr) => {
+        const res = [];
+        if (n?.props && n.props[attr] !== undefined) res.push(n.props[attr]);
+        if (Array.isArray(n?.children)) {
+            for (const c of n.children) res.push(...collectAttrValues(c, attr));
+        }
+        return res;
+    };
+    return {
+        text: collectText(root),
+        descriptions: collectAttrValues(root, 'description'),
+        titles: collectAttrValues(root, 'title')
+    };
+}
+
+test('G-R4: Reader.js runtime template renders non-empty output across TEXT, CODE, MARKDOWN, BINARY, empty, and unknown fallback', () => {
+    // TC-01: .txt 文件 (ViewerMode.TEXT) 不得空白，必须输出正文行与行号
+    const txtSnap = renderReaderTemplateSnapshot({
+        viewerMode: ViewerMode.TEXT,
+        highlightQuery: '测试'
+    });
+    assert.ok(txtSnap.text.includes('第一行'), 'TEXT mode must render line text');
+    assert.ok(txtSnap.text.includes('测试'), 'TEXT mode must render highlighted match');
+    assert.ok(txtSnap.text.includes('第二行内容'), 'TEXT mode must render subsequent lines');
+
+    // TC-02: .cs 代码文件 (ViewerMode.CODE)
+    const codeSnap = renderReaderTemplateSnapshot({
+        fileName: 'Program.cs',
+        viewerMode: ViewerMode.CODE,
+        fileLines: [{ line: 1, text: 'Console.WriteLine("ok");' }]
+    });
+    assert.ok(codeSnap.text.includes('Console.WriteLine'), 'CODE mode must render code line');
+
+    // TC-03: .md 文件 (ViewerMode.MARKDOWN)
+    const mdSnap = renderReaderTemplateSnapshot({
+        fileName: 'README.md',
+        isMarkdownFile: true,
+        viewerMode: ViewerMode.MARKDOWN,
+        renderedHtml: '<h1>标题</h1><p>正文</p>'
+    });
+    assert.ok(mdSnap.text.includes('<h1>标题</h1>'), 'MARKDOWN mode must render HTML');
+
+    // TC-04: 0 字节空文件显式提示
+    const emptySnap = renderReaderTemplateSnapshot({
+        viewerMode: ViewerMode.TEXT,
+        fileLines: [],
+        totalLines: 0,
+        fileSizeBytes: 0
+    });
+    assert.ok(emptySnap.text.includes('0 字节'), 'Empty file must render explicit empty state');
+
+    // TC-05: 二进制文件显式提示
+    const binSnap = renderReaderTemplateSnapshot({
+        fileName: 'image.bin',
+        viewerMode: ViewerMode.BINARY,
+        fileLines: []
+    });
+    assert.ok(binSnap.text.includes('二进制文件'), 'BINARY mode must render binary notice');
+
+    // TC-06: 未知枚举值触发 v-else 兜底，绝不空白
+    const unknownSnap = renderReaderTemplateSnapshot({
+        viewerMode: 'unknown_future_mode'
+    });
+    assert.ok(unknownSnap.text.includes('unknown_future_mode') && unknownSnap.text.includes('暂不支持直接渲染'),
+        'Unknown viewerMode must trigger v-else defensive fallback');
 });

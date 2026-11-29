@@ -19,6 +19,8 @@ import { ReaderWindowStrategy } from '/app/services/reader/ReaderWindowStrategy.
 import { resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '/app/services/reader/ContinuationPolicy.js';
 import { shouldPrefetch } from '/app/services/reader/PrefetchPolicy.js';
 import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from '/app/services/reader/LayoutPreference.js';
+import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '/app/services/reader/TextLayoutStrategy.js';
+import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
     name: 'Reader',
@@ -49,18 +51,25 @@ const component = /*@__PURE__*/ _defineComponent({
         const autoLoadEnabled = ref(true);
         const lastLoadedHint = ref('');
 
-        // 视图展示模式与换行控制（折行偏好跨会话持久化）
+        // 视图展示模式与换行控制（折行偏好跨会话持久化；排版策略复用 TextLayoutStrategy 支持 pre-wrap）
         const viewerMode = ref(ViewerMode.CODE);
         const wrapLines = ref(readLayoutPreference(LayoutPreferenceKey.READER_WRAP, true));
         watch(wrapLines, (value) => {
             writeLayoutPreference(LayoutPreferenceKey.READER_WRAP, value);
         });
+        const lineTextStyle = computed(() => resolveLineStyle(
+            wrapLines.value ? TextLayout.WRAP : TextLayout.NO_WRAP
+        ));
+        const lineGutterBaseStyle = resolveGutterStyle();
+        const lineRowBaseStyle = resolveRowStyle();
 
         // 目标定位行与高亮词
         const targetLine = ref(1);
         const highlightQuery = ref('');
+        const isRegexHighlight = ref(false);
         const lineJumpInput = ref(1);
         const isLinePulsing = ref(false);
+        const getHighlightSegments = (text) => splitHighlightSegments(text, highlightQuery.value, isRegexHighlight.value);
 
         // 状态机状态
         const loading = ref(false);
@@ -73,9 +82,13 @@ const component = /*@__PURE__*/ _defineComponent({
         const headings = ref([]);
         const siblingFiles = ref([]);
 
-        // 侧边栏折叠与激活 Tab
+        // 侧边栏折叠与激活 Tab（移动端默认折叠以保证正文视口宽度）
+        const { isMobile } = useBreakpoints();
         const sidebarTab = ref('toc');
-        const sidebarCollapsed = ref(false);
+        const sidebarCollapsed = ref(isMobile.value);
+        watch(isMobile, (mobile) => {
+            sidebarCollapsed.value = mobile;
+        });
 
         // ------------------------------------------------------------------
         // 适配器 / 策略 / 观察者：把视口、数据供给与并发控制从视图层剥离
@@ -147,7 +160,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 return;
             }
 
-            if (viewerMode.value === ViewerMode.CODE) {
+            if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
                 const itemIndex = fileLines.value.findIndex(item => item.line === lineNum);
                 if (itemIndex >= 0) {
                     try {
@@ -187,7 +200,16 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const handleSelectSibling = (file) => {
             if (!file || file.isDirectory) return;
-            loadFile(file.path, currentSource.value, 1, '');
+            const cleanSource = (currentSource.value && currentSource.value !== currentPath.value)
+                ? currentSource.value
+                : '';
+            const nextQuery = {
+                path: file.path,
+                line: '1'
+            };
+            if (cleanSource) nextQuery.source = cleanSource;
+            router.replace({ name: 'Reader', query: nextQuery }).catch(() => {});
+            loadFile(file.path, cleanSource, 1, '', false);
         };
 
         const loadSiblingFiles = async (folderPath) => {
@@ -468,9 +490,10 @@ const component = /*@__PURE__*/ _defineComponent({
         let lastLoadStartAt = 0;
 
         // 核心加载函数 (自适应双轨分级管道)
-        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '') => {
+        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false) => {
             if (!path) return;
-            const requestKey = `${path}|${source}|${targetLineNum}|${highlight}`;
+            const cleanSource = (source && source !== path) ? source : '';
+            const requestKey = `${path}|${cleanSource}|${targetLineNum}|${highlight}|${Boolean(isRegex)}`;
             if (activeLoadKey === requestKey &&
                 (loading.value || Date.now() - lastLoadStartAt < 1500)) {
                 return;
@@ -526,9 +549,10 @@ const component = /*@__PURE__*/ _defineComponent({
             viewportSentinel.disarm();
 
             currentPath.value = targetPath;
-            currentSource.value = source;
+            currentSource.value = (cleanSource && cleanSource !== targetPath) ? cleanSource : '';
             fileName.value = currentPath.value.split('/').pop() || '';
             highlightQuery.value = highlight || '';
+            isRegexHighlight.value = Boolean(isRegex);
             targetLine.value = Math.max(1, parseInt(targetLineNum, 10) || 1);
             lineJumpInput.value = targetLine.value;
 
@@ -545,7 +569,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
             try {
                 // 若 source 为源名称而非目录路径，则不作为沙箱前缀向下传递，避免路径校验越权假阳性
-                const effectiveSourcePath = (source && (source.startsWith('/') || source.includes(':/') || source.includes(':\\'))) ? source : '';
+                const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
 
                 // 1. 获取文件大纲与元数据 (微秒级 O(1) 内存流式)
                 const metaRes = await fileSystemApi.getMetadata(currentPath.value, effectiveSourcePath);
@@ -554,6 +578,17 @@ const component = /*@__PURE__*/ _defineComponent({
                 fileSizeBytes.value = meta?.sizeBytes || 0;
                 isMarkdownFile.value = Boolean(meta?.isMarkdown);
                 headings.value = meta?.headings || [];
+
+                // 1.5 二进制文件直接切换 BINARY 视图（避免额外调用 readText 触发 400）
+                if (meta?.isBinary) {
+                    viewerMode.value = ViewerMode.BINARY;
+                    stateMachine.setReady(0);
+                    const parentDir = currentPath.value.substring(0, currentPath.value.lastIndexOf('/'));
+                    if (parentDir) {
+                        loadSiblingFiles(parentDir);
+                    }
+                    return;
+                }
 
                 // 2. 决策阅读层级 (分级自适应双轨策略)
                 const tier = ReaderStrategyFactory.resolveTier(fileSizeBytes.value, totalLines.value);
@@ -567,41 +602,52 @@ const component = /*@__PURE__*/ _defineComponent({
                     // 小文件：全量加载模式，保留即时 Markdown 富文本与完整行数组
                     viewerMode.value = ReaderStrategyFactory.resolveMode(currentPath.value, meta?.isBinary);
 
-                    try {
-                        const textRes = await fileSystemApi.readText(currentPath.value, effectiveSourcePath);
-                        const content = textRes.data?.content || '';
-                        rawContent.value = content;
+                    if (fileSizeBytes.value === 0 && totalLines.value === 0) {
+                        fileLines.value = [];
+                        rawContent.value = '';
+                        renderedHtml.value = '';
+                        stateMachine.setReady(0);
+                    } else {
+                        try {
+                            const textRes = await fileSystemApi.readText(currentPath.value, effectiveSourcePath);
+                            const content = textRes.data?.content || '';
+                            rawContent.value = content;
 
-                        const rawSplit = content.split(/\r?\n/);
-                        totalLines.value = rawSplit.length;
-
-                        fileLines.value = rawSplit.map((text, idx) => ({
-                            line: idx + 1,
-                            text: text
-                        }));
-
-                        // Markdown 模式富文本编译
-                        if (isMarkdownFile.value && marked) {
-                            try {
-                                renderedHtml.value = marked.parse(content);
-                            } catch (e) {
-                                console.warn('Markdown 解析失败，降级为源码模式:', e);
-                                viewerMode.value = ViewerMode.CODE;
+                            if (content.length === 0 && fileSizeBytes.value === 0) {
+                                totalLines.value = 0;
+                                fileLines.value = [];
+                            } else {
+                                const rawSplit = content.split(/\r?\n/);
+                                totalLines.value = rawSplit.length;
+                                fileLines.value = rawSplit.map((text, idx) => ({
+                                    line: idx + 1,
+                                    text: text
+                                }));
                             }
-                        }
 
-                        stateMachine.setReady(totalLines.value);
-                        await nextTick();
-                        attachViewportSentinel();
-                        await scrollToTargetLine(targetLine.value, true);
-                    } catch (readErr) {
-                        // 自适应防御兜底：若后端触发 isTooLarge 拦截，透明降级至大文件流式窗口，杜绝红字报错
-                        if (readErr.response?.data?.isTooLarge) {
-                            console.info('检测到文件超过全量读取限制，透明降级为大文件流式阅读');
-                            isStreamingWindow.value = true;
-                            await loadStreamingWindow(targetLine.value, true);
-                        } else {
-                            throw readErr;
+                            // Markdown 模式富文本编译
+                            if (isMarkdownFile.value && marked) {
+                                try {
+                                    renderedHtml.value = marked.parse(content);
+                                } catch (e) {
+                                    console.warn('Markdown 解析失败，降级为源码模式:', e);
+                                    viewerMode.value = ViewerMode.CODE;
+                                }
+                            }
+
+                            stateMachine.setReady(totalLines.value);
+                            await nextTick();
+                            attachViewportSentinel();
+                            await scrollToTargetLine(targetLine.value, true);
+                        } catch (readErr) {
+                            // 自适应防御兜底：若后端触发 isTooLarge 拦截，透明降级至大文件流式窗口，杜绝红字报错
+                            if (readErr.response?.data?.isTooLarge) {
+                                console.info('检测到文件超过全量读取限制，透明降级为大文件流式阅读');
+                                isStreamingWindow.value = true;
+                                await loadStreamingWindow(targetLine.value, true);
+                            } else {
+                                throw readErr;
+                            }
                         }
                     }
                 }
@@ -636,22 +682,24 @@ const component = /*@__PURE__*/ _defineComponent({
             window.open(url, '_blank');
         };
 
+        const parseIsRegex = (q) => q?.isRegex === '1' || q?.isRegex === 'true' || q?.isRegex === true;
+
         // 监听路由参数变化
         watch(() => route.query, (newQuery) => {
             if (route.name === 'Reader' && newQuery?.path) {
-                loadFile(newQuery.path, newQuery.source || '', newQuery.line || 1, newQuery.highlight || '');
+                loadFile(newQuery.path, newQuery.source || '', newQuery.line || 1, newQuery.highlight || '', parseIsRegex(newQuery));
             }
         }, { immediate: true });
 
         onMounted(() => {
             if (route.query?.path) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '');
+                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             }
         });
 
         onActivated(() => {
             if (route.query?.path && route.query.path !== currentPath.value) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '');
+                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             } else {
                 nextTick(() => attachViewportSentinel());
             }
@@ -663,9 +711,9 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const __returned__ = {
-            themeVars, wrapLines,
+            themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments,
             virtualListRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
-            isMarkdownFile, viewerMode, targetLine, highlightQuery, lineJumpInput,
+            isMarkdownFile, viewerMode, targetLine, highlightQuery, isRegexHighlight, lineJumpInput,
             isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml,
             headings, siblingFiles, sidebarTab, sidebarCollapsed, breadcrumbParts,
             formatBytes, scrollToTargetLine, handleJumpInputSubmit, handleTOCClick,
@@ -735,6 +783,11 @@ component.template = `
             <n-radio-button value="markdown" label="渲染模式 (富文本)" />
           </n-radio-group>
 
+          <!-- 侧边栏折叠/展开 -->
+          <n-button size="small" secondary @click="sidebarCollapsed = !sidebarCollapsed">
+            {{ sidebarCollapsed ? '展开目录' : '收起目录' }}
+          </n-button>
+
           <!-- 下载文件 -->
           <n-button size="small" text @click="handleDownload" :disabled="!currentPath">
             <template #icon><n-icon :component="OpenOutline" /></template>
@@ -750,11 +803,19 @@ component.template = `
     </n-alert>
 
     <!-- 主工作区：左侧大纲/同级目录 + 右侧虚拟滚动正文 -->
-    <div style="display: flex; flex: 1; min-height: 0; gap: 12px">
+    <div :style="{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', flex: 1, minHeight: 0, gap: '12px' }">
       <!-- 左侧边栏 (目录大纲与同级文件) -->
       <n-card
+        v-if="!sidebarCollapsed"
         size="small"
-        style="width: 280px; flex-shrink: 0; display: flex; flex-direction: column; overflow: hidden"
+        :style="{
+          width: isMobile ? '100%' : '280px',
+          maxHeight: isMobile ? '220px' : 'none',
+          flexShrink: 0,
+          display: 'flex',
+          flexDirection: 'column',
+          overflow: 'hidden'
+        }"
         content-style="padding: 8px; display: flex; flex-direction: column; height: 100%"
       >
         <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
@@ -819,7 +880,7 @@ component.template = `
       <!-- 右侧正文视口 -->
       <n-card
         size="small"
-        style="flex: 1; min-width: 0; display: flex; flex-direction: column"
+        style="flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; overflow: hidden"
         content-style="padding: 0; height: 100%; display: flex; flex-direction: column; overflow: hidden"
       >
         <!--
@@ -878,16 +939,21 @@ component.template = `
             <n-empty description="请从文本搜索或文件源管理选择文件阅读" />
           </div>
 
-          <!-- 源码/代码模式 (基于 NVirtualList 虚拟滚动，极速无卡顿，主题自适应) -->
+          <!-- 代码与纯文本统一基线模式 (基于 NVirtualList 虚拟滚动，极速无卡顿，主题自适应) -->
           <div
-            v-else-if="viewerMode === 'code'"
-            style="flex: 1 1 auto; min-height: 0; width: 100%; overflow: hidden; font-family: 'Cascadia Code', Consolas, Monaco, monospace"
+            v-else-if="viewerMode === 'code' || viewerMode === 'text'"
+            style="flex: 1 1 auto; min-height: 0; width: 100%; overflow: hidden"
             :style="{
               background: themeVars.cardColor,
-              color: themeVars.textColorBase
+              color: themeVars.textColorBase,
+              fontFamily: viewerMode === 'code' ? 'Cascadia Code, Consolas, Monaco, monospace' : 'inherit'
             }"
           >
+            <div v-if="fileLines.length === 0 && !loading && !errorMessage" style="display: flex; align-items: center; justify-content: center; height: 100%">
+              <n-empty description="该文件暂无文本内容（0 字节）" />
+            </div>
             <n-virtual-list
+              v-else
               ref="virtualListRef"
               style="height: 100%; max-height: 100%"
               :items="fileLines"
@@ -899,52 +965,48 @@ component.template = `
               <template #default="{ item }">
                 <div
                   :id="'line-' + item.line"
-                  :style="{
-                    display: 'flex',
-                    alignItems: 'flex-start',
+                  :style="[lineRowBaseStyle, {
                     minHeight: '26px',
                     height: 'auto',
                     lineHeight: '1.6',
-                    fontSize: '13px',
+                    fontSize: viewerMode === 'text' ? '14px' : '13px',
                     background: item.line === targetLine && isLinePulsing
                       ? 'rgba(255, 220, 40, 0.35)'
                       : (item.line === targetLine ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
                     borderLeft: item.line === targetLine ? '3px solid #f0a020' : '3px solid transparent',
                     transition: 'background 0.3s ease'
-                  }"
+                  }]"
                 >
                   <!-- 行号装订线 -->
                   <div
-                    :style="{
+                    :style="[lineGutterBaseStyle, {
                       width: '56px',
-                      flexShrink: 0,
                       textAlign: 'right',
                       paddingRight: '14px',
                       color: themeVars.textColor3,
                       userSelect: 'none',
                       fontSize: '12px',
                       background: 'rgba(128, 128, 128, 0.08)',
-                      alignSelf: 'stretch',
-                      paddingTop: '2px'
-                    }"
+                      alignSelf: 'stretch'
+                    }]"
                   >
                     {{ item.line }}
                   </div>
 
-                  <!-- 行代码/文本内容 -->
+                  <!-- 行代码/文本内容（支持安全高亮片段） -->
                   <div
-                    :style="{
-                      flex: 1,
-                      minWidth: 0,
+                    :style="[lineTextStyle, {
                       padding: '2px 14px',
-                      color: themeVars.textColorBase,
-                      whiteSpace: wrapLines ? 'pre-wrap' : 'pre',
-                      wordBreak: 'break-word',
-                      overflowWrap: 'anywhere',
-                      overflowX: wrapLines ? 'hidden' : 'auto'
-                    }"
+                      color: themeVars.textColorBase
+                    }]"
                   >
-                    {{ item.text }}
+                    <template v-for="(seg, sIdx) in getHighlightSegments(item.text)" :key="sIdx">
+                      <mark
+                        v-if="seg.match"
+                        style="background: rgba(250, 173, 20, 0.38); color: inherit; border-radius: 2px; padding: 0 1px"
+                      >{{ seg.text }}</mark>
+                      <span v-else>{{ seg.text }}</span>
+                    </template>
                   </div>
                 </div>
               </template>
@@ -965,6 +1027,30 @@ component.template = `
             }"
           >
             <div v-html="renderedHtml" class="markdown-preview-content"></div>
+          </div>
+
+          <!-- 二进制文件显式提示模式 -->
+          <div
+            v-else-if="viewerMode === 'binary'"
+            style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 12px; padding: 24px"
+          >
+            <n-empty description="检测到二进制文件，暂不支持纯文本在线预览" />
+            <n-button size="small" type="primary" secondary @click="handleDownload" :disabled="!currentPath">
+              下载原文件 ({{ formatBytes(fileSizeBytes) }})
+            </n-button>
+          </div>
+
+          <!-- 防御性终极兜底：任何未知视图模式绝不静默空白 -->
+          <div
+            v-else
+            style="display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; gap: 12px; padding: 24px"
+          >
+            <n-alert type="warning" title="未识别的阅读视图模式">
+              当前视图模式（{{ viewerMode || 'unknown' }}）暂不支持直接渲染，请下载后查看。
+            </n-alert>
+            <n-button size="small" secondary @click="handleDownload" :disabled="!currentPath">
+              下载文件
+            </n-button>
           </div>
         </n-spin>
       </n-card>

@@ -481,4 +481,47 @@ public sealed class FrontendViewIntegrityTests
         Assert.True(errors.Count == 0,
             $"发现 {errors.Count} 处 Flex 滚动容器子元素收缩重叠缺陷:\n" + string.Join("\n", errors));
     }
+
+    [Fact]
+    public void ReaderStrategy_MarkdownExtensions_And_ViewModes_MustAlignWithBackend()
+    {
+        var root = FindRepoRoot();
+        var readerServicePath = Path.Combine(root, "Infrastructure", "ReferenceRAG.Infrastructure", "Features", "FileSystem", "FileReaderService.cs");
+        var strategyPath = Path.Combine(root, "Business", "ReferenceRAG.Business", "wwwroot", "app", "services", "reader", "ReaderViewerStrategy.js");
+        var readerViewPath = Path.Combine(root, "Business", "ReferenceRAG.Business", "wwwroot", "app", "views", "Reader.js");
+
+        var serviceSrc = File.ReadAllText(readerServicePath);
+        var strategySrc = File.ReadAllText(strategyPath);
+        var readerSrc = File.ReadAllText(readerViewPath);
+
+        // 1. 后端 FileReaderService 支持的 Markdown 后缀必须在前端 ReaderViewerStrategy 全部覆盖
+        var backendMdMatch = Regex.Match(serviceSrc, @"var\s+isMarkdown\s*=\s*ext\s+is\s+([^;]+);");
+        Assert.True(backendMdMatch.Success, "未能在 FileReaderService.cs 找到 isMarkdown 后缀定义");
+        var backendExts = Regex.Matches(backendMdMatch.Groups[1].Value, @"""(\.[a-z0-9]+)""")
+            .Select(m => m.Groups[1].Value)
+            .ToList();
+        Assert.NotEmpty(backendExts);
+
+        foreach (var ext in backendExts)
+        {
+            Assert.Contains($"'{ext}'", strategySrc);
+        }
+
+        // 2. ViewerMode 全部枚举值必须在 Reader.js 模板条件分支出现，且存在 v-else 兜底
+        var enumMatch = Regex.Match(strategySrc, @"export\s+const\s+ViewerMode\s*=\s*Object\.freeze\s*\(\{([\s\S]*?)\}\)");
+        Assert.True(enumMatch.Success, "未能在 ReaderViewerStrategy.js 找到 ViewerMode 枚举");
+        var modeValues = Regex.Matches(enumMatch.Groups[1].Value, @":\s*'([a-z0-9_-]+)'")
+            .Select(m => m.Groups[1].Value)
+            .ToList();
+        Assert.NotEmpty(modeValues);
+
+        foreach (var mode in modeValues)
+        {
+            Assert.True(
+                Regex.IsMatch(readerSrc, $@"viewerMode\s*===\s*'{Regex.Escape(mode)}'"),
+                $"Reader.js 模板缺失 viewerMode === '{mode}' 分支，将导致该类型文件打开为空白！");
+        }
+
+        Assert.Contains("v-else", readerSrc);
+    }
 }

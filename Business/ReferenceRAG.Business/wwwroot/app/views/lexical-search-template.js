@@ -4,7 +4,25 @@ export function enableLexicalSearchTemplate(template) {
         .replace('<n-radio-button value="Quick" label="快速" />',
             '<n-radio-button value="Quick" label="快速" />\n            <n-radio-button value="Lexical" label="词法" />')
         .replace('<!-- Advanced collapse -->', '<n-select v-model:value="selectedKbIds" :options="kbOptions" multiple clearable placeholder="选择知识库（默认检索全部知识库）" />\n        <!-- Advanced collapse -->')
-        .replace('<n-button text size="small" @click="handleDrilldown(chunk)">', '<n-button v-if="!searchResponse.knowledgeBase" text size="small" @click="handleDrilldown(chunk)">')
+        .replace('<!-- Advanced collapse -->', `
+            <n-space v-if="selectedKbIds.length === 1" vertical>
+              <n-space align="center">
+                <n-input v-model:value="documentName" placeholder="输入书名或文件名" @keydown.enter.prevent="findDocuments" />
+                <n-select v-model:value="documentNameMatch" :options="documentNameModes" style="min-width: 105px" aria-label="文件名匹配方式" />
+                <n-button :disabled="!documentName.trim()" :loading="documentsLoading" @click="findDocuments">查找文件</n-button>
+              </n-space>
+              <n-select v-if="documentOptions.length" v-model:value="selectedDocumentIds" :options="documentOptions" :max="32" multiple clearable placeholder="选择限定检索的文件（可多选）" />
+              <n-alert v-if="documentLookupError" type="error">{{ documentLookupError }}</n-alert>
+              <n-text v-else-if="documentLookupStatus" depth="3" role="status">{{ documentLookupStatus }}</n-text>
+            </n-space>
+            <!-- Advanced collapse -->`)
+        .replace('v-if="chunk.filePath" text size="small" type="primary" @click="handleJumpToReader(chunk)"',
+            'v-if="chunk.filePath && !(chunk.citationRef && chunk.filePath.toLowerCase().endsWith(\'.pdf\'))" text size="small" type="primary" @click="handleJumpToReader(chunk)"')
+        .replace(/(<n-button text size="small" @click="handleDrilldown\(chunk\)">[\s\S]*?)深入查询/,
+            (_, start) => `${start.replace('<n-button ', '<n-button v-if="!searchResponse.knowledgeBase || chunk.citationRef" ')}{{ chunk.citationRef ? '回读证据' : '深入查询' }}`)
+        .replace('<n-card title="扩展上下文" size="small">',
+            '<n-alert v-if="drilldownResponse.error" type="error">{{ drilldownResponse.error }}</n-alert>\n          <n-card v-else :title="drilldownResponse.evidenceLabel || \'扩展上下文\'" size="small">')
+        .replace('v-else-if="searched && !loading && !searchError"', 'v-else-if="searched && !loading && !searchResponse?.chunks?.length"')
         // 宽松兜底提示：地板层结果与精确命中在界面上完全一样，必须显式区分，
         // 否则用户会把"回落虚词"的结果当成真的匹配到了自己的查询。
         .replace('<n-tag size="small">耗时 {{ searchResponse.stats.durationMs }}ms</n-tag>',
@@ -16,7 +34,7 @@ export function enableLexicalSearchTemplate(template) {
             '<n-tag v-if="searchResponse?.stats?.isDegraded" type="warning" size="small" title="容灾降级">词法降级</n-tag>\n            <n-tag v-if="searchResponse.mode !== \'Lexical\' && searchResponse.mode !== 5" :type="getScoreType(chunk.score)" size="small" title="融合分数">');
 }
 
-export function knowledgeBaseRequest(query, ids, topK, mode, folders = []) {
+export function knowledgeBaseRequest(query, ids, topK, mode, folders = [], documentIds = []) {
     const isLexical = (mode || '').toLowerCase() === 'lexical';
     const payload = {
         query,
@@ -28,6 +46,10 @@ export function knowledgeBaseRequest(query, ids, topK, mode, folders = []) {
     }
     if (folders && folders.length > 0) {
         payload.folders = folders;
+    }
+    if (documentIds.length > 0) {
+        payload.documentIds = [...documentIds];
+        payload.allowDegrade = true;
     }
     return payload;
 }
@@ -49,7 +71,7 @@ export function knowledgeBaseResponse(data, mode) {
             content: hit.excerpt,
             score: hit.score,
             scoreKind: hit.scoreKind,
-            source: hit.sourceKey,
+            source: hit.connectorName || hit.connectorId || hit.source || '',
             citationRef: hit.citationRef,
             startLine: hit.startLine,
             endLine: hit.endLine,

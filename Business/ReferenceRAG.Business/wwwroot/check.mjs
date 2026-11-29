@@ -15,15 +15,131 @@ export const JS_GLOBALS = new Set([
 ]);
 
 export function extractReturnedKeys(source) {
-  const rMatch = source.match(/const\s+__returned__\s*=\s*\{([\s\S]*?)\};?\s*return\s+__returned__;/);
   const keys = new Set(JS_GLOBALS);
-  if (!rMatch) return keys;
-  const body = rMatch[1];
-  for (const m of body.matchAll(/(?:get\s+([a-zA-Z0-9_$]+)\s*\(\)|([a-zA-Z0-9_$]+)(?:\s*:|\s*,|\s*$))/g)) {
-    const k = m[1] || m[2];
-    if (k && k !== 'get') keys.add(k);
+  const rMatch = source.match(/const\s+__returned__\s*=\s*\{([\s\S]*?)\};?\s*return\s+__returned__;/);
+  if (rMatch) {
+    const body = rMatch[1];
+    for (const m of body.matchAll(/(?:get\s+([a-zA-Z0-9_$]+)\s*\(\)|([a-zA-Z0-9_$]+)(?:\s*:|\s*,|\s*$))/g)) {
+      const k = m[1] || m[2];
+      if (k && k !== 'get') keys.add(k);
+    }
+  }
+  const propsObjMatch = source.match(/\bprops\s*:\s*\{([\s\S]*?)\}\s*,\s*(?:emits|setup)\b/);
+  if (propsObjMatch) {
+    for (const m of propsObjMatch[1].matchAll(/^\s*([a-zA-Z_$][a-zA-Z0-9_$]*)\s*:/gm)) {
+      keys.add(m[1]);
+    }
+  }
+  const propsArrMatch = source.match(/\bprops\s*:\s*\[([^\]]*)\]/);
+  if (propsArrMatch) {
+    for (const m of propsArrMatch[1].matchAll(/['"]([a-zA-Z_$][a-zA-Z0-9_$]*)['"]/g)) {
+      keys.add(m[1]);
+    }
   }
   return keys;
+}
+
+/**
+ * 提取组件模板（支持单行 JSON 双引号模板及多行反引号模板），消除 check.mjs 对反引号视图的校验盲区。
+ */
+export function extractComponentTemplate(source) {
+  const dq = source.match(/^component\.template = (".*");$/m);
+  if (dq) {
+    return JSON.parse(dq[1]);
+  }
+  const marker = 'component.template = `';
+  const start = source.indexOf(marker);
+  if (start === -1) return null;
+  let i = start + marker.length;
+  let buf = '';
+  while (i < source.length) {
+    const c = source[i];
+    if (c === '\\') {
+      const n = source[i + 1];
+      buf += n === 'n' ? '\n' : n === 't' ? '\t' : n;
+      i += 2;
+      continue;
+    }
+    if (c === '`') break;
+    buf += c;
+    i += 1;
+  }
+  return buf;
+}
+
+/**
+ * 利用 Vue 3 编译器 AST 提取模板中所有 v-if / v-else-if / v-else 条件分支链。
+ * 返回二维数组，每条链的元素为条件表达式字符串，v-else 记为 null。
+ */
+export function extractTemplateIfChains(templateStr) {
+  const chains = [];
+  compile(templateStr, {
+    decodeEntities: value => value,
+    nodeTransforms: [
+      (node) => {
+        if (node.type === 0 /* NodeTypes.ROOT */) {
+          return () => {
+            const walk = (n) => {
+              if (!n || typeof n !== 'object') return;
+              if (n.type === 9 /* NodeTypes.IF */ && Array.isArray(n.branches)) {
+                chains.push(n.branches.map(b => (b.condition ? b.condition.content : null)));
+              }
+              if (Array.isArray(n.children)) n.children.forEach(walk);
+              if (Array.isArray(n.branches)) n.branches.forEach(walk);
+            };
+            walk(node);
+          };
+        }
+      }
+    ]
+  });
+  return chains;
+}
+
+/**
+ * 枚举值域 ↔ 模板分支穷举性检查（G-R2）：
+ * 确认绑定特定枚举变量的主视图 v-if 链完整覆盖枚举全部值，且以 v-else 兜底，杜绝静默空白。
+ */
+export function checkExhaustiveTemplateEnum(templateStr, varName, enumValues, relPath, { requireElse = true } = {}) {
+  const issues = [];
+  const chains = extractTemplateIfChains(templateStr);
+  const matchingChains = chains.filter(chain =>
+    chain.some(cond => typeof cond === 'string' && new RegExp(`\\b${varName}\\b`).test(cond))
+  );
+
+  if (matchingChains.length === 0) {
+    issues.push(`Exhaustive template check failed in ${relPath}: no v-if chain references '${varName}'.`);
+    return issues;
+  }
+
+  // 主视图条件链（分支数最多且含等值比较）
+  const primaryChain = matchingChains
+    .slice()
+    .sort((a, b) => b.length - a.length)[0];
+
+  const nonElseConds = primaryChain.filter(c => typeof c === 'string');
+  for (const val of enumValues) {
+    const literalPattern = new RegExp(`\\b${varName}\\s*===?\\s*['"]${val}['"]|['"]${val}['"]\\s*===?\\s*\\b${varName}\\b`);
+    if (!nonElseConds.some(c => literalPattern.test(c))) {
+      issues.push(`Non-exhaustive template dispatch in ${relPath}: '${varName} === "${val}"' is missing from the v-if/v-else-if chain (causes blank screen when active).`);
+    }
+  }
+
+  if (requireElse && primaryChain[primaryChain.length - 1] !== null) {
+    issues.push(`Missing defensive v-else fallback in ${relPath}: the '${varName}' v-if chain must end with v-else.`);
+  }
+
+  return issues;
+}
+
+export function extractObjectFreezeEnumValues(source, enumName) {
+  const m = source.match(new RegExp(`export\\s+const\\s+${enumName}\\s*=\\s*Object\\.freeze\\s*\\(\\{([\\s\\S]*?)\\}\\)`));
+  if (!m) return [];
+  const vals = [];
+  for (const vm of m[1].matchAll(/:\s*['"]([^'"]+)['"]/g)) {
+    vals.push(vm[1]);
+  }
+  return vals;
 }
 
 export function checkReturnedScope(source) {
@@ -406,11 +522,10 @@ export function runQualityGate(rootDirectory) {
         errors.push(err);
       }
 
-      // 3. Vue template validation & unbound identifier check
-      const templateMatch = source.match(/^component\.template = (".*");$/m);
-      if (templateMatch) {
+      // 3. Vue template validation & unbound identifier check (支持双引号 JSON 与反引号模板)
+      const rawTemplate = extractComponentTemplate(source);
+      if (rawTemplate !== null) {
         try {
-          const rawTemplate = JSON.parse(templateMatch[1]);
           compile(rawTemplate, { decodeEntities: value => value });
           templates++;
 
@@ -446,6 +561,26 @@ export function runQualityGate(rootDirectory) {
   }
 
   visit(rootDirectory);
+
+  // 7. Exhaustive enum-to-template & strategy dispatch gates (G-R1 / G-R2)
+  const readerFile = path.join(rootDirectory, 'app/views/Reader.js');
+  const strategyFile = path.join(rootDirectory, 'app/services/reader/ReaderViewerStrategy.js');
+  if (fs.existsSync(readerFile) && fs.existsSync(strategyFile)) {
+    const readerSrc = fs.readFileSync(readerFile, 'utf8');
+    const strategySrc = fs.readFileSync(strategyFile, 'utf8');
+    const readerTpl = extractComponentTemplate(readerSrc);
+    const viewerModes = extractObjectFreezeEnumValues(strategySrc, 'ViewerMode');
+    if (!readerTpl) {
+      errors.push('G-R1: Reader.js template could not be extracted for AST verification');
+    } else if (viewerModes.length === 0) {
+      errors.push('G-R2: ViewerMode enum values could not be extracted from ReaderViewerStrategy.js');
+    } else {
+      for (const issue of checkExhaustiveTemplateEnum(readerTpl, 'viewerMode', viewerModes, 'app/views/Reader.js')) {
+        errors.push(issue);
+      }
+    }
+  }
+
   return { files, templates, errors };
 }
 
