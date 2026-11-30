@@ -102,4 +102,46 @@ public sealed class JiebaPosAnalysisAdapter : IPosAnalysisAdapter
 
         return weightedTokens;
     }
+
+    public List<WeightedToken> AnalyzeWithRules(
+        string query,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules)
+    {
+        var baseTokens = AnalyzeAndWeight(query);
+        if (rules == null) return baseTokens.ToList();
+
+        var result = new List<WeightedToken>(baseTokens.Count + 4);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        // 先注入命中 query 的 no_split / whitelist 专名（赋予 3.0x 实体权重）
+        var atomic = rules.NoSplitTerms.Concat(rules.Whitelist.Keys)
+            .Where(t => !string.IsNullOrWhiteSpace(t) && t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (atomic.Length > 0 && !string.IsNullOrWhiteSpace(query))
+        {
+            var matcher = new ReferenceRAG.Infrastructure.Features.Graph.Services.AhoCorasickMatcher(atomic);
+            foreach (var (patIdx, start, end) in matcher.MatchLongestNonOverlapping(query))
+            {
+                if (!ReferenceRAG.Infrastructure.Features.Graph.Ner.CurationRuleNerDecorator.HasValidAsciiBoundary(query, start, end))
+                    continue;
+                var term = atomic[patIdx];
+                if (rules.Stopwords.Contains(term) || !seen.Add(term)) continue;
+                result.Add(new WeightedToken(term, "nr", 3.0, true));
+            }
+        }
+
+        foreach (var tok in baseTokens)
+        {
+            var word = tok.Word;
+            if (rules.Stopwords.Contains(word)) continue;
+            if (rules.Aliases.TryGetValue(word, out var canon) && !rules.IsNoMergePair(word, canon))
+                word = canon;
+            if (rules.Stopwords.Contains(word) || !seen.Add(word)) continue;
+            bool isEnt = tok.IsEntity || rules.Whitelist.ContainsKey(word) || rules.TypeOverrides.ContainsKey(word);
+            result.Add(tok with { Word = word, IsEntity = isEnt, Weight = isEnt ? Math.Max(3.0, tok.Weight) : tok.Weight });
+        }
+
+        return result;
+    }
 }

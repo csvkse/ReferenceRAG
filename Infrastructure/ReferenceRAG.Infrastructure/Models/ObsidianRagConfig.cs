@@ -86,6 +86,11 @@ public class ObsidianRagConfig
     public ChatModelConfig Chat { get; set; } = new();
 
     /// <summary>
+    /// 词法与 NER 后端配置（ONNX 模型路径 / 外部 HTTP NLP 端点）
+    /// </summary>
+    public NerConfig Ner { get; set; } = new();
+
+    /// <summary>
     /// 集中式模型服务商配置列表 (Model Providers)
     /// </summary>
     public List<ModelProviderConfig> ModelProviders { get; set; } = new();
@@ -1297,6 +1302,27 @@ public class ProxyConfig
 
     /// <summary>可选代理认证密码</summary>
     public string? Password { get; set; }
+}
+
+/// <summary>
+/// NER 后端配置（ONNX 本地模型与外部 HTTP NLP 服务）
+/// </summary>
+public class NerConfig
+{
+    /// <summary>模型管理中已选用的 ONNX NER 模型名（可选）</summary>
+    public string? OnnxModelName { get; set; }
+
+    /// <summary>ONNX NER 模型文件路径（.onnx）</summary>
+    public string? OnnxModelPath { get; set; }
+
+    /// <summary>ONNX NER 词表文件路径（vocab.txt）</summary>
+    public string? OnnxVocabPath { get; set; }
+
+    /// <summary>外部 HTTP NLP 微服务端点（如 SpaCy / HanLP / UIE）</summary>
+    public string? HttpEndpointUrl { get; set; }
+
+    /// <summary>外部 HTTP NLP 服务可选 Bearer Key</summary>
+    public string? HttpApiKey { get; set; }
 }
 
 

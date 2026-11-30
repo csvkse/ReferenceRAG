@@ -117,6 +117,7 @@ export const settingsApi = {
     testSystemOne: (data) => api.post('/Settings/test-systemone', data),
     testProxy: (data) => api.post('/Settings/test-proxy', data),
     testCognitiveBackend: (data) => api.post('/Settings/test-cognitive-backend', data),
+    testNerHttp: (data) => api.post('/Settings/test-ner-http', data),
     getComponentConfig: (key) => api.get(`/Settings/components/${encodeURIComponent(key)}`),
     saveComponentConfig: (key, config) => api.put(`/Settings/components/${encodeURIComponent(key)}`, config),
     resetComponentConfig: (key) => api.delete(`/Settings/components/${encodeURIComponent(key)}`),
@@ -181,6 +182,10 @@ export const modelsApi = {
     getConvertProgress: (modelName) => api.get(`/Models/${modelName}/convert/progress`),
     addCustom: (huggingFaceId, displayName) => api.post('/Models/custom', { huggingFaceId, displayName }),
     delete: (modelName) => api.delete(`/Models/${modelName}`),
+    getSpecializedPackages: (capability) => api.get('/Models/specialized', { params: capability ? { capability } : {} }),
+    downloadSpecializedPackage: (capability, packageId, payload) => api.post(`/Models/specialized/${encodeURIComponent(capability)}/${encodeURIComponent(packageId)}/download`, payload || {}),
+    activateSpecializedPackage: (capability, packageId) => api.post(`/Models/specialized/${encodeURIComponent(capability)}/${encodeURIComponent(packageId)}/activate`),
+    deactivateSpecializedPackage: (capability) => api.post(`/Models/specialized/${encodeURIComponent(capability)}/deactivate`),
     getDownloadOptions: (modelName, config) => api.get(`/Models/download-options/${modelName}`, config),
     // Rerank Models
     getRerankModels: () => api.get('/Models/rerank'),
@@ -308,12 +313,37 @@ export const graphApi = {
     search: (q, limit = 10, kbId) => api.get('/graph/search', { params: { q, limit, kbId } }),
     documentEntities: (path, kbId, limit = 80) => api.get('/graph/document-entities', { params: { path, kbId, limit } }),
     subgraph: (rootIds, depth = 1, kbId) => api.post('/graph/subgraph', { rootIds, depth }, { params: { kbId } }),
-    rebuild: (kbId) => api.post('/graph/rebuild', null, { params: { kbId } }),
+    view: (params) => api.get('/graph/view', { params }),
+    rebuild: (kbId, force = false, strategy = 'auto', tier = 'auto') => api.post('/graph/rebuild', null, { params: { kbId, force, strategy, tier } }),
+    benchmark: (payload) => api.post('/graph/benchmark', payload),
     rebuildStatus: () => api.get('/graph/rebuild/status'),
     createOrUpdateNode: (node, kbId) => api.post('/graph/nodes', node, { params: { kbId } }),
     deleteNode: (nodeId, kbId) => api.delete(`/graph/nodes/${encodeURIComponent(nodeId)}`, { params: { kbId } }),
     createEdge: (edge, kbId) => api.post('/graph/edges', edge, { params: { kbId } }),
     deleteEdge: (fromId, toId, type, kbId) => api.delete('/graph/edges', { params: { fromId, toId, type, kbId } })
+};
+// Lexical & NER Curation
+export const nerCurationApi = {
+    getGroups: () => api.get('/ner-curation/groups'),
+    upsertGroup: (payload) => api.post('/ner-curation/groups', payload),
+    deleteGroup: (id) => api.delete(`/ner-curation/groups/${encodeURIComponent(id)}`),
+    getRules: (groupId) => api.get('/ner-curation/rules', { params: groupId ? { groupId } : {} }),
+    upsertRulesBatch: (rules) => api.post('/ner-curation/rules/batch', { rules }),
+    deleteRulesBatch: (ruleIds) => api.post('/ner-curation/rules/delete-batch', { ruleIds }),
+    moveRulesGroup: (ruleIds, targetGroupId) => api.post('/ner-curation/rules/move-group', { ruleIds, targetGroupId }),
+    getBindings: (groupId) => api.get('/ner-curation/bindings', { params: groupId ? { groupId } : {} }),
+    replaceBindings: (groupId, bindings) => api.put(`/ner-curation/groups/${encodeURIComponent(groupId)}/bindings`, { bindings }),
+    getProviders: () => api.get('/ner-curation/providers'),
+    upsertChannelProvider: (payload) => api.post('/ner-curation/providers', payload),
+    getProviderConfig: () => api.get('/ner-curation/providers/config'),
+    updateProviderConfig: (payload) => api.post('/ner-curation/providers/config', payload),
+    downloadOnnxNerModel: (payload) => api.post('/ner-curation/providers/onnx/download', payload || {}),
+    compilePreview: (payload) => api.post('/ner-curation/compile-preview', payload),
+    applyInPlace: (kbId) => api.post(`/ner-curation/apply/${encodeURIComponent(kbId)}`),
+    playground: (payload) => api.post('/ner-curation/playground', payload),
+    benchmark: (payload) => api.post('/ner-curation/benchmark', payload),
+    getPresets: () => api.get('/ner-curation/presets'),
+    loadKbCorpus: (payload) => api.post('/ner-curation/corpus/from-kb', payload)
 };
 // Chat
 export const chatApi = {
@@ -344,6 +374,7 @@ export const fileSystemApi = {
     getOutline: (path, sourcePath = '') =>
         api.get('/FileSystem/outline', { params: { path, sourcePath } }),
     search: (query) => api.post('/FileSystem/search', query),
+    searchLines: (payload, config = {}) => api.post('/FileSystem/search-lines', payload, config),
     findFiles: (sourceName = null, globPattern = '*', maxResults = 100) =>
         api.get('/FileSystem/find-files', { params: { sourceName, globPattern, maxResults } }),
     getDownloadUrl: (path, sourcePath = '') => `${API_URL}/FileSystem/download?path=${encodeURIComponent(path)}&sourcePath=${encodeURIComponent(sourcePath || '')}`,

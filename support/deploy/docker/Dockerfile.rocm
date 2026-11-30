@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # ReferenceRAG: AMD ROCm Native Acceleration
 # Target: AMD Radeon RX 7000/6000 series, AMD Instinct MI series, Ryzen AI APUs
 
@@ -38,7 +37,7 @@ RUN dotnet publish Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj \
 # ============================================================
 # Stage 3: Runtime (AMD ROCm / HIP Compute)
 # ============================================================
-FROM ubuntu:24.04 AS runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0-noble AS runtime
 WORKDIR /app
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -69,7 +68,7 @@ RUN mkdir -p /etc/apt/keyrings \
 
 # Copy .NET 10 ASP.NET Core runtime directly from official image
 COPY --from=dotnet-runtime /usr/share/dotnet /usr/share/dotnet
-RUN ln -s /usr/share/dotnet/dotnet /usr/bin/dotnet
+RUN ln -sf /usr/share/dotnet/dotnet /usr/bin/dotnet
 
 # Create directories, compatibility symlink, and non-root user (ensure video & render groups exist for GPU device access)
 RUN mkdir -p /app/data /app/models /app/logs \

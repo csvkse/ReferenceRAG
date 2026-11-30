@@ -7,6 +7,7 @@ import { knowledgeBasesApi, indexApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbModelLabel } from '/shared/kb-label.js';
 import { useIndexStore } from '/app/stores/index.js';
 import { JobCenter } from '/core/jobs/JobCenter.js';
+import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
     ...{ name: 'Dashboard' },
@@ -16,6 +17,7 @@ const component = /*@__PURE__*/ _defineComponent({
         const router = useRouter();
         const message = useMessage();
         const indexStore = useIndexStore();
+        const { isMobile } = useBreakpoints();
 
         const stats = ref(null);
         const knowledgeBases = ref([]);
@@ -154,8 +156,8 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const __returned__ = {
-            router, message, indexStore, stats, knowledgeBases, connectorsMap, loadingKbs, kbSpecMap,
-            totalConnectors, totalKbFiles, kbColumns, loadStats, loadKnowledgeBases,
+            isMobile, router, message, indexStore, stats, knowledgeBases, connectorsMap, loadingKbs, kbSpecMap,
+            kbModelLabel, totalConnectors, totalKbFiles, kbColumns, loadStats, loadKnowledgeBases,
             get NButton() { return NButton; },
             get NSpace() { return NSpace; },
             get NCard() { return NCard; },
@@ -185,8 +187,8 @@ const component = /*@__PURE__*/ _defineComponent({
 
 component.template = `
   <n-space vertical :size="20">
-    <!-- Stats Cards -->
-    <n-grid cols="1 s:2 m:4" responsive="screen" :x-gap="20" :y-gap="20">
+    <!-- Stats Cards (移动端 2×2 紧凑宫格，避免竖排堆叠挤压首屏) -->
+    <n-grid cols="2 m:4" responsive="screen" :x-gap="isMobile ? 10 : 20" :y-gap="isMobile ? 10 : 20">
       <n-gi>
         <n-card>
           <n-statistic label="知识库总数" :value="knowledgeBases?.length || 0">
@@ -275,7 +277,22 @@ component.template = `
           查看全部
         </n-button>
       </template>
+      <div v-if="isMobile" style="display: flex; flex-direction: column; gap: 8px">
+        <div
+          v-for="kb in knowledgeBases"
+          :key="kb.id"
+          @click="router.push('/knowledge-bases')"
+          style="border: 1px solid rgba(128,128,128,0.2); border-radius: 6px; padding: 10px; cursor: pointer"
+        >
+          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+            <n-text strong style="font-size: 14px">{{ kb.name }}</n-text>
+            <n-tag size="tiny" type="info" :bordered="false">{{ (connectorsMap[kb.id] || []).length }} 连接器</n-tag>
+          </div>
+          <n-text depth="3" style="font-size: 12px">{{ kbModelLabel(kb, kbSpecMap) }}</n-text>
+        </div>
+      </div>
       <n-data-table
+        v-else
         :columns="kbColumns"
         :scroll-x="800"
         :data="knowledgeBases"

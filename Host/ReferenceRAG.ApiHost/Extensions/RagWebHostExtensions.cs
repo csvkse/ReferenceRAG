@@ -44,6 +44,9 @@ public static class RagWebHostExtensions
         catch { }
 
         ReferenceRAG.Business.Composition.BusinessComposition.AddRagBusiness(services, configuration);
+        services.AddSingleton<ReferenceRAG.Infrastructure.Features.Graph.Ner.INerChatClientAccessor>(sp =>
+            new ReferenceRAG.Infrastructure.Features.Graph.Ner.DelegateNerChatClientAccessor(
+                () => sp.GetService<ReferenceRAG.Service.Services.MafChatService>()?.Client));
         services.AddKnowledgeBaseStorage();
         services.AddKnowledgeBaseServices();
         services.AddHttpContextAccessor();

@@ -10,7 +10,7 @@ import {
     CloseOutline, OpenOutline, ArrowDownOutline, SearchOutline
 } from '@vicons/ionicons5';
 import { marked } from 'marked';
-import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi } from '/app/api/index.js';
+import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi, nerCurationApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
 import { VirtualListAdapter } from '/app/services/reader/VirtualListAdapter.js';
@@ -18,9 +18,23 @@ import { ReaderViewportSentinel } from '/app/services/reader/ReaderViewportSenti
 import { ReaderWindowStrategy } from '/app/services/reader/ReaderWindowStrategy.js';
 import { resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '/app/services/reader/ContinuationPolicy.js';
 import { shouldPrefetch } from '/app/services/reader/PrefetchPolicy.js';
-import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from '/app/services/reader/LayoutPreference.js';
-import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '/app/services/reader/TextLayoutStrategy.js';
+import {
+    LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference,
+    readPreferenceValue, writePreferenceValue, saveReadingProgress, getReadingProgress
+} from '/app/services/reader/LayoutPreference.js';
+import {
+    TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments,
+    ReadingWidth, resolveReadingWidthStyle, ReadingTheme, READING_THEME_PRESETS, resolveReadingThemeStyle,
+    ReadingFont, resolveReadingFontFamily
+} from '/app/services/reader/TextLayoutStrategy.js';
 import { ReaderSearchEngine, EntityTypeLabels, EntityTrieMatcher, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
+import { resolvePagedTargetIndex } from '/app/services/reader/pagedLayoutUtils.js';
+import {
+    findHitIndexByNumber,
+    findNearestHitIndexByLine,
+    computeTocHitHeatmap,
+    shouldAutoSyncCursor
+} from '/app/services/reader/SearchNavigationEngine.js';
 import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
@@ -53,20 +67,396 @@ const component = /*@__PURE__*/ _defineComponent({
         const autoLoadEnabled = ref(true);
         const lastLoadedHint = ref('');
 
-        // 视图展示模式与换行控制（折行偏好跨会话持久化；排版策略复用 TextLayoutStrategy 支持 pre-wrap）
+        // 视图展示模式、换行（pre-wrap）、行号、版心、纸张主题与字体策略（全部跨会话持久化）
         const viewerMode = ref(ViewerMode.CODE);
         const wrapLines = ref(readLayoutPreference(LayoutPreferenceKey.READER_WRAP, true));
-        watch(wrapLines, (value) => {
-            writeLayoutPreference(LayoutPreferenceKey.READER_WRAP, value);
-        });
+        watch(wrapLines, (value) => writeLayoutPreference(LayoutPreferenceKey.READER_WRAP, value));
+
+        const showLineNumbers = ref(readLayoutPreference(LayoutPreferenceKey.READER_SHOW_LINES, true));
+        watch(showLineNumbers, (value) => writeLayoutPreference(LayoutPreferenceKey.READER_SHOW_LINES, value));
+
+        const readingWidth = ref(readPreferenceValue(LayoutPreferenceKey.READER_WIDTH, ReadingWidth.MEDIUM));
+        watch(readingWidth, (value) => writePreferenceValue(LayoutPreferenceKey.READER_WIDTH, value));
+
+        const readingTheme = ref(readPreferenceValue(LayoutPreferenceKey.READER_THEME, ReadingTheme.AUTO));
+        watch(readingTheme, (value) => writePreferenceValue(LayoutPreferenceKey.READER_THEME, value));
+
+        const readingFont = ref(readPreferenceValue(LayoutPreferenceKey.READER_FONT_FAMILY, ReadingFont.AUTO));
+        watch(readingFont, (value) => writePreferenceValue(LayoutPreferenceKey.READER_FONT_FAMILY, value));
+
+        const readerLineHeight = ref(readPreferenceValue(LayoutPreferenceKey.READER_LINE_HEIGHT, 1.8));
+        watch(readerLineHeight, (value) => writePreferenceValue(LayoutPreferenceKey.READER_LINE_HEIGHT, value));
+
+        const parsedWindowMax = Math.floor(Number(readPreferenceValue(
+            LayoutPreferenceKey.READER_WINDOW_MAX_LINES,
+            TIER_LIMITS.MAX_LOADED_LINES
+        )));
+        const windowMaxLines = ref(
+            [1000, 2000, 4000, 8000].includes(parsedWindowMax)
+                ? parsedWindowMax
+                : TIER_LIMITS.MAX_LOADED_LINES
+        );
+
+        // 翻页模式（'scroll' 连续滚动 | 'paged' 仿真整屏翻页）
+        const paginationMode = ref(
+            readPreferenceValue(LayoutPreferenceKey.READER_PAGINATION_MODE, 'scroll') === 'paged' ? 'paged' : 'scroll'
+        );
+        watch(paginationMode, (value) => writePreferenceValue(LayoutPreferenceKey.READER_PAGINATION_MODE, value));
+        const pagedOuterRef = ref(null);
+        const pagedViewportRef = ref(null);
+        const pagedInnerRef = ref(null);
+        const pagedPageWidth = ref(680);
+        const pagedGap = 32;
+        const currentPageIndex = ref(0);
+        const totalWindowPages = ref(1);
+        const pageJumpInput = ref(1);
+        const pageJumpPopoverShow = ref(false);
+        const handlePageJumpSubmit = () => {
+            const p = Math.floor(Number(pageJumpInput.value) || 1);
+            const clamped = Math.min(Math.max(1, totalWindowPages.value || 1), Math.max(1, p));
+            goToPage(clamped - 1, false);
+            pageJumpPopoverShow.value = false;
+        };
+
+        const jumpToFirstPage = async () => {
+            pageJumpPopoverShow.value = false;
+            if (isStreamingWindow.value && windowStartLine.value > 1) {
+                await scrollToTargetLine(1, false);
+                return;
+            }
+            goToPage(0, false);
+        };
+
+        const jumpToLastPage = async () => {
+            pageJumpPopoverShow.value = false;
+            if (isStreamingWindow.value && windowEndLine.value < totalLines.value && totalLines.value > 0) {
+                await scrollToTargetLine(totalLines.value, false);
+                return;
+            }
+            goToPage(Math.max(0, (totalWindowPages.value || 1) - 1), false);
+        };
+
+        const readingWidthStyle = computed(() => resolveReadingWidthStyle(readingWidth.value));
+        const readingThemeStyle = computed(() => resolveReadingThemeStyle(readingTheme.value, themeVars.value));
+        const readingFontFamily = computed(() => resolveReadingFontFamily(readingFont.value, viewerMode.value));
+
+        let pagedProgressTimer = null;
+        let lastPageTurnAt = 0;
+
+        const syncPagedProgress = () => {
+            if (paginationMode.value !== 'paged' || !currentPath.value || loading.value || loadingMore.value) return;
+            const totalPages = Math.max(1, totalWindowPages.value || 1);
+            const ratio = totalPages > 1 ? Math.min(1, Math.max(0, currentPageIndex.value / (totalPages - 1))) : 0;
+            const start = isStreamingWindow.value ? (windowStartLine.value || 1) : 1;
+            const end = isStreamingWindow.value ? (windowEndLine.value || start) : (totalLines.value || 1);
+            const clamped = Math.min(Math.max(1, totalLines.value || 1), Math.max(1, Math.round(start + ratio * Math.max(0, end - start))));
+            if (clamped !== targetLine.value) {
+                targetLine.value = clamped;
+                lineJumpInput.value = clamped;
+                saveReadingProgress(currentPath.value, clamped);
+            }
+        };
+
+        const schedulePagedProgressSync = (immediate = false) => {
+            if (pagedProgressTimer) {
+                clearTimeout(pagedProgressTimer);
+                pagedProgressTimer = null;
+            }
+            if (immediate) {
+                syncPagedProgress();
+                return;
+            }
+            pagedProgressTimer = setTimeout(() => {
+                pagedProgressTimer = null;
+                syncPagedProgress();
+            }, 180);
+        };
+
+        const goToPage = (pageIdx, smooth = false) => {
+            const total = Math.max(1, totalWindowPages.value || 1);
+            const nextIdx = Math.min(total - 1, Math.max(0, pageIdx));
+            currentPageIndex.value = nextIdx;
+            pageJumpInput.value = nextIdx + 1;
+            const vp = pagedViewportRef.value;
+            if (vp) {
+                const stride = Math.max(1, pagedPageWidth.value) + pagedGap;
+                const targetLeft = nextIdx * stride;
+                if (smooth) {
+                    vp.scrollTo({ left: targetLeft, behavior: 'smooth' });
+                } else {
+                    vp.scrollLeft = targetLeft;
+                }
+            }
+            schedulePagedProgressSync(false);
+        };
+
+        let pendingPagedAnchorLine = null;
+        let pagedMeasureEpoch = 0;
+
+        const measurePagedLayout = async ({ keepPageRatio = false, targetPage = null, targetLine: explicitTargetLine = null } = {}) => {
+            if (paginationMode.value !== 'paged') return;
+            const outer = pagedOuterRef.value;
+            const vp = pagedViewportRef.value;
+            const inner = pagedInnerRef.value;
+            if (!outer || !vp || !inner) return;
+            const epoch = ++pagedMeasureEpoch;
+            const prevTotal = Math.max(1, totalWindowPages.value || 1);
+            const prevRatio = prevTotal > 1 ? currentPageIndex.value / (prevTotal - 1) : 0;
+            const horizPad = isMobile.value ? 28 : 72;
+            const maxAllowed = Math.max(240, outer.clientWidth - horizPad);
+            const prefMax = readingWidth.value === 'narrow' ? 680 : (readingWidth.value === 'medium' ? 840 : maxAllowed);
+            const width = Math.max(240, Math.min(maxAllowed, prefMax));
+            pagedPageWidth.value = width;
+            await nextTick();
+            if (epoch !== pagedMeasureEpoch || paginationMode.value !== 'paged') return;
+
+            const stride = width + pagedGap;
+            const measured = Math.max(1, Math.round((inner.scrollWidth + pagedGap) / stride));
+            totalWindowPages.value = measured;
+
+            const effectiveLine = explicitTargetLine ?? pendingPagedAnchorLine;
+            let anchorOffsetLeft = null;
+            if (effectiveLine != null) {
+                const el = ReaderSearchEngine.findNearestMarkdownAnchor(inner, effectiveLine)
+                    || inner.querySelector(`[data-line="${effectiveLine}"]`);
+                if (el) {
+                    anchorOffsetLeft = el.offsetLeft;
+                    pendingPagedAnchorLine = null;
+                }
+            }
+
+            const nextPage = resolvePagedTargetIndex({
+                targetPage,
+                anchorOffsetLeft,
+                stride,
+                measuredPages: measured,
+                keepPageRatio,
+                prevRatio,
+                currentPageIndex: currentPageIndex.value
+            });
+            goToPage(nextPage, false);
+        };
+
+        const turnPage = async (delta) => {
+            if (paginationMode.value !== 'paged' || loading.value || loadingMore.value) return;
+            const now = Date.now();
+            // 连续快速翻页时跳过平滑滚动动画，避免浏览器动画队列反复打断导致卡顿
+            const smooth = (now - lastPageTurnAt) >= 320;
+            lastPageTurnAt = now;
+            if (delta > 0) {
+                if (currentPageIndex.value < totalWindowPages.value - 1) {
+                    goToPage(currentPageIndex.value + 1, smooth);
+                } else if (isStreamingWindow.value && windowEndLine.value < totalLines.value) {
+                    await handleLoadMore('next');
+                } else {
+                    message.info('已到最后一页');
+                }
+            } else if (delta < 0) {
+                if (currentPageIndex.value > 0) {
+                    goToPage(currentPageIndex.value - 1, smooth);
+                } else if (isStreamingWindow.value && windowStartLine.value > 1) {
+                    await handleLoadMore('prev');
+                } else {
+                    message.info('已是第一页');
+                }
+            }
+        };
+
+        let pagedSwipeState = null;
+        let lastPagedSwipeAt = 0;
+        let lastPagedWheelAt = 0;
+
+        const handlePagedTouchStart = (e) => {
+            if (paginationMode.value !== 'paged' || !e.touches || e.touches.length !== 1) return;
+            const t = e.touches[0];
+            const vp = pagedViewportRef.value;
+            pagedSwipeState = {
+                startX: t.clientX,
+                startY: t.clientY,
+                baseScrollLeft: vp ? vp.scrollLeft : 0,
+                lockedAxis: null
+            };
+        };
+
+        const handlePagedTouchMove = (e) => {
+            if (!pagedSwipeState || !e.touches || e.touches.length !== 1) return;
+            const t = e.touches[0];
+            const dx = t.clientX - pagedSwipeState.startX;
+            const dy = t.clientY - pagedSwipeState.startY;
+            if (!pagedSwipeState.lockedAxis) {
+                if (Math.abs(dx) < 10 && Math.abs(dy) < 10) return;
+                pagedSwipeState.lockedAxis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y';
+            }
+            if (pagedSwipeState.lockedAxis === 'x') {
+                e.preventDefault();
+                const vp = pagedViewportRef.value;
+                if (vp) {
+                    vp.scrollLeft = Math.max(0, pagedSwipeState.baseScrollLeft - dx);
+                }
+            }
+        };
+
+        const handlePagedTouchEnd = (e) => {
+            if (!pagedSwipeState) return;
+            const state = pagedSwipeState;
+            pagedSwipeState = null;
+            if (state.lockedAxis !== 'x') return;
+            const t = e.changedTouches?.[0];
+            if (!t) return;
+            const dx = t.clientX - state.startX;
+            lastPagedSwipeAt = Date.now();
+            if (Math.abs(dx) >= 42) {
+                turnPage(dx < 0 ? 1 : -1);
+            } else {
+                goToPage(currentPageIndex.value, true);
+            }
+        };
+
+        let pagedMouseDrag = null;
+        const handlePagedMouseDown = (e) => {
+            if (paginationMode.value !== 'paged' || e.button !== 0) return;
+            if (e.target?.closest?.('button, a, input, [data-line]')) return;
+            const vp = pagedViewportRef.value;
+            pagedMouseDrag = {
+                startX: e.clientX,
+                baseScrollLeft: vp ? vp.scrollLeft : 0,
+                moved: false
+            };
+        };
+
+        const handlePagedMouseMove = (e) => {
+            if (!pagedMouseDrag) return;
+            const dx = e.clientX - pagedMouseDrag.startX;
+            if (Math.abs(dx) > 8) pagedMouseDrag.moved = true;
+            if (pagedMouseDrag.moved && pagedViewportRef.value) {
+                pagedViewportRef.value.scrollLeft = Math.max(0, pagedMouseDrag.baseScrollLeft - dx);
+            }
+        };
+
+        const handlePagedMouseUp = (e) => {
+            if (!pagedMouseDrag) return;
+            const drag = pagedMouseDrag;
+            pagedMouseDrag = null;
+            if (!drag.moved) return;
+            lastPagedSwipeAt = Date.now();
+            const dx = e.clientX - drag.startX;
+            if (Math.abs(dx) >= 48) {
+                turnPage(dx < 0 ? 1 : -1);
+            } else {
+                goToPage(currentPageIndex.value, true);
+            }
+        };
+
+        const handlePagedWheel = (e) => {
+            if (paginationMode.value !== 'paged') return;
+            const absX = Math.abs(e.deltaX);
+            const absY = Math.abs(e.deltaY);
+            if (absX < 24 || absX <= absY * 1.1) return;
+            const now = Date.now();
+            if (now - lastPagedWheelAt < 280) return;
+            lastPagedWheelAt = now;
+            e.preventDefault();
+            turnPage(e.deltaX > 0 ? 1 : -1);
+        };
+
+        const handlePagedClick = (e) => {
+            if (Date.now() - lastPagedSwipeAt < 250) return;
+            const sel = typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '';
+            if (sel && sel.length > 0) return;
+            const entityEl = e.target?.closest?.('.reader-ner-entity');
+            if (entityEl) {
+                const entityName = entityEl.getAttribute('data-entity-name');
+                if (entityName) {
+                    searchEntityInDocument(entityName);
+                    return;
+                }
+            }
+            if (e.target?.closest?.('a, button, input, .n-popover, .reader-entity-hover-card')) {
+                return;
+            }
+            const outer = pagedOuterRef.value;
+            if (!outer) return;
+            const rect = outer.getBoundingClientRect();
+            const relX = (e.clientX - rect.left) / Math.max(1, rect.width);
+            if (relX < 0.18) {
+                turnPage(-1);
+                return;
+            }
+            if (relX > 0.82) {
+                turnPage(1);
+                return;
+            }
+            const lineEl = e.target?.closest?.('[data-line]');
+            if (lineEl) {
+                const lineNum = Number(lineEl.getAttribute('data-line'));
+                if (lineNum > 0) {
+                    selectReaderLine(lineNum);
+                    return;
+                }
+            }
+            if (isZenMode.value && zenPillExpanded.value) {
+                zenPillExpanded.value = false;
+            }
+        };
+
+        const selectReaderLine = (lineNum) => {
+            const sel = typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '';
+            if (sel && sel.length > 0) return;
+            const parsed = Number(lineNum);
+            if (!Number.isFinite(parsed) || parsed < 1) return;
+            const clamped = Math.min(Math.max(1, totalLines.value || parsed), parsed);
+            selectedLine.value = clamped;
+            targetLine.value = clamped;
+            lineJumpInput.value = clamped;
+            if (currentPath.value) {
+                saveReadingProgress(currentPath.value, clamped);
+            }
+        };
+
+        const handleMarkdownClick = (e) => {
+            if (isZenMode.value && zenPillExpanded.value) {
+                zenPillExpanded.value = false;
+            }
+            const entityEl = e.target?.closest?.('.reader-ner-entity');
+            if (entityEl) {
+                const entityName = entityEl.getAttribute('data-entity-name');
+                if (entityName) {
+                    searchEntityInDocument(entityName);
+                    return;
+                }
+            }
+            const target = e.target?.closest?.('[data-line]');
+            if (!target) return;
+            const lineNum = Number(target.getAttribute('data-line'));
+            if (lineNum > 0) {
+                selectReaderLine(lineNum);
+            }
+        };
+
+        const applyMarkdownActiveLineHighlight = () => {
+            if (viewerMode.value !== ViewerMode.MARKDOWN) return;
+            const containers = [markdownContainerRef.value, pagedInnerRef.value].filter(Boolean);
+            for (const container of containers) {
+                const prev = container.querySelectorAll('.reader-active-line');
+                prev.forEach(node => node.classList.remove('reader-active-line'));
+                if (selectedLine.value != null && selectedLine.value > 0) {
+                    const el = ReaderSearchEngine.findNearestMarkdownAnchor(container, selectedLine.value);
+                    if (el) {
+                        el.classList.add('reader-active-line');
+                    }
+                }
+            }
+        };
+
         const lineTextStyle = computed(() => resolveLineStyle(
             wrapLines.value ? TextLayout.WRAP : TextLayout.NO_WRAP
         ));
         const lineGutterBaseStyle = resolveGutterStyle();
         const lineRowBaseStyle = resolveRowStyle();
 
-        // 目标定位行与高亮词
+        // 目标定位行与高亮词（selectedLine 仅在用户主动点击或显式跳转高亮时设置，翻页/滚动不自动选中）
         const targetLine = ref(1);
+        const selectedLine = ref(null);
         const highlightQuery = ref('');
         const isRegexHighlight = ref(false);
         const lineJumpInput = ref(1);
@@ -84,6 +474,22 @@ const component = /*@__PURE__*/ _defineComponent({
         const headings = ref([]);
         const siblingFiles = ref([]);
 
+        const compileStreamingMarkdownIfNeeded = () => {
+            if (!isStreamingWindow.value || !isMarkdownFile.value || viewerMode.value !== ViewerMode.MARKDOWN || !marked) return;
+            try {
+                const chunkText = fileLines.value.map(l => l.text).join('\n');
+                renderedHtml.value = ReaderSearchEngine.renderMarkdownWithLineAnchors(marked, chunkText, windowStartLine.value);
+            } catch (e) {
+                console.warn('流式窗口局部 Markdown 编译失败:', e);
+            }
+        };
+        watch([viewerMode, () => fileLines.value], () => {
+            compileStreamingMarkdownIfNeeded();
+        });
+        watch(viewerMode, () => {
+            nextTick(() => attachViewportSentinel());
+        });
+
         // 侧边栏折叠与激活 Tab（移动端默认折叠以保证正文视口宽度）
         const { isMobile } = useBreakpoints();
         const sidebarTab = ref('toc');
@@ -93,11 +499,16 @@ const component = /*@__PURE__*/ _defineComponent({
             sidebarCollapsed.value = mobile;
         });
 
-        // 沉浸全屏模式 (Zen Mode / Focus Mode + OS Fullscreen)
+        // 沉浸全屏模式 (Pure Zen Mode + OS Fullscreen + 受控工具栏 + 可折叠微胶囊)
         const isZenMode = ref(false);
         const isOsFullscreen = ref(false);
+        const zenHeaderHovered = ref(false);
+        const zenPillExpanded = ref(false);
+        const zenPillHovered = ref(false);
         const toggleZenMode = () => {
             isZenMode.value = !isZenMode.value;
+            zenHeaderHovered.value = false;
+            zenPillExpanded.value = false;
             if (!isZenMode.value && document.fullscreenElement) {
                 document.exitFullscreen().catch(() => {});
             }
@@ -127,6 +538,55 @@ const component = /*@__PURE__*/ _defineComponent({
         const findIsRegex = ref(false);
         const findHits = ref([]);
         const activeHitIndex = ref(-1);
+        const globalSearchTruncated = ref(false);
+        const hitJumpPopoverShow = ref(false);
+        const hitJumpIndexInput = ref(1);
+        const hitJumpLineInput = ref(1);
+        const tocFilterHitsOnly = ref(false);
+
+        // O(M + H) 仅依赖 [headings, findHits]，翻页/步进零重算
+        const tocHitHeatmap = computed(() => computeTocHitHeatmap(headings.value, findHits.value));
+        const visibleTocHeadings = computed(() => {
+            const list = headings.value || [];
+            const map = tocHitHeatmap.value.byHeadingIndex;
+            const onlyHits = tocFilterHitsOnly.value && tocHitHeatmap.value.hitChapterCount > 0;
+            const out = [];
+            for (let i = 0; i < list.length; i++) {
+                if (onlyHits && !map.has(i)) continue;
+                out.push({ heading: list[i], origIdx: i, hitStat: map.get(i) || null });
+            }
+            return out;
+        });
+
+        const jumpToHitIndex = async (idx) => {
+            if (!findHits.value.length) return;
+            const clamped = Math.min(findHits.value.length - 1, Math.max(0, idx));
+            activeHitIndex.value = clamped;
+            hitJumpIndexInput.value = clamped + 1;
+            hitJumpLineInput.value = findHits.value[clamped].line;
+            await scrollToTargetLine(findHits.value[clamped].line, true);
+        };
+
+        const handleHitJumpByIndex = async () => {
+            if (!findHits.value.length) return;
+            const idx = findHitIndexByNumber(findHits.value, hitJumpIndexInput.value);
+            hitJumpPopoverShow.value = false;
+            await jumpToHitIndex(idx);
+        };
+
+        const handleHitJumpByLine = async () => {
+            if (!findHits.value.length) return;
+            const idx = findNearestHitIndexByLine(findHits.value, hitJumpLineInput.value, 'forward');
+            hitJumpPopoverShow.value = false;
+            await jumpToHitIndex(idx);
+        };
+
+        const jumpToHitNearCurrentLine = async () => {
+            if (!findHits.value.length) return;
+            const idx = findNearestHitIndexByLine(findHits.value, targetLine.value || 1, 'forward');
+            hitJumpPopoverShow.value = false;
+            await jumpToHitIndex(idx);
+        };
 
         const toggleFindWidget = () => {
             findWidgetVisible.value = !findWidgetVisible.value;
@@ -138,10 +598,12 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         const executeFindSearch = () => {
+            globalSearchTruncated.value = false;
             if (!findQuery.value.trim()) {
                 findHits.value = [];
                 activeHitIndex.value = -1;
                 highlightQuery.value = '';
+                tocFilterHitsOnly.value = false;
                 return;
             }
             highlightQuery.value = findQuery.value;
@@ -149,6 +611,8 @@ const component = /*@__PURE__*/ _defineComponent({
             findHits.value = ReaderSearchEngine.findKeywordMatches(fileLines.value, findQuery.value, findIsRegex.value);
             if (findHits.value.length > 0) {
                 activeHitIndex.value = 0;
+                hitJumpIndexInput.value = 1;
+                hitJumpLineInput.value = findHits.value[0].line;
                 scrollToTargetLine(findHits.value[0].line, true);
             } else {
                 activeHitIndex.value = -1;
@@ -157,59 +621,100 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const handleFindNext = () => {
             if (findHits.value.length === 0) return;
-            activeHitIndex.value = (activeHitIndex.value + 1) % findHits.value.length;
-            scrollToTargetLine(findHits.value[activeHitIndex.value].line, true);
+            const curHit = findHits.value[activeHitIndex.value];
+            if (shouldAutoSyncCursor(curHit?.line, targetLine.value, isStreamingWindow.value, windowStartLine.value, windowEndLine.value)) {
+                const syncedIdx = findNearestHitIndexByLine(findHits.value, targetLine.value, 'forward');
+                jumpToHitIndex(syncedIdx);
+                return;
+            }
+            const nextIdx = (activeHitIndex.value + 1) % findHits.value.length;
+            jumpToHitIndex(nextIdx);
         };
 
         const handleFindPrev = () => {
             if (findHits.value.length === 0) return;
-            activeHitIndex.value = (activeHitIndex.value - 1 + findHits.value.length) % findHits.value.length;
-            scrollToTargetLine(findHits.value[activeHitIndex.value].line, true);
+            const curHit = findHits.value[activeHitIndex.value];
+            if (shouldAutoSyncCursor(curHit?.line, targetLine.value, isStreamingWindow.value, windowStartLine.value, windowEndLine.value)) {
+                const syncedIdx = findNearestHitIndexByLine(findHits.value, targetLine.value, 'backward');
+                jumpToHitIndex(syncedIdx);
+                return;
+            }
+            const prevIdx = (activeHitIndex.value - 1 + findHits.value.length) % findHits.value.length;
+            jumpToHitIndex(prevIdx);
         };
 
         const handleFindClose = () => {
             findWidgetVisible.value = false;
         };
 
-        // 流式大文件跨窗口全局搜索（穿透未载入分块）
+        // 流式大文件跨窗口全局搜索（状态机 + AbortController 防竞态 + 单文件无截断行号检索）
         const globalSearching = ref(false);
+        let globalSearchAbortController = null;
+        const cancelGlobalStreamingSearch = () => {
+            if (globalSearchAbortController) {
+                try { globalSearchAbortController.abort(); } catch { /* ignore */ }
+                globalSearchAbortController = null;
+            }
+            globalSearching.value = false;
+        };
         const handleGlobalStreamingSearch = async () => {
             const q = findQuery.value.trim();
             if (!q || !currentPath.value) return;
+            cancelGlobalStreamingSearch();
+            const controller = new AbortController();
+            globalSearchAbortController = controller;
             globalSearching.value = true;
             try {
                 highlightQuery.value = q;
                 isRegexHighlight.value = findIsRegex.value;
-                const res = await fileSystemApi.search({
-                    query: q,
+                const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
+                const res = await fileSystemApi.searchLines({
+                    path: currentPath.value,
+                    pattern: q,
                     isRegex: findIsRegex.value,
                     caseSensitive: false,
-                    sourceName: currentSource.value || undefined,
-                    globPattern: fileName.value || '*',
-                    maxFiles: 10,
-                    maxMatchesPerFile: 200
-                });
-                const files = res.data?.files || [];
-                const targetFile = files.find(f => f.fullPath === currentPath.value || f.fileName === fileName.value) || files[0];
-                const matches = targetFile?.matches || [];
-                if (matches.length > 0) {
-                    findHits.value = matches.map(m => ({
-                        line: m.lineNumber,
+                    sourcePath: effectiveSourcePath || undefined,
+                    maxMatches: 20000
+                }, { signal: controller.signal });
+                if (globalSearchAbortController !== controller) return;
+                const lineNumbers = res.data?.lineNumbers || [];
+                const lineHitCounts = res.data?.lineHitCounts || [];
+                if (lineNumbers.length > 0) {
+                    findHits.value = lineNumbers.map((lineNum, idx) => ({
+                        line: lineNum,
                         lineIndex: -1,
-                        matchText: m.text || q,
-                        charOffset: 0
+                        matchText: q,
+                        charOffset: 0,
+                        hitCount: lineHitCounts[idx] || 1
                     }));
-                    activeHitIndex.value = 0;
-                    await scrollToTargetLine(findHits.value[0].line, true);
-                    message.success(`全局穿透检索命中 ${findHits.value.length} 处`);
+                    const curLine = targetLine.value || 1;
+                    const nearestIdx = findHits.value.findIndex(h => h.line >= curLine);
+                    const startIdx = nearestIdx >= 0 ? nearestIdx : 0;
+                    activeHitIndex.value = startIdx;
+                    hitJumpIndexInput.value = startIdx + 1;
+                    hitJumpLineInput.value = findHits.value[startIdx].line;
+                    globalSearchTruncated.value = Boolean(res.data?.truncated);
+                    await scrollToTargetLine(findHits.value[startIdx].line, true);
+                    const totalOcc = res.data?.totalOccurrences ?? lineNumbers.length;
+                    const truncTip = res.data?.truncated ? '（已达上限截断）' : '';
+                    message.success(`全文检索命中 ${totalOcc} 处（分布于 ${findHits.value.length} 行）${truncTip} · ${res.data?.elapsedMs ?? 0} ms`);
                 } else {
+                    findHits.value = [];
+                    activeHitIndex.value = -1;
+                    globalSearchTruncated.value = false;
                     message.info('全局文件内未找到匹配项');
                 }
             } catch (err) {
+                if (err?.name === 'CanceledError' || err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
+                    return;
+                }
                 console.warn('流式全局搜索失败:', err);
                 message.warning('全局搜索失败，已保留当前窗口检索');
             } finally {
-                globalSearching.value = false;
+                if (globalSearchAbortController === controller) {
+                    globalSearchAbortController = null;
+                    globalSearching.value = false;
+                }
             }
         };
 
@@ -310,7 +815,7 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         // 实体识别与标注 (NER & Hover Card - Trie O(N) 匹配 + 图谱/实时抽取)
-        const nerEnabled = ref(false);
+        const nerEnabled = ref(readLayoutPreference(LayoutPreferenceKey.READER_NER_ENABLED, false));
         const nerLoading = ref(false);
         const knownEntities = ref([]);
         let nerGeneration = 0;
@@ -347,6 +852,7 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         watch(nerEnabled, (val) => {
+            writeLayoutPreference(LayoutPreferenceKey.READER_NER_ENABLED, val);
             if (val) {
                 loadDocumentEntities();
             }
@@ -354,7 +860,12 @@ const component = /*@__PURE__*/ _defineComponent({
 
         watch(currentPath, (newPath, oldPath) => {
             if (newPath !== oldPath) {
+                cancelGlobalStreamingSearch();
+                globalSearchTruncated.value = false;
+                tocFilterHitsOnly.value = false;
                 knownEntities.value = [];
+                entityHoverDetails.value = {};
+                hoveredEntityCard.value = { visible: false, x: 0, y: 0, entity: null };
                 if (nerEnabled.value && newPath) {
                     loadDocumentEntities();
                 }
@@ -374,10 +885,220 @@ const component = /*@__PURE__*/ _defineComponent({
             router.push({ name: 'Graph', query: { q: name } }).catch(() => {});
         };
 
-        // 书籍/文本阅读字号调节
-        const readerFontSize = ref(14);
+        // 实体悬浮卡片增强：窗口频次统计 + 图谱共现邻居/关联文档懒加载缓存
+        const entityMapByName = computed(() => {
+            const map = new Map();
+            for (const ent of knownEntities.value) {
+                if (ent?.name) map.set(ent.name, ent);
+            }
+            return map;
+        });
+
+        const entityHoverDetails = ref({});
+        const hoveredEntityCard = ref({ visible: false, x: 0, y: 0, entity: null });
+        let entityHoverOpenTimer = null;
+        let entityHoverCloseTimer = null;
+
+        const computeEntityWindowStats = (name) => {
+            if (!name || !Array.isArray(fileLines.value) || fileLines.value.length === 0) {
+                return { windowHits: 0, firstWindowLine: null };
+            }
+            let hits = 0;
+            let firstLine = null;
+            for (const item of fileLines.value) {
+                const txt = item?.text;
+                if (!txt || txt.indexOf(name) === -1) continue;
+                let idx = 0;
+                while ((idx = txt.indexOf(name, idx)) !== -1) {
+                    hits++;
+                    if (firstLine === null) firstLine = item.line;
+                    idx += name.length;
+                }
+            }
+            return { windowHits: hits, firstWindowLine: firstLine };
+        };
+
+        const ensureEntityHoverDetails = async (entity) => {
+            const name = entity?.name;
+            if (!name) return;
+            const existing = entityHoverDetails.value[name];
+            if (existing && (existing.loaded || existing.loading)) return;
+
+            const windowStats = computeEntityWindowStats(name);
+            entityHoverDetails.value = {
+                ...entityHoverDetails.value,
+                [name]: {
+                    loading: true,
+                    loaded: false,
+                    ...windowStats,
+                    relatedEntities: [],
+                    docCount: 0,
+                    chapterCount: 0
+                }
+            };
+
+            try {
+                const searchRes = await graphApi.search(name, 8);
+                const nodes = searchRes.data?.nodes || searchRes.data || [];
+                const matchedNode = Array.isArray(nodes)
+                    ? nodes.find(n => (n.title || n.Title) === name && !['document', 'heading'].includes((n.type || n.Type || '').toLowerCase()))
+                      || nodes.find(n => (n.title || n.Title)?.includes(name) && !['document', 'heading'].includes((n.type || n.Type || '').toLowerCase()))
+                    : null;
+
+                let relatedEntities = [];
+                let docCount = 0;
+                let chapterCount = 0;
+
+                if (matchedNode?.id || matchedNode?.Id) {
+                    const nodeId = matchedNode.id || matchedNode.Id;
+                    const nbRes = await graphApi.neighbors(nodeId, 1);
+                    const nbNodes = nbRes.data?.nodes || [];
+                    const seenNames = new Set([name]);
+                    for (const n of nbNodes) {
+                        const nType = (n.type || n.Type || '').toLowerCase();
+                        const nTitle = n.title || n.Title || '';
+                        if (nType === 'document') docCount++;
+                        else if (nType === 'heading') chapterCount++;
+                        else if (nTitle && !seenNames.has(nTitle) && ['person', 'location', 'org', 'organization', 'term', 'concept'].includes(nType)) {
+                            seenNames.add(nTitle);
+                            if (relatedEntities.length < 6) {
+                                const meta = resolveEntityMeta(nType);
+                                relatedEntities.push({
+                                    name: nTitle,
+                                    type: nType,
+                                    label: meta.label,
+                                    tagType: meta.tagType
+                                });
+                            }
+                        }
+                    }
+                }
+
+                entityHoverDetails.value = {
+                    ...entityHoverDetails.value,
+                    [name]: {
+                        loading: false,
+                        loaded: true,
+                        ...windowStats,
+                        relatedEntities,
+                        docCount,
+                        chapterCount
+                    }
+                };
+            } catch {
+                entityHoverDetails.value = {
+                    ...entityHoverDetails.value,
+                    [name]: {
+                        loading: false,
+                        loaded: true,
+                        ...windowStats,
+                        relatedEntities: [],
+                        docCount: 0,
+                        chapterCount: 0
+                    }
+                };
+            }
+        };
+
+        const cancelEntityHoverClose = () => {
+            if (entityHoverCloseTimer) {
+                clearTimeout(entityHoverCloseTimer);
+                entityHoverCloseTimer = null;
+            }
+        };
+
+        const scheduleEntityHoverClose = () => {
+            cancelEntityHoverClose();
+            if (entityHoverOpenTimer) {
+                clearTimeout(entityHoverOpenTimer);
+                entityHoverOpenTimer = null;
+            }
+            entityHoverCloseTimer = setTimeout(() => {
+                hoveredEntityCard.value = { visible: false, x: 0, y: 0, entity: null };
+            }, 180);
+        };
+
+        const handleMarkdownEntityMouseOver = (e) => {
+            const entityEl = e.target?.closest?.('.reader-ner-entity');
+            if (!entityEl) return;
+            const name = entityEl.getAttribute('data-entity-name');
+            if (!name) return;
+            const entity = entityMapByName.value.get(name);
+            if (!entity) return;
+
+            cancelEntityHoverClose();
+            if (entityHoverOpenTimer) clearTimeout(entityHoverOpenTimer);
+
+            const rect = entityEl.getBoundingClientRect();
+            entityHoverOpenTimer = setTimeout(() => {
+                const cardWidth = 300;
+                const vw = typeof window !== 'undefined' ? window.innerWidth : 1200;
+                const vh = typeof window !== 'undefined' ? window.innerHeight : 800;
+                const x = Math.min(Math.max(12, rect.left), Math.max(12, vw - cardWidth - 16));
+                const showAbove = rect.bottom + 210 > vh && rect.top > 210;
+                const y = showAbove ? Math.max(12, rect.top - 8) : Math.min(vh - 16, rect.bottom + 8);
+
+                hoveredEntityCard.value = {
+                    visible: true,
+                    x,
+                    y,
+                    placeAbove: showAbove,
+                    entity
+                };
+                ensureEntityHoverDetails(entity);
+            }, 110);
+        };
+
+        const handleMarkdownEntityMouseOut = (e) => {
+            const fromEntity = e.target?.closest?.('.reader-ner-entity');
+            if (!fromEntity) return;
+            const toEl = e.relatedTarget;
+            if (toEl && (fromEntity.contains(toEl) || toEl.closest?.('.reader-entity-hover-card'))) return;
+            scheduleEntityHoverClose();
+        };
+
+        // 书籍/文本阅读字号调节与全书进度计算
+        const readerFontSize = ref(readPreferenceValue(LayoutPreferenceKey.READER_FONT_SIZE, 15));
+        watch(readerFontSize, (value) => writePreferenceValue(LayoutPreferenceKey.READER_FONT_SIZE, value));
+        watch(
+            [selectedLine, renderedHtml, viewerMode, paginationMode],
+            () => {
+                if (viewerMode.value === ViewerMode.MARKDOWN) {
+                    nextTick(() => applyMarkdownActiveLineHighlight());
+                }
+            }
+        );
+        watch(
+            [paginationMode, viewerMode, renderedHtml, () => fileLines.value.length, readerFontSize, readerLineHeight, readingWidth, readingFont, isZenMode],
+            () => {
+                if (paginationMode.value === 'paged') {
+                    if (pendingPagedAnchorLine != null) {
+                        const anchor = pendingPagedAnchorLine;
+                        nextTick(() => measurePagedLayout({ targetLine: anchor }));
+                    } else {
+                        nextTick(() => measurePagedLayout({ keepPageRatio: true }));
+                    }
+                }
+            }
+        );
         const adjustFontSize = (delta) => {
-            readerFontSize.value = Math.min(22, Math.max(12, readerFontSize.value + delta));
+            readerFontSize.value = Math.min(24, Math.max(12, readerFontSize.value + delta));
+        };
+        const readingProgressPercent = computed(() => {
+            const total = Math.max(1, totalLines.value || 1);
+            const cur = Math.min(total, Math.max(1, targetLine.value || 1));
+            return Math.round((cur / total) * 1000) / 10;
+        });
+        const jumpAdjacentChapter = (dir) => {
+            if (!headings.value || headings.value.length === 0) return;
+            const cur = targetLine.value || 1;
+            if (dir > 0) {
+                const nextH = headings.value.find(h => h.lineNumber > cur);
+                if (nextH) scrollToTargetLine(nextH.lineNumber, true);
+            } else {
+                const prevList = headings.value.filter(h => h.lineNumber < cur);
+                if (prevList.length > 0) scrollToTargetLine(prevList[prevList.length - 1].lineNumber, true);
+            }
         };
 
         // 增强高亮与实体片段生成器（Trie O(N) 单次线性扫描）
@@ -394,6 +1115,63 @@ const component = /*@__PURE__*/ _defineComponent({
             );
         };
 
+        const displayMarkdownHtml = computed(() => {
+            const html = renderedHtml.value;
+            if (!html || !nerEnabled.value || knownEntities.value.length === 0 || typeof document === 'undefined') {
+                return html;
+            }
+            try {
+                const root = document.createElement('div');
+                root.innerHTML = html;
+                const matcher = entityTrieMatcher.value;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+                    acceptNode(node) {
+                        const parent = node.parentElement;
+                        if (!parent || !node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
+                        if (parent.closest('code, pre, mark, a, .reader-ner-entity')) return NodeFilter.FILTER_REJECT;
+                        return NodeFilter.FILTER_ACCEPT;
+                    }
+                });
+                const textNodes = [];
+                let cur = walker.nextNode();
+                while (cur) {
+                    textNodes.push(cur);
+                    cur = walker.nextNode();
+                }
+                for (const node of textNodes) {
+                    const text = node.nodeValue;
+                    const matches = matcher.matchAll(text);
+                    if (!matches || matches.length === 0) continue;
+                    const frag = document.createDocumentFragment();
+                    let lastIdx = 0;
+                    for (const m of matches) {
+                        if (m.start > lastIdx) {
+                            frag.appendChild(document.createTextNode(text.slice(lastIdx, m.start)));
+                        }
+                        const span = document.createElement('span');
+                        span.className = 'reader-ner-entity';
+                        span.setAttribute('data-entity-name', m.entity.name);
+                        span.setAttribute('data-entity-type', m.entity.type || '');
+                        span.style.borderBottom = '2px dashed ' + (m.entity.meta?.color || '#18a058');
+                        span.style.background = m.entity.meta?.bg || 'rgba(24, 160, 88, 0.08)';
+                        span.style.borderRadius = '2px';
+                        span.style.padding = '0 2px';
+                        span.style.cursor = 'pointer';
+                        span.textContent = text.slice(m.start, m.end);
+                        frag.appendChild(span);
+                        lastIdx = m.end;
+                    }
+                    if (lastIdx < text.length) {
+                        frag.appendChild(document.createTextNode(text.slice(lastIdx)));
+                    }
+                    node.parentNode.replaceChild(frag, node);
+                }
+                return root.innerHTML;
+            } catch {
+                return html;
+            }
+        });
+
         // ------------------------------------------------------------------
         // 适配器 / 策略 / 观察者：把视口、数据供给与并发控制从视图层剥离
         // ------------------------------------------------------------------
@@ -403,35 +1181,91 @@ const component = /*@__PURE__*/ _defineComponent({
             itemSize: 28
         });
         const windowStrategy = new ReaderWindowStrategy({
-            maxLines: TIER_LIMITS.MAX_LOADED_LINES
+            maxLines: windowMaxLines.value
         });
+        watch(windowMaxLines, (value) => {
+            const nextMax = windowStrategy.setMaxLines(value);
+            writePreferenceValue(LayoutPreferenceKey.READER_WINDOW_MAX_LINES, nextMax);
+        });
+        let lastProgressSyncAt = 0;
+        const syncReadingProgressFromViewport = (snapshot, { force = false } = {}) => {
+            if (!snapshot || loading.value || loadingMore.value || !currentPath.value) return;
+            const now = Date.now();
+            if (!force && now - lastProgressSyncAt < 250) return;
+            lastProgressSyncAt = now;
+
+            let currentLine = 0;
+            if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
+                try {
+                    const anchor = viewerAdapter.captureAnchor();
+                    if (anchor && anchor.line > 0) currentLine = anchor.line;
+                } catch {
+                    // ignore when virtual list is transitioning
+                }
+            }
+            if (!currentLine) {
+                const maxScroll = Math.max(1, (snapshot.scrollHeight || 0) - (snapshot.clientHeight || 0));
+                const ratio = Math.min(1, Math.max(0, (snapshot.scrollTop || 0) / maxScroll));
+                const start = isStreamingWindow.value ? (windowStartLine.value || 1) : 1;
+                const end = isStreamingWindow.value ? (windowEndLine.value || start) : (totalLines.value || 1);
+                currentLine = Math.round(start + ratio * Math.max(0, end - start));
+            }
+
+            const clamped = Math.min(Math.max(1, totalLines.value || 1), Math.max(1, currentLine));
+            if (clamped !== targetLine.value) {
+                targetLine.value = clamped;
+                lineJumpInput.value = clamped;
+                saveReadingProgress(currentPath.value, clamped);
+            }
+        };
+
         const viewportSentinel = new ReaderViewportSentinel({
             onReachEnd: () => {
                 // 窗口重置 / 任意行跳转期间禁止自动续读，避免定位滚动被误判为「贴底」
-                if (loading.value || !autoLoadEnabled.value || !isStreamingWindow.value || loadingMore.value) return;
-                if (windowEndLine.value >= totalLines.value) return;
-                if (!stateMachine.can('EXPAND_NEXT')) return;
+                if (loading.value || !autoLoadEnabled.value || !isStreamingWindow.value || loadingMore.value) return false;
+                if (windowEndLine.value >= totalLines.value) return false;
+                if (!stateMachine.can('EXPAND_NEXT')) return false;
                 handleLoadMore('next', { auto: true });
+                return true;
             },
             onReachStart: () => {
                 // 触顶自动向上续读：prepend 后由锚点补偿保持视口，不会打断阅读
-                if (loading.value || !autoLoadEnabled.value || !isStreamingWindow.value || loadingMore.value) return;
-                if (windowStartLine.value <= 1) return;
-                if (!stateMachine.can('EXPAND_PREV')) return;
+                if (loading.value || !autoLoadEnabled.value || !isStreamingWindow.value || loadingMore.value) return false;
+                if (windowStartLine.value <= 1) return false;
+                if (!stateMachine.can('EXPAND_PREV')) return false;
                 handleLoadMore('prev', { auto: true });
+                return true;
+            },
+            onScroll: (snapshot) => {
+                if (!snapshot) return;
+                syncReadingProgressFromViewport(snapshot);
+                if (!isStreamingWindow.value) return;
+                const base = {
+                    distanceFromEnd: snapshot.distanceFromEnd,
+                    scrollTop: snapshot.scrollTop,
+                    windowStart: windowStartLine.value,
+                    windowEnd: windowEndLine.value,
+                    totalLines: totalLines.value
+                };
+                if (shouldPrefetch({ ...base, direction: 'next' })) prefetchChunk('next');
+                if (shouldPrefetch({ ...base, direction: 'prev' })) prefetchChunk('prev');
             }
         });
 
         const attachViewportSentinel = () => {
             try {
-                const container = viewerAdapter.getScrollContainer();
-                // 虚拟列表用 transform 定位可见块，浏览器 scroll anchoring 的锚点
-                // 选择会被 transform/尺寸变化等抑制触发器打断，且可能与手动补偿叠加。
-                // 显式关闭后由 restoreAnchor 统一负责视口稳定。
-                container.style.overflowAnchor = 'none';
-                viewportSentinel.attach(container);
+                if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
+                    const container = viewerAdapter.getScrollContainer();
+                    // 虚拟列表用 transform 定位可见块，浏览器 scroll anchoring 的锚点
+                    // 选择会被 transform/尺寸变化等抑制触发器打断，且可能与手动补偿叠加。
+                    // 显式关闭后由 restoreAnchor 统一负责视口稳定。
+                    container.style.overflowAnchor = 'none';
+                    viewportSentinel.attach(container);
+                } else if (viewerMode.value === ViewerMode.MARKDOWN && markdownContainerRef.value) {
+                    viewportSentinel.attach(markdownContainerRef.value);
+                }
             } catch (err) {
-                // 首次渲染时虚拟列表可能尚未挂载，由 loadStreamingWindow 成功后重试
+                // 首次渲染时容器可能尚未挂载，由 loadStreamingWindow 成功后重试
                 console.debug('[Reader] 视口哨兵挂载延后:', err?.message);
             }
         };
@@ -457,14 +1291,23 @@ const component = /*@__PURE__*/ _defineComponent({
             if (!lineNum || lineNum < 1) return;
             targetLine.value = lineNum;
             lineJumpInput.value = lineNum;
+            if (currentPath.value) {
+                saveReadingProgress(currentPath.value, lineNum);
+            }
 
             // 若在流式模式下且目标行超出当前已载入的窗口范围，先拉取包含该行的窗口
             if (isStreamingWindow.value && (lineNum < windowStartLine.value || lineNum > windowEndLine.value)) {
+                if (paginationMode.value === 'paged') {
+                    pendingPagedAnchorLine = lineNum;
+                }
                 await loadStreamingWindow(lineNum, true);
                 return;
             }
 
-            if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
+            if (paginationMode.value === 'paged' && viewerMode.value !== ViewerMode.BINARY && pagedInnerRef.value) {
+                pendingPagedAnchorLine = lineNum;
+                await measurePagedLayout({ targetLine: lineNum });
+            } else if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
                 const itemIndex = fileLines.value.findIndex(item => item.line === lineNum);
                 if (itemIndex >= 0) {
                     try {
@@ -490,6 +1333,7 @@ const component = /*@__PURE__*/ _defineComponent({
             }
 
             if (highlight) {
+                selectedLine.value = lineNum;
                 isLinePulsing.value = true;
                 setTimeout(() => {
                     isLinePulsing.value = false;
@@ -502,6 +1346,27 @@ const component = /*@__PURE__*/ _defineComponent({
                 await scrollToTargetLine(lineJumpInput.value, true);
             }
         };
+
+        const streamingBarCollapsed = ref(Boolean(readPreferenceValue('reader_streaming_bar_collapsed', true)));
+        const toggleStreamingBar = () => {
+            streamingBarCollapsed.value = !streamingBarCollapsed.value;
+            writePreferenceValue('reader_streaming_bar_collapsed', streamingBarCollapsed.value);
+            if (paginationMode.value === 'paged') {
+                nextTick(() => measurePagedLayout({ keepPageRatio: true }));
+            }
+        };
+
+        const activeHeadingIndex = computed(() => {
+            const list = headings.value;
+            if (!list || list.length === 0) return -1;
+            const line = targetLine.value || 1;
+            let active = -1;
+            for (let i = 0; i < list.length; i++) {
+                if (list[i].lineNumber <= line) active = i;
+                else break;
+            }
+            return active;
+        });
 
         const handleTOCClick = async (heading) => {
             if (heading?.lineNumber) {
@@ -560,8 +1425,11 @@ const component = /*@__PURE__*/ _defineComponent({
                 rawContent.value = data.content || '';
                 lastLoadedHint.value = `第 ${windowStartLine.value} ~ ${windowEndLine.value} 行`;
 
-                // 大文件流式强制代码/源码视图，防止全局 marked AST 阻塞主线程
-                viewerMode.value = ViewerMode.CODE;
+                // 流式窗口：Markdown 文件保留渲染/源码当前选择（默认由 loadFile 设为渲染模式），非 Markdown 文件走源码视图
+                if (!isMarkdownFile.value && viewerMode.value === ViewerMode.MARKDOWN) {
+                    viewerMode.value = ViewerMode.CODE;
+                }
+                compileStreamingMarkdownIfNeeded();
                 stateMachine.setReady(totalLines.value);
 
                 await nextTick();
@@ -644,7 +1512,11 @@ const component = /*@__PURE__*/ _defineComponent({
                         setTimeout(resolve, 0);
                     }
                 });
-                const anchor = viewerAdapter.captureAnchor();
+                const prevWindowStart = windowStartLine.value;
+                const prevEndLine = windowEndLine.value;
+                const isLineBased = ReaderStrategyFactory.isLineBasedMode(viewerMode.value);
+                const prevMdScrollHeight = (!isLineBased && markdownContainerRef.value) ? markdownContainerRef.value.scrollHeight : 0;
+                const anchor = isLineBased ? viewerAdapter.captureAnchor() : null;
                 const action = resolveContinuationAction({ direction, auto });
                 const firstNewLine = chunkLines[0].line;
                 const lastChunkLine = chunkLines[chunkLines.length - 1].line;
@@ -667,29 +1539,42 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 if (shouldFocusNewChunk(action)) {
                     // 5. 手动点击：明确的跳转意图，瞬时顶对齐到新块首行
-                    const newIndex = fileLines.value.findIndex(item => item.line === firstNewLine);
                     let scrolled = false;
-                    if (newIndex >= 0) {
-                        try {
-                            // 长距离 smooth 动画需数秒且连续点击会互相打断；
-                            // 载入新分块属于「跳转」而非「阅读」，采用瞬时顶对齐，
-                            // 视觉反馈由新块首行高亮脉冲 + toast + 最近载入标签承担。
-                            const result = viewerAdapter.scrollToIndex(newIndex, { behavior: 'auto' });
-                            scrolled = result.scrolled;
-                            if (!scrolled) {
-                                // 异常路径回退到平滑定位并等待一帧校验
-                                viewerAdapter.scrollToIndex(newIndex, { behavior: 'smooth' });
-                                await new Promise(resolve => setTimeout(resolve, 140));
-                                scrolled = Math.abs(viewerAdapter.getViewport().scrollTop - result.before) > 1;
+                    if (isLineBased) {
+                        const newIndex = fileLines.value.findIndex(item => item.line === firstNewLine);
+                        if (newIndex >= 0) {
+                            try {
+                                // 长距离 smooth 动画需数秒且连续点击会互相打断；
+                                // 载入新分块属于「跳转」而非「阅读」，采用瞬时顶对齐，
+                                // 视觉反馈由新块首行高亮脉冲 + toast + 最近载入标签承担。
+                                const result = viewerAdapter.scrollToIndex(newIndex, { behavior: 'auto' });
+                                scrolled = result.scrolled;
+                                if (!scrolled) {
+                                    // 异常路径回退到平滑定位并等待一帧校验
+                                    viewerAdapter.scrollToIndex(newIndex, { behavior: 'smooth' });
+                                    await new Promise(resolve => setTimeout(resolve, 140));
+                                    scrolled = Math.abs(viewerAdapter.getViewport().scrollTop - result.before) > 1;
+                                }
+                                if (!scrolled) {
+                                    // 最终降级：直接写滚动容器 scrollTop
+                                    viewerAdapter.scrollToTop(newIndex * 28, 'auto');
+                                    scrolled = true;
+                                    console.warn('[Reader] scrollTo 未产生位移，已启用 scrollTop 降级通道');
+                                }
+                            } catch (err) {
+                                console.error('[Reader] 视口定位失败:', err);
                             }
-                            if (!scrolled) {
-                                // 最终降级：直接写滚动容器 scrollTop
-                                viewerAdapter.scrollToTop(newIndex * 28, 'auto');
-                                scrolled = true;
-                                console.warn('[Reader] scrollTo 未产生位移，已启用 scrollTop 降级通道');
-                            }
-                        } catch (err) {
-                            console.error('[Reader] 视口定位失败:', err);
+                        }
+                    } else if (paginationMode.value === 'paged') {
+                        await nextTick();
+                        measurePagedLayout({ targetPage: direction === 'next' ? 0 : 'last' });
+                        scrolled = true;
+                    } else if (viewerMode.value === ViewerMode.MARKDOWN) {
+                        const container = markdownContainerRef.value || document;
+                        const el = ReaderSearchEngine.findNearestMarkdownAnchor(container, firstNewLine);
+                        if (el) {
+                            el.scrollIntoView({ behavior: 'auto', block: 'start' });
+                            scrolled = true;
                         }
                     }
 
@@ -704,16 +1589,31 @@ const component = /*@__PURE__*/ _defineComponent({
                     );
                 } else {
                     // 6. 自动续读 / 向上续读：只变更数据，保持视口不跳动
-                    const restored = shouldRestoreAnchor(action)
-                        ? viewerAdapter.restoreAnchor(anchor)
-                        : false;
-                    if (!restored && direction === 'prev') {
-                        // 锚点行不可用时按插入行数估算补偿，避免视口整体上移
-                        viewerAdapter.scrollToTop(
-                            viewerAdapter.getViewport().scrollTop + chunkLines.length * 28,
-                            'auto'
-                        );
-                        console.warn('[Reader] 锚点未能恢复，已按插入行数估算补偿');
+                    if (isLineBased) {
+                        const restored = shouldRestoreAnchor(action)
+                            ? viewerAdapter.restoreAnchor(anchor)
+                            : false;
+                        if (!restored && direction === 'prev') {
+                            // 锚点行不可用时按插入行数估算补偿，避免视口整体上移
+                            viewerAdapter.scrollToTop(
+                                viewerAdapter.getViewport().scrollTop + chunkLines.length * 28,
+                                'auto'
+                            );
+                            console.warn('[Reader] 锚点未能恢复，已按插入行数估算补偿');
+                        }
+                    } else if (markdownContainerRef.value) {
+                        if (direction === 'prev') {
+                            const delta = markdownContainerRef.value.scrollHeight - prevMdScrollHeight;
+                            if (delta > 0) {
+                                markdownContainerRef.value.scrollTop += delta;
+                            }
+                        } else if (direction === 'next' && trimmed.startLine > prevWindowStart) {
+                            // 顶部发生裁剪时重新锚定原窗口末尾行，让新加载内容留在视口下方等待阅读
+                            const anchorEl = ReaderSearchEngine.findNearestMarkdownAnchor(markdownContainerRef.value, prevEndLine);
+                            if (anchorEl) {
+                                anchorEl.scrollIntoView({ behavior: 'auto', block: 'end' });
+                            }
+                        }
                     }
                     lastLoadedHint.value = loadedHint;
                     if (!auto) {
@@ -723,6 +1623,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 stateMachine.finishExpansion();
                 attachViewportSentinel();
+                syncReadingProgressFromViewport(viewportSentinel.getMetrics(), { force: true });
                 return true;
             } catch (err) {
                 if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
@@ -795,16 +1696,36 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
+        const handleMarkdownScroll = () => {
+            const el = markdownContainerRef.value;
+            if (!el) return;
+            try {
+                viewportSentinel.evaluate();
+                const base = {
+                    distanceFromEnd: Math.max(0, el.scrollHeight - (el.scrollTop + el.clientHeight)),
+                    scrollTop: el.scrollTop,
+                    windowStart: windowStartLine.value,
+                    windowEnd: windowEndLine.value,
+                    totalLines: totalLines.value
+                };
+                if (shouldPrefetch({ ...base, direction: 'next' })) prefetchChunk('next');
+                if (shouldPrefetch({ ...base, direction: 'prev' })) prefetchChunk('prev');
+            } catch (err) {
+                console.debug('[Reader] Markdown 视口检测跳过:', err?.message);
+            }
+        };
+
         // watch(immediate) 与 onMounted 会先后触发 loadFile；去重避免重复请求
         // 导致状态机在 LOADING / READY 之间抖动，进而使扩充 guard 被误拒。
         let activeLoadKey = '';
         let lastLoadStartAt = 0;
 
         // 核心加载函数 (自适应双轨分级管道)
-        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false) => {
+        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false, targetHeading = '') => {
             if (!path) return;
             const cleanSource = (source && source !== path) ? source : '';
-            const requestKey = `${path}|${cleanSource}|${targetLineNum}|${highlight}|${Boolean(isRegex)}`;
+            const cleanHeading = String(targetHeading || '').trim();
+            const requestKey = `${path}|${cleanSource}|${targetLineNum}|${highlight}|${Boolean(isRegex)}|${cleanHeading}`;
             if (activeLoadKey === requestKey &&
                 (loading.value || Date.now() - lastLoadStartAt < 1500)) {
                 return;
@@ -864,8 +1785,17 @@ const component = /*@__PURE__*/ _defineComponent({
             fileName.value = currentPath.value.split('/').pop() || '';
             highlightQuery.value = highlight || '';
             isRegexHighlight.value = Boolean(isRegex);
-            targetLine.value = Math.max(1, parseInt(targetLineNum, 10) || 1);
-            lineJumpInput.value = targetLine.value;
+            let resolvedTargetLine = Math.max(1, parseInt(targetLineNum, 10) || 1);
+            if (resolvedTargetLine <= 1 && !highlight) {
+                const savedLine = getReadingProgress(targetPath);
+                if (savedLine && savedLine > 1) {
+                    resolvedTargetLine = savedLine;
+                    message.info(`已恢复上次阅读进度：第 ${savedLine} 行`);
+                }
+            }
+            targetLine.value = resolvedTargetLine;
+            selectedLine.value = null;
+            lineJumpInput.value = resolvedTargetLine;
 
             loading.value = true;
             errorMessage.value = '';
@@ -889,6 +1819,16 @@ const component = /*@__PURE__*/ _defineComponent({
                 fileSizeBytes.value = meta?.sizeBytes || 0;
                 isMarkdownFile.value = Boolean(meta?.isMarkdown);
                 headings.value = meta?.headings || [];
+                if (cleanHeading && headings.value.length > 0 && (parseInt(targetLineNum, 10) || 1) <= 1) {
+                    const norm = (s) => String(s || '').trim().replace(/\s+/g, ' ');
+                    const targetNorm = norm(cleanHeading);
+                    const matchedH = headings.value.find(h => norm(h.title) === targetNorm)
+                        || headings.value.find(h => norm(h.title).includes(targetNorm) || targetNorm.includes(norm(h.title)));
+                    if (matchedH && matchedH.lineNumber > 0) {
+                        targetLine.value = matchedH.lineNumber;
+                        lineJumpInput.value = matchedH.lineNumber;
+                    }
+                }
 
                 // 1.5 二进制文件直接切换 BINARY 视图（避免额外调用 readText 触发 400）
                 if (meta?.isBinary) {
@@ -906,8 +1846,9 @@ const component = /*@__PURE__*/ _defineComponent({
                 streamingTier.value = tier;
 
                 if (tier === ReaderTier.STREAMING) {
-                    // 大文件：自动进入流式滑动窗口模式，杜绝全量加载撞墙
+                    // 大文件：自动进入流式滑动窗口模式，Markdown 默认走局部窗口渲染模式
                     isStreamingWindow.value = true;
+                    viewerMode.value = (isMarkdownFile.value && marked) ? ViewerMode.MARKDOWN : ViewerMode.CODE;
                     await loadStreamingWindow(targetLine.value, true);
                 } else {
                     // 小文件：全量加载模式，保留即时 Markdown 富文本与完整行数组
@@ -949,7 +1890,8 @@ const component = /*@__PURE__*/ _defineComponent({
                             stateMachine.setReady(totalLines.value);
                             await nextTick();
                             attachViewportSentinel();
-                            await scrollToTargetLine(targetLine.value, true);
+                            const explicitTarget = Boolean(highlightQuery.value || (parseInt(targetLineNum, 10) || 1) > 1 || cleanHeading);
+                            await scrollToTargetLine(targetLine.value, explicitTarget);
                         } catch (readErr) {
                             // 自适应防御兜底：若后端触发 isTooLarge 拦截，透明降级至大文件流式窗口，杜绝红字报错
                             if (readErr.response?.data?.isTooLarge) {
@@ -998,12 +1940,15 @@ const component = /*@__PURE__*/ _defineComponent({
         // 监听路由参数变化
         watch(() => route.query, (newQuery) => {
             if (route.name === 'Reader' && newQuery?.path) {
-                loadFile(newQuery.path, newQuery.source || '', newQuery.line || 1, newQuery.highlight || '', parseIsRegex(newQuery));
+                loadFile(newQuery.path, newQuery.source || '', newQuery.line || 1, newQuery.highlight || '', parseIsRegex(newQuery), newQuery.heading || '');
             }
         }, { immediate: true });
 
-        // 键盘快捷键监听：F11 / Ctrl+F / ESC
+        // 键盘快捷键监听：ESC / Ctrl+F / Space / PageDown / PageUp / [ / ]
         const handleKeyDown = (e) => {
+            const tag = (e.target?.tagName || '').toLowerCase();
+            const inEditable = tag === 'input' || tag === 'textarea' || e.target?.isContentEditable;
+
             if (e.key === 'Escape') {
                 if (findWidgetVisible.value) {
                     findWidgetVisible.value = false;
@@ -1012,54 +1957,144 @@ const component = /*@__PURE__*/ _defineComponent({
                     isZenMode.value = false;
                     e.preventDefault();
                 }
-            } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+                return;
+            }
+            if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
                 e.preventDefault();
                 toggleFindWidget();
+                return;
             }
+            if (inEditable) return;
+
+            if (paginationMode.value === 'paged') {
+                if (e.key === 'ArrowRight' || e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
+                    e.preventDefault();
+                    turnPage(1);
+                    return;
+                }
+                if (e.key === 'ArrowLeft' || e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
+                    e.preventDefault();
+                    turnPage(-1);
+                    return;
+                }
+            }
+
+            if (e.key === 'PageDown' || (e.key === ' ' && !e.shiftKey)) {
+                try {
+                    const container = viewerAdapter.getScrollContainer();
+                    container.scrollBy({ top: container.clientHeight * 0.85, behavior: 'smooth' });
+                    e.preventDefault();
+                } catch {}
+            } else if (e.key === 'PageUp' || (e.key === ' ' && e.shiftKey)) {
+                try {
+                    const container = viewerAdapter.getScrollContainer();
+                    container.scrollBy({ top: -container.clientHeight * 0.85, behavior: 'smooth' });
+                    e.preventDefault();
+                } catch {}
+            } else if (e.key === '[') {
+                jumpAdjacentChapter(-1);
+            } else if (e.key === ']') {
+                jumpAdjacentChapter(1);
+            }
+        };
+
+        const handleWindowResize = () => {
+            if (paginationMode.value === 'paged') measurePagedLayout({ keepPageRatio: true });
         };
 
         onMounted(() => {
             window.addEventListener('keydown', handleKeyDown);
+            window.addEventListener('resize', handleWindowResize);
             document.addEventListener('fullscreenchange', handleFullscreenChange);
             if (route.query?.path) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
+                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query), route.query.heading || '');
             }
         });
 
         onActivated(() => {
             window.addEventListener('keydown', handleKeyDown);
+            window.addEventListener('resize', handleWindowResize);
             document.addEventListener('fullscreenchange', handleFullscreenChange);
             if (route.query?.path && route.query.path !== currentPath.value) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
+                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query), route.query.heading || '');
             } else {
-                nextTick(() => attachViewportSentinel());
+                nextTick(() => {
+                    attachViewportSentinel();
+                    if (paginationMode.value === 'paged') measurePagedLayout({ keepPageRatio: true });
+                });
             }
         });
 
         onUnmounted(() => {
+            if (pagedProgressTimer) {
+                clearTimeout(pagedProgressTimer);
+                pagedProgressTimer = null;
+                syncPagedProgress();
+            }
             window.removeEventListener('keydown', handleKeyDown);
+            window.removeEventListener('resize', handleWindowResize);
             document.removeEventListener('fullscreenchange', handleFullscreenChange);
             stateMachine.abortPending();
             viewportSentinel.destroy();
         });
 
+        const blockHoveredEntityAsStopword = async (entityName) => {
+            if (!entityName) return;
+            try {
+                const groupsRes = await nerCurationApi.getGroups();
+                const groups = groupsRes?.data ?? groupsRes;
+                const targetGroup = Array.isArray(groups) && groups.length > 0 ? groups[0] : null;
+                if (!targetGroup) {
+                    router.push('/ner-curation');
+                    return;
+                }
+                await nerCurationApi.upsertRulesBatch([{
+                    groupId: targetGroup.id,
+                    ruleType: 'stopword',
+                    pattern: entityName,
+                    priority: 200,
+                    isEnabled: true
+                }]);
+                knownEntities.value = knownEntities.value.filter(e => e.name !== entityName);
+                hoveredEntityCard.value = { visible: false, x: 0, y: 0, entity: null };
+                message.success(`已屏蔽 "${entityName}"，后续构图与阅读器标注将不再高亮`);
+            } catch (e) {
+                message.error('屏蔽失败: ' + (e?.message || e));
+            }
+        };
+        const openNerCuration = () => router.push('/ner-curation');
+
         const __returned__ = {
+            blockHoveredEntityAsStopword, openNerCuration,
             themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments, getLineSegments,
             virtualListRef, markdownContainerRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
-            isMarkdownFile, viewerMode, targetLine, highlightQuery, isRegexHighlight, lineJumpInput,
-            isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml,
-            headings, siblingFiles, sidebarTab, sidebarCollapsed, mobileDrawerVisible, breadcrumbParts,
+            isMarkdownFile, viewerMode, targetLine, selectedLine, highlightQuery, isRegexHighlight, lineJumpInput,
+            isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml, displayMarkdownHtml,
+            headings, activeHeadingIndex, visibleTocHeadings, tocHitHeatmap, tocFilterHitsOnly, siblingFiles, sidebarTab, sidebarCollapsed, mobileDrawerVisible, breadcrumbParts,
             formatBytes, scrollToTargetLine, handleJumpInputSubmit, handleTOCClick,
             handleSelectSibling, loadFile, handleGoBack, handleDownload,
             isStreamingWindow, windowStartLine, windowEndLine, loadingMore,
-            loadMoreDirection, handleLoadMore, handleVirtualScroll,
-            autoLoadEnabled, lastLoadedHint,
-            isZenMode, isOsFullscreen, toggleZenMode, toggleOsFullscreen,
+            loadMoreDirection, handleLoadMore, handleVirtualScroll, handleMarkdownScroll,
+            autoLoadEnabled, lastLoadedHint, windowMaxLines, streamingBarCollapsed, toggleStreamingBar,
+            paginationMode, pagedOuterRef, pagedViewportRef, pagedInnerRef, pagedPageWidth, pagedGap,
+            currentPageIndex, totalWindowPages, turnPage, handlePagedClick,
+            pageJumpInput, pageJumpPopoverShow, handlePageJumpSubmit, jumpToFirstPage, jumpToLastPage,
+            handlePagedTouchStart, handlePagedTouchMove, handlePagedTouchEnd,
+            handlePagedMouseDown, handlePagedMouseMove, handlePagedMouseUp, handlePagedWheel,
+            selectReaderLine, handleMarkdownClick,
+            isZenMode, isOsFullscreen, zenHeaderHovered, zenPillExpanded, zenPillHovered, toggleZenMode, toggleOsFullscreen,
+            showLineNumbers, readingWidth, readingTheme, readingFont, readerLineHeight,
+            readingWidthStyle, readingThemeStyle, readingFontFamily, READING_THEME_PRESETS,
+            readingProgressPercent, jumpAdjacentChapter,
             findWidgetVisible, toggleFindWidget, findQuery, findIsRegex, findHits, activeHitIndex,
+            globalSearchTruncated, hitJumpPopoverShow, hitJumpIndexInput, hitJumpLineInput,
+            jumpToHitIndex, handleHitJumpByIndex, handleHitJumpByLine, jumpToHitNearCurrentLine,
             executeFindSearch, handleFindNext, handleFindPrev, handleFindClose,
             globalSearching, handleGlobalStreamingSearch,
             semanticQuery, semanticSearching, semanticHits, handleSemanticSearch, handleSemanticHitClick,
             nerEnabled, nerLoading, knownEntities, searchEntityInDocument, openEntityInGraph,
+            entityHoverDetails, hoveredEntityCard, ensureEntityHoverDetails,
+            handleMarkdownEntityMouseOver, handleMarkdownEntityMouseOut, cancelEntityHoverClose, scheduleEntityHoverClose,
             readerFontSize, adjustFontSize,
             get BookOutline() { return BookOutline; },
             get FolderOutline() { return FolderOutline; },
@@ -1087,13 +2122,110 @@ component.template = `
       position: isZenMode ? 'fixed' : 'relative',
       inset: isZenMode ? '0' : 'auto',
       zIndex: isZenMode ? 1999 : 'auto',
-      background: themeVars.bodyColor,
-      padding: isZenMode ? '8px 12px' : '0'
+      background: isZenMode ? readingThemeStyle.background : themeVars.bodyColor,
+      padding: isZenMode ? '0' : '0'
     }"
   >
-    <!-- 顶部工作台操作与状态栏 -->
-    <n-card size="small" style="flex-shrink: 0">
-      <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
+    <!-- 顶部工作台操作与状态栏（沉浸模式下默认彻底隐藏，仅通过胶囊「顶栏」按钮受控呼出；移动端自动收敛为单行） -->
+    <n-card
+      v-if="!isZenMode || zenHeaderHovered"
+      size="small"
+      style="flex-shrink: 0"
+      :content-style="isMobile ? 'padding: 6px 8px' : undefined"
+    >
+      <!-- 移动端单行精简顶栏 -->
+      <div v-if="isMobile" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: nowrap">
+        <div style="display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1">
+          <n-button size="tiny" secondary @click="handleGoBack" style="flex-shrink: 0">←</n-button>
+          <n-text strong style="font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+            {{ fileName || '阅读器' }}
+          </n-text>
+        </div>
+        <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
+          <n-button size="tiny" :type="findWidgetVisible ? 'primary' : 'default'" secondary @click="toggleFindWidget">
+            <template #icon><n-icon :component="SearchOutline" /></template>
+          </n-button>
+          <n-button size="tiny" :type="isZenMode ? 'warning' : 'default'" secondary @click="toggleZenMode">
+            {{ isZenMode ? '退出' : '沉浸' }}
+          </n-button>
+          <n-button size="tiny" type="primary" secondary @click="mobileDrawerVisible = true">
+            大纲
+          </n-button>
+          <n-popover trigger="click" placement="bottom-end">
+            <template #trigger>
+              <n-button size="tiny" secondary>更多 ⚙</n-button>
+            </template>
+            <div style="width: 240px; display: flex; flex-direction: column; gap: 10px; font-size: 12px; padding: 4px">
+              <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                <n-tag v-if="currentSource" size="tiny" type="info" :bordered="false">{{ currentSource }}</n-tag>
+                <n-tag size="tiny" round>{{ totalLines }} 行</n-tag>
+                <n-tag size="tiny" :bordered="false">{{ formatBytes(fileSizeBytes) }}</n-tag>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px">
+                <span>跳转行:</span>
+                <n-input-number
+                  v-model:value="lineJumpInput"
+                  :min="1"
+                  :max="totalLines || 1"
+                  :show-button="false"
+                  size="small"
+                  style="width: 72px"
+                  @keydown.enter="handleJumpInputSubmit"
+                />
+                <n-button size="tiny" type="primary" secondary style="height: 28px" @click="handleJumpInputSubmit">前往</n-button>
+              </div>
+              <div v-if="viewerMode !== 'binary'" style="display: flex; justify-content: space-between; align-items: center">
+                <span>翻页方式</span>
+                <n-radio-group v-model:value="paginationMode" size="tiny">
+                  <n-radio-button value="scroll" label="滚动" />
+                  <n-radio-button value="paged" label="翻页" />
+                </n-radio-group>
+              </div>
+              <div v-if="isMarkdownFile" style="display: flex; justify-content: space-between; align-items: center">
+                <span>阅读模式</span>
+                <n-radio-group v-model:value="viewerMode" size="tiny">
+                  <n-radio-button value="code" label="源码" />
+                  <n-radio-button value="markdown" label="渲染" />
+                </n-radio-group>
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center">
+                <span>实体标注</span>
+                <n-switch v-model:value="nerEnabled" size="small" />
+              </div>
+              <div v-if="viewerMode === 'code' || viewerMode === 'text'" style="display: flex; justify-content: space-between; align-items: center">
+                <span>显示行号</span>
+                <n-switch v-model:value="showLineNumbers" size="small" />
+              </div>
+              <div style="display: flex; justify-content: space-between; align-items: center">
+                <span>自动折行</span>
+                <n-switch v-model:value="wrapLines" size="small" />
+              </div>
+              <div v-if="viewerMode === 'code' || viewerMode === 'text'" style="display: flex; justify-content: space-between; align-items: center">
+                <span>字号 ({{ readerFontSize }}px)</span>
+                <n-space :size="4">
+                  <n-button size="tiny" secondary @click="adjustFontSize(-1)" :disabled="readerFontSize <= 12">A-</n-button>
+                  <n-button size="tiny" secondary @click="adjustFontSize(1)" :disabled="readerFontSize >= 24">A+</n-button>
+                </n-space>
+              </div>
+              <div v-if="isStreamingWindow" style="display: flex; justify-content: space-between; align-items: center; gap: 6px">
+                <span>窗口上限</span>
+                <n-radio-group v-model:value="windowMaxLines" size="tiny">
+                  <n-radio-button :value="1000" label="1k" />
+                  <n-radio-button :value="2000" label="2k" />
+                  <n-radio-button :value="4000" label="4k" />
+                  <n-radio-button :value="8000" label="8k" />
+                </n-radio-group>
+              </div>
+              <n-button size="tiny" secondary block @click="handleDownload" :disabled="!currentPath">
+                下载原文件
+              </n-button>
+            </div>
+          </n-popover>
+        </div>
+      </div>
+
+      <!-- 桌面端完整工作台顶栏 -->
+      <div v-else style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
         <!-- 导航路径与返回 -->
         <n-space align="center" :size="12">
           <n-button size="small" secondary @click="handleGoBack">
@@ -1115,15 +2247,16 @@ component.template = `
             搜索
           </n-button>
 
-          <!-- 行号快速跳转 -->
+          <!-- 行号快速跳转（隐藏步进按钮防止数字被挤压） -->
           <n-space align="center" :size="4">
             <n-text depth="3" style="font-size: 13px">跳转行:</n-text>
             <n-input-number
               v-model:value="lineJumpInput"
               :min="1"
               :max="totalLines || 1"
+              :show-button="false"
               size="small"
-              style="width: 84px"
+              style="width: 72px"
               @keydown.enter="handleJumpInputSubmit"
             />
             <n-button size="small" type="primary" secondary @click="handleJumpInputSubmit">
@@ -1145,8 +2278,14 @@ component.template = `
           <!-- 字号调节 (书籍/文本阅读舒适度) -->
           <n-space v-if="viewerMode === 'code' || viewerMode === 'text'" align="center" :size="2">
             <n-button size="tiny" secondary @click="adjustFontSize(-1)" :disabled="readerFontSize <= 12">A-</n-button>
-            <n-button size="tiny" secondary @click="adjustFontSize(1)" :disabled="readerFontSize >= 22">A+</n-button>
+            <n-button size="tiny" secondary @click="adjustFontSize(1)" :disabled="readerFontSize >= 24">A+</n-button>
           </n-space>
+
+          <!-- 行号显示开关 -->
+          <n-switch v-if="viewerMode === 'code' || viewerMode === 'text'" v-model:value="showLineNumbers" size="small">
+            <template #checked>行号</template>
+            <template #unchecked>无行号</template>
+          </n-switch>
 
           <!-- 自动换行切换 -->
           <n-space align="center" :size="4">
@@ -1156,8 +2295,8 @@ component.template = `
             </n-switch>
           </n-space>
 
-          <!-- 模式切换: 代码源码 / Markdown 富文本 (流式模式下锁定为源码视图) -->
-          <n-radio-group v-if="isMarkdownFile && !isStreamingWindow" v-model:value="viewerMode" size="small">
+          <!-- 模式切换: 代码源码 / Markdown 富文本（大文件支持窗口局部渲染） -->
+          <n-radio-group v-if="isMarkdownFile" v-model:value="viewerMode" size="small">
             <n-radio-button value="code" label="源码" />
             <n-radio-button value="markdown" label="渲染" />
           </n-radio-group>
@@ -1170,13 +2309,16 @@ component.template = `
             {{ isOsFullscreen ? '退出系统全屏' : '系统全屏' }}
           </n-button>
 
-          <!-- 侧边栏折叠/展开或移动端抽屉唤起 -->
-          <n-button v-if="!isMobile" size="small" secondary @click="sidebarCollapsed = !sidebarCollapsed">
+          <!-- 侧边栏折叠/展开 -->
+          <n-button size="small" secondary @click="sidebarCollapsed = !sidebarCollapsed">
             {{ sidebarCollapsed ? '展开目录' : '收起目录' }}
           </n-button>
-          <n-button v-else size="small" type="primary" secondary @click="mobileDrawerVisible = true">
-            大纲/检索
-          </n-button>
+
+          <!-- 翻页方式切换 -->
+          <n-radio-group v-if="viewerMode !== 'binary'" v-model:value="paginationMode" size="small">
+            <n-radio-button value="scroll" label="滚动" />
+            <n-radio-button value="paged" label="翻页" />
+          </n-radio-group>
 
           <!-- 下载文件 -->
           <n-button size="small" text @click="handleDownload" :disabled="!currentPath">
@@ -1216,8 +2358,48 @@ component.template = `
         <template #checked>正则</template>
         <template #unchecked>正则</template>
       </n-switch>
-      <n-text depth="3" style="font-size: 12px; min-width: 60px">
-        {{ findHits.length > 0 ? (activeHitIndex + 1) + ' / ' + findHits.length : (findQuery ? '无结果' : '') }}
+      <n-popover v-if="findHits.length > 0" v-model:show="hitJumpPopoverShow" trigger="click" placement="bottom">
+        <template #trigger>
+          <n-button size="tiny" quaternary style="font-size: 12px; min-width: 72px; padding: 0 6px" title="点击快速跳转指定命中或按行定位">
+            {{ activeHitIndex + 1 }} / {{ findHits.length }} ▾
+          </n-button>
+        </template>
+        <div style="display: flex; flex-direction: column; gap: 8px; width: 236px; font-size: 12px">
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="width: 52px; opacity: 0.75">按序号</span>
+            <n-input-number
+              v-model:value="hitJumpIndexInput"
+              :min="1"
+              :max="findHits.length"
+              :show-button="false"
+              size="tiny"
+              style="flex: 1"
+              @keydown.enter="handleHitJumpByIndex"
+            />
+            <n-button size="tiny" type="primary" secondary @click="handleHitJumpByIndex">跳至</n-button>
+          </div>
+          <div style="display: flex; align-items: center; gap: 6px">
+            <span style="width: 52px; opacity: 0.75">按行号</span>
+            <n-input-number
+              v-model:value="hitJumpLineInput"
+              :min="1"
+              :max="totalLines || 9999999"
+              :show-button="false"
+              size="tiny"
+              style="flex: 1"
+              @keydown.enter="handleHitJumpByLine"
+            />
+            <n-button size="tiny" secondary @click="handleHitJumpByLine">定位</n-button>
+          </div>
+          <div style="display: flex; gap: 6px; justify-content: space-between; padding-top: 2px; border-top: 1px solid rgba(128,128,128,0.16)">
+            <n-button size="tiny" quaternary @click="hitJumpPopoverShow = false; jumpToHitIndex(0)">首条</n-button>
+            <n-button size="tiny" quaternary type="info" @click="jumpToHitNearCurrentLine">当前附近</n-button>
+            <n-button size="tiny" quaternary @click="hitJumpPopoverShow = false; jumpToHitIndex(findHits.length - 1)">末条</n-button>
+          </div>
+        </div>
+      </n-popover>
+      <n-text v-else depth="3" style="font-size: 12px; min-width: 56px">
+        {{ findQuery ? '无结果' : '' }}
       </n-text>
       <n-button size="tiny" secondary :disabled="findHits.length === 0" @click="handleFindPrev">
         ↑ 上一个
@@ -1248,9 +2430,9 @@ component.template = `
 
     <!-- 主工作区：左侧大纲/同级目录/语义检索 + 右侧虚拟滚动正文 -->
     <div :style="{ display: 'flex', flexDirection: 'row', flex: 1, minHeight: 0, gap: '12px' }">
-      <!-- 桌面端左侧边栏 (目录大纲与同级文件与语义检索) -->
+      <!-- 桌面端左侧边栏 (目录大纲与同级文件与语义检索；沉浸模式下自动隐藏) -->
       <n-card
-        v-if="!sidebarCollapsed && !isMobile"
+        v-if="!sidebarCollapsed && !isMobile && !isZenMode"
         size="small"
         :style="{
           width: '300px',
@@ -1263,29 +2445,60 @@ component.template = `
       >
         <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
           <n-tab-pane name="toc" tab="大纲 (TOC)">
-            <div style="overflow-y: auto; height: calc(100dvh - 240px); padding-right: 4px">
+            <div v-if="findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px 6px; font-size: 11px">
+              <n-tag size="tiny" type="warning" :bordered="false">
+                {{ tocHitHeatmap.hitChapterCount }} 章命中 · {{ tocHitHeatmap.totalOccurrences }} 处{{ globalSearchTruncated ? '（前2万行）' : '' }}
+              </n-tag>
+              <n-button
+                size="tiny"
+                :type="tocFilterHitsOnly ? 'warning' : 'default'"
+                secondary
+                @click="tocFilterHitsOnly = !tocFilterHitsOnly"
+              >
+                {{ tocFilterHitsOnly ? '显示全部' : '仅命中章' }}
+              </n-button>
+            </div>
+            <div :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100dvh - 270px)' : 'calc(100dvh - 240px)', paddingRight: '4px' }">
               <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" style="margin-top: 30px" />
               <div v-else style="display: flex; flex-direction: column; gap: 4px">
                 <div
-                  v-for="(h, idx) in headings"
-                  :key="idx"
+                  v-for="item in visibleTocHeadings"
+                  :key="item.origIdx"
                   :style="{
                     padding: '4px 8px',
-                    paddingLeft: Math.min(28, (h.level - 1) * 12 + 6) + 'px',
+                    paddingLeft: Math.min(28, (item.heading.level - 1) * 12 + 6) + 'px',
                     borderRadius: '4px',
                     cursor: 'pointer',
                     fontSize: '12px',
-                    whiteSpace: 'nowrap',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    background: targetLine >= h.lineNumber ? 'rgba(24, 160, 88, 0.08)' : 'transparent',
-                    color: targetLine >= h.lineNumber ? '#18a058' : 'inherit'
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: '6px',
+                    background: item.origIdx === activeHeadingIndex
+                      ? 'rgba(24, 160, 88, 0.14)'
+                      : (item.hitStat ? 'rgba(240, 160, 32, 0.08)' : 'transparent'),
+                    borderLeft: item.hitStat && item.origIdx !== activeHeadingIndex ? '2px solid rgba(240, 160, 32, 0.7)' : '2px solid transparent',
+                    fontWeight: item.origIdx === activeHeadingIndex ? 600 : (item.hitStat ? 500 : 400),
+                    color: item.origIdx === activeHeadingIndex ? '#18a058' : 'inherit'
                   }"
-                  @click="handleTOCClick(h)"
-                  :title="h.title + ' (第 ' + h.lineNumber + ' 行)'"
+                  @click="handleTOCClick(item.heading)"
+                  :title="item.heading.title + ' (第 ' + item.heading.lineNumber + ' 行)'"
                 >
-                  <span style="opacity: 0.6; font-size: 11px; margin-right: 4px">L{{ h.lineNumber }}</span>
-                  <span>{{ h.title }}</span>
+                  <div style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                    <span style="opacity: 0.6; font-size: 11px; margin-right: 4px">L{{ item.heading.lineNumber }}</span>
+                    <span>{{ item.heading.title }}</span>
+                  </div>
+                  <n-tag
+                    v-if="item.hitStat"
+                    size="tiny"
+                    type="warning"
+                    :bordered="false"
+                    style="flex-shrink: 0; cursor: pointer"
+                    :title="'本章命中 ' + item.hitStat.hitOccurrences + ' 处（' + item.hitStat.hitLines + ' 行），点击跳至首条命中'"
+                    @click.stop="jumpToHitIndex(item.hitStat.firstHitIndex)"
+                  >
+                    {{ item.hitStat.hitOccurrences }}
+                  </n-tag>
                 </div>
               </div>
             </div>
@@ -1363,8 +2576,8 @@ component.template = `
         </n-tabs>
       </n-card>
 
-      <!-- 移动端抽屉 (Mobile Drawer) -->
-      <n-drawer v-model:show="mobileDrawerVisible" placement="right" width="85%">
+      <!-- 侧边目录与检索抽屉 (移动端 & 沉浸模式通用) -->
+      <n-drawer v-model:show="mobileDrawerVisible" placement="right" :width="isMobile ? '85%' : 360">
         <n-drawer-content title="文档目录与检索" closable>
           <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
             <n-tab-pane name="toc" tab="大纲 (TOC)">
@@ -1372,13 +2585,40 @@ component.template = `
                 <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" />
                 <div v-else style="display: flex; flex-direction: column; gap: 4px">
                   <div
-                    v-for="(h, idx) in headings"
-                    :key="idx"
-                    style="padding: 8px; border-radius: 4px; cursor: pointer; font-size: 13px"
-                    @click="handleTOCClick(h); mobileDrawerVisible = false"
+                    v-for="item in visibleTocHeadings"
+                    :key="item.origIdx"
+                    :style="{
+                      padding: '8px',
+                      paddingLeft: Math.min(28, (item.heading.level - 1) * 12 + 8) + 'px',
+                      borderRadius: '4px',
+                      cursor: 'pointer',
+                      fontSize: '13px',
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: '6px',
+                      background: item.origIdx === activeHeadingIndex
+                        ? 'rgba(24, 160, 88, 0.14)'
+                        : (item.hitStat ? 'rgba(240, 160, 32, 0.08)' : 'transparent'),
+                      fontWeight: item.origIdx === activeHeadingIndex ? 600 : (item.hitStat ? 500 : 400),
+                      color: item.origIdx === activeHeadingIndex ? '#18a058' : 'inherit'
+                    }"
+                    @click="handleTOCClick(item.heading); mobileDrawerVisible = false"
                   >
-                    <span style="opacity: 0.6; font-size: 12px; margin-right: 6px">L{{ h.lineNumber }}</span>
-                    <span>{{ h.title }}</span>
+                    <div style="min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                      <span style="opacity: 0.6; font-size: 12px; margin-right: 6px">L{{ item.heading.lineNumber }}</span>
+                      <span>{{ item.heading.title }}</span>
+                    </div>
+                    <n-tag
+                      v-if="item.hitStat"
+                      size="tiny"
+                      type="warning"
+                      :bordered="false"
+                      style="flex-shrink: 0"
+                      @click.stop="jumpToHitIndex(item.hitStat.firstHitIndex); mobileDrawerVisible = false"
+                    >
+                      {{ item.hitStat.hitOccurrences }}
+                    </n-tag>
                   </div>
                 </div>
               </div>
@@ -1455,45 +2695,106 @@ component.template = `
           style="height: 100%"
           content-style="height: 100%; display: flex; flex-direction: column; min-height: 0"
         >
-          <!-- 大文件流式窗口动态工具栏 -->
+          <!-- 大文件流式窗口动态工具栏（支持桌面端精简折叠单行；沉浸模式下隐藏；移动端单行紧凑展示） -->
           <div
-            v-if="isStreamingWindow"
-            style="background: rgba(32, 128, 240, 0.08); border-bottom: 1px solid rgba(32, 128, 240, 0.2); padding: 6px 14px; display: flex; align-items: center; justify-content: space-between; font-size: 12px; flex-shrink: 0;"
+            v-if="isStreamingWindow && (!isZenMode || zenHeaderHovered)"
+            :style="{
+              background: 'rgba(32, 128, 240, 0.08)',
+              borderBottom: '1px solid rgba(32, 128, 240, 0.2)',
+              padding: (isMobile || streamingBarCollapsed) ? '4px 12px' : '6px 14px',
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: '8px',
+              fontSize: '12px',
+              flexShrink: 0
+            }"
           >
-            <n-space align="center" :size="8">
-              <n-tag size="small" type="info" round>流式窗口</n-tag>
-              <n-text depth="2">
-                已载入第 <b>{{ windowStartLine }}</b> ~ <b>{{ windowEndLine }}</b> 行（共 {{ totalLines }} 行 / {{ formatBytes(fileSizeBytes) }}）
+            <template v-if="isMobile">
+              <n-text depth="2" style="font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+                流式 <b>{{ windowStartLine }}~{{ windowEndLine }}</b>/{{ totalLines }}行
               </n-text>
-              <n-tag v-if="lastLoadedHint" size="tiny" type="success" :bordered="false">
-                最近载入 {{ lastLoadedHint }}
-              </n-tag>
-              <n-tag v-if="isMarkdownFile" size="tiny" type="warning" :bordered="false">
-                源码模式 (已禁用全局富文本以防卡死)
-              </n-tag>
-            </n-space>
-            <n-space align="center" :size="8">
-              <n-text depth="3" style="font-size: 12px">自动续读</n-text>
-              <n-switch v-model:value="autoLoadEnabled" size="small" />
-              <n-button
-                size="tiny"
-                secondary
-                :disabled="windowStartLine <= 1 || loadingMore"
-                :loading="loadingMore && loadMoreDirection === 'prev'"
-                @click="handleLoadMore('prev')"
-              >
-                ↑ 向上扩充 500 行
-              </n-button>
-              <n-button
-                size="tiny"
-                secondary
-                :disabled="windowEndLine >= totalLines || loadingMore"
-                :loading="loadingMore && loadMoreDirection === 'next'"
-                @click="handleLoadMore('next')"
-              >
-                ↓ 向下扩充 500 行
-              </n-button>
-            </n-space>
+              <n-space align="center" :size="4" :wrap="false" style="flex-shrink: 0">
+                <n-switch v-model:value="autoLoadEnabled" size="small" title="自动续读" />
+                <n-button size="tiny" secondary :disabled="windowStartLine <= 1 || loadingMore" :loading="loadingMore && loadMoreDirection === 'prev'" @click="handleLoadMore('prev')">↑</n-button>
+                <n-button size="tiny" secondary :disabled="windowEndLine >= totalLines || loadingMore" :loading="loadingMore && loadMoreDirection === 'next'" @click="handleLoadMore('next')">↓</n-button>
+              </n-space>
+            </template>
+            <template v-else-if="streamingBarCollapsed">
+              <div style="display: flex; align-items: center; gap: 8px; min-width: 0">
+                <n-tag size="tiny" type="info" round>流式</n-tag>
+                <n-text depth="2" style="font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis">
+                  <b>{{ windowStartLine }}~{{ windowEndLine }}</b> / {{ totalLines }} 行 ({{ formatBytes(fileSizeBytes) }})
+                </n-text>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0">
+                <n-button
+                  size="tiny"
+                  secondary
+                  title="向上扩充 500 行"
+                  :disabled="windowStartLine <= 1 || loadingMore"
+                  :loading="loadingMore && loadMoreDirection === 'prev'"
+                  @click="handleLoadMore('prev')"
+                >↑</n-button>
+                <n-button
+                  size="tiny"
+                  secondary
+                  title="向下扩充 500 行"
+                  :disabled="windowEndLine >= totalLines || loadingMore"
+                  :loading="loadingMore && loadMoreDirection === 'next'"
+                  @click="handleLoadMore('next')"
+                >↓</n-button>
+                <n-button size="tiny" quaternary @click="toggleStreamingBar" title="展开流式窗口控制">
+                  展开 ▾
+                </n-button>
+              </div>
+            </template>
+            <template v-else>
+              <n-space align="center" :size="8">
+                <n-tag size="small" type="info" round>流式窗口</n-tag>
+                <n-text depth="2">
+                  已载入第 <b>{{ windowStartLine }}</b> ~ <b>{{ windowEndLine }}</b> 行（共 {{ totalLines }} 行 / {{ formatBytes(fileSizeBytes) }}）
+                </n-text>
+                <n-tag v-if="lastLoadedHint" size="tiny" type="success" :bordered="false">
+                  最近载入 {{ lastLoadedHint }}
+                </n-tag>
+                <n-tag v-if="isMarkdownFile && viewerMode === 'markdown'" size="tiny" type="info" :bordered="false">
+                  窗口局部富文本渲染
+                </n-tag>
+              </n-space>
+              <n-space align="center" :size="8">
+                <n-text depth="3" style="font-size: 12px">窗口上限</n-text>
+                <n-radio-group v-model:value="windowMaxLines" size="tiny">
+                  <n-radio-button :value="1000" label="1k" />
+                  <n-radio-button :value="2000" label="2k" />
+                  <n-radio-button :value="4000" label="4k" />
+                  <n-radio-button :value="8000" label="8k" />
+                </n-radio-group>
+                <n-text depth="3" style="font-size: 12px">自动续读</n-text>
+                <n-switch v-model:value="autoLoadEnabled" size="small" />
+                <n-button
+                  size="tiny"
+                  secondary
+                  :disabled="windowStartLine <= 1 || loadingMore"
+                  :loading="loadingMore && loadMoreDirection === 'prev'"
+                  @click="handleLoadMore('prev')"
+                >
+                  ↑ 向上扩充 500 行
+                </n-button>
+                <n-button
+                  size="tiny"
+                  secondary
+                  :disabled="windowEndLine >= totalLines || loadingMore"
+                  :loading="loadingMore && loadMoreDirection === 'next'"
+                  @click="handleLoadMore('next')"
+                >
+                  ↓ 向下扩充 500 行
+                </n-button>
+                <n-button size="tiny" quaternary @click="toggleStreamingBar" title="折叠为精简单行">
+                  收起 ▴
+                </n-button>
+              </n-space>
+            </template>
           </div>
 
           <!-- 空状态 -->
@@ -1501,14 +2802,204 @@ component.template = `
             <n-empty description="请从文本搜索或文件源管理选择文件阅读" />
           </div>
 
-          <!-- 代码与纯文本统一基线模式 (基于 NVirtualList 虚拟滚动，极速无卡顿，主题自适应) -->
+          <!-- 仿真整屏翻页模式（CSS Multi-column 自适应排页，支持点击左右热区/键盘/流式跨块翻页） -->
+          <div
+            v-else-if="paginationMode === 'paged' && viewerMode !== 'binary'"
+            ref="pagedOuterRef"
+            @click="handlePagedClick"
+            @mouseover="handleMarkdownEntityMouseOver"
+            @mouseout="handleMarkdownEntityMouseOut"
+            @touchstart.passive="handlePagedTouchStart"
+            @touchmove="handlePagedTouchMove"
+            @touchend="handlePagedTouchEnd"
+            @mousedown="handlePagedMouseDown"
+            @mousemove="handlePagedMouseMove"
+            @mouseup="handlePagedMouseUp"
+            @wheel="handlePagedWheel"
+            :style="{
+              flex: '1 1 auto',
+              minHeight: 0,
+              width: '100%',
+              display: 'flex',
+              flexDirection: 'column',
+              background: readingThemeStyle.background,
+              color: readingThemeStyle.color,
+              fontFamily: readingFontFamily,
+              userSelect: 'text',
+              cursor: 'pointer'
+            }"
+          >
+            <div
+              ref="pagedViewportRef"
+              :style="{
+                flex: '1 1 auto',
+                minHeight: 0,
+                width: pagedPageWidth + 'px',
+                maxWidth: '100%',
+                margin: '0 auto',
+                paddingTop: isMobile ? '12px' : '20px',
+                paddingBottom: '8px',
+                overflow: 'hidden',
+                boxSizing: 'border-box'
+              }"
+            >
+              <div
+                ref="pagedInnerRef"
+                :class="viewerMode === 'markdown' ? 'markdown-preview-content' : ''"
+                :style="{
+                  position: 'relative',
+                  height: '100%',
+                  columnWidth: pagedPageWidth + 'px',
+                  columnGap: pagedGap + 'px',
+                  columnFill: 'auto',
+                  fontSize: readerFontSize + 'px',
+                  lineHeight: String(readerLineHeight),
+                  wordBreak: 'break-word'
+                }"
+              >
+                <div v-if="viewerMode === 'markdown'" v-html="displayMarkdownHtml || renderedHtml"></div>
+                <div v-else style="font-family: inherit">
+                  <div
+                    v-for="item in fileLines"
+                    :key="item.line"
+                    v-memo="[item.line === selectedLine, item.text, nerEnabled, knownEntities.length, highlightQuery, isRegexHighlight]"
+                    :data-line="item.line"
+                    :style="{
+                      whiteSpace: 'pre-wrap',
+                      marginBottom: '4px',
+                      borderRadius: '4px',
+                      paddingLeft: item.line === selectedLine ? '10px' : '0px',
+                      background: item.line === selectedLine ? 'rgba(24, 160, 88, 0.14)' : 'transparent',
+                      borderLeft: item.line === selectedLine ? '3px solid #18a058' : 'none'
+                    }"
+                  >
+                    <template v-if="!item.text || (!(nerEnabled && knownEntities.length > 0) && !highlightQuery)">{{ item.text || '\u00A0' }}</template>
+                    <template v-else v-for="(seg, sIdx) in getLineSegments(item.text)" :key="sIdx">
+                      <mark
+                        v-if="seg.isKeyword"
+                        style="background: rgba(250, 173, 20, 0.38); color: inherit; border-radius: 2px; padding: 0 1px"
+                      >{{ seg.text }}</mark>
+                      <n-popover v-else-if="seg.entity" trigger="hover" placement="top" @update:show="(v) => v && ensureEntityHoverDetails(seg.entity)">
+                        <template #trigger>
+                          <span
+                            :style="{
+                              borderBottom: '2px dashed ' + (seg.entity.meta?.color || '#18a058'),
+                              background: seg.entity.meta?.bg || 'rgba(24, 160, 88, 0.08)',
+                              borderRadius: '2px',
+                              padding: '0 2px',
+                              cursor: 'pointer'
+                            }"
+                          >{{ seg.text }}</span>
+                        </template>
+                        <div style="font-size: 12px; width: 276px; max-width: 82vw; line-height: 1.5">
+                          <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px">
+                            <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+                              <n-tag size="tiny" :type="seg.entity.meta?.tagType || 'success'" :bordered="false">{{ seg.entity.meta?.label || seg.entity.type || '实体' }}</n-tag>
+                              <b style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ seg.entity.name }}</b>
+                            </div>
+                            <n-tag size="tiny" :bordered="false" type="default">
+                              {{ (entityHoverDetails[seg.entity.name]?.windowHits || seg.entity.frequency || 1) }} 次
+                            </n-tag>
+                          </div>
+                          <div style="opacity: 0.78; font-size: 11.5px; margin-bottom: 6px">
+                            {{ seg.entity.description }}
+                            <template v-if="entityHoverDetails[seg.entity.name]?.docCount > 0 || entityHoverDetails[seg.entity.name]?.chapterCount > 0">
+                              · 关联 {{ entityHoverDetails[seg.entity.name].docCount }} 篇文档 / {{ entityHoverDetails[seg.entity.name].chapterCount }} 章节
+                            </template>
+                          </div>
+                          <div v-if="entityHoverDetails[seg.entity.name]?.loading" style="font-size: 11px; opacity: 0.6; margin-bottom: 8px">正在加载图谱关联…</div>
+                          <div v-else-if="entityHoverDetails[seg.entity.name]?.relatedEntities?.length" style="margin-bottom: 8px">
+                            <div style="font-size: 11px; opacity: 0.6; margin-bottom: 4px">图谱关联实体（点击定位）：</div>
+                            <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                              <n-tag
+                                v-for="rel in entityHoverDetails[seg.entity.name].relatedEntities"
+                                :key="rel.name"
+                                size="tiny"
+                                :type="rel.tagType"
+                                :bordered="false"
+                                style="cursor: pointer"
+                                @click.stop="searchEntityInDocument(rel.name)"
+                              >{{ rel.name }}</n-tag>
+                            </div>
+                          </div>
+                          <div style="display: flex; gap: 6px">
+                            <n-button size="tiny" secondary @click="searchEntityInDocument(seg.entity.name)">文内定位</n-button>
+                            <n-button size="tiny" type="primary" secondary @click="openEntityInGraph(seg.entity.name)">图谱查看</n-button>
+                          </div>
+                        </div>
+                      </n-popover>
+                      <span v-else>{{ seg.text }}</span>
+                    </template>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div
+              @click.stop
+              :style="{
+                flexShrink: 0,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                width: pagedPageWidth + 'px',
+                maxWidth: '100%',
+                margin: '0 auto',
+                padding: isMobile ? '6px 10px 10px' : '8px 4px 12px',
+                fontSize: '12px',
+                opacity: 0.78,
+                cursor: 'default'
+              }"
+            >
+              <n-button size="tiny" secondary :disabled="(currentPageIndex <= 0 && (!isStreamingWindow || windowStartLine <= 1)) || loadingMore" @click="turnPage(-1)">
+                ‹ 上一页
+              </n-button>
+              <n-popover v-model:show="pageJumpPopoverShow" trigger="click" placement="top">
+                <template #trigger>
+                  <span style="cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px" title="点击跳转指定页">
+                    第 {{ currentPageIndex + 1 }} / {{ totalWindowPages }} 页 · {{ readingProgressPercent }}%
+                  </span>
+                </template>
+                <div style="display: flex; flex-direction: column; gap: 6px; padding: 2px">
+                  <div style="display: flex; align-items: center; gap: 6px">
+                    <span style="font-size: 12px">跳至</span>
+                    <n-input-number
+                      v-model:value="pageJumpInput"
+                      :min="1"
+                      :max="totalWindowPages || 1"
+                      :show-button="false"
+                      size="tiny"
+                      style="width: 64px"
+                      @keydown.enter="handlePageJumpSubmit"
+                    />
+                    <span style="font-size: 12px">/ {{ totalWindowPages }} 页</span>
+                    <n-button size="tiny" type="primary" secondary @click="handlePageJumpSubmit">前往</n-button>
+                  </div>
+                  <div style="display: flex; justify-content: space-between; gap: 6px; border-top: 1px solid rgba(128,128,128,0.16); padding-top: 4px">
+                    <n-button size="tiny" quaternary @click="jumpToFirstPage">⇤ 首页</n-button>
+                    <n-button size="tiny" quaternary @click="jumpToLastPage">尾页 ⇥</n-button>
+                  </div>
+                </div>
+              </n-popover>
+              <div style="display: flex; align-items: center; gap: 6px">
+                <n-button v-if="isZenMode" size="tiny" secondary @click="zenPillExpanded = !zenPillExpanded" title="沉浸工具栏">
+                  ⚙
+                </n-button>
+                <n-button size="tiny" secondary :disabled="(currentPageIndex >= totalWindowPages - 1 && (!isStreamingWindow || windowEndLine >= totalLines)) || loadingMore" :loading="loadingMore" @click="turnPage(1)">
+                  下一页 ›
+                </n-button>
+              </div>
+            </div>
+          </div>
+
+          <!-- 代码与纯文本统一基线模式 (基于 NVirtualList 虚拟滚动，支持版心居中、纸张主题、空行压缩与行号隐藏) -->
           <div
             v-else-if="viewerMode === 'code' || viewerMode === 'text'"
+            @click="isZenMode && zenPillExpanded && (zenPillExpanded = false)"
             style="flex: 1 1 auto; min-height: 0; width: 100%; overflow: hidden"
             :style="{
-              background: themeVars.cardColor,
-              color: themeVars.textColorBase,
-              fontFamily: viewerMode === 'code' ? 'Cascadia Code, Consolas, Monaco, monospace' : 'inherit'
+              background: readingThemeStyle.background,
+              color: readingThemeStyle.color,
+              fontFamily: readingFontFamily
             }"
           >
             <div v-if="fileLines.length === 0 && !loading && !errorMessage" style="display: flex; align-items: center; justify-content: center; height: 100%">
@@ -1527,20 +3018,22 @@ component.template = `
               <template #default="{ item }">
                 <div
                   :id="'line-' + item.line"
-                  :style="[lineRowBaseStyle, {
-                    minHeight: '26px',
+                  @click="selectReaderLine(item.line)"
+                  :style="[lineRowBaseStyle, readingWidthStyle, {
+                    minHeight: (item.text && item.text.trim()) ? '26px' : '10px',
                     height: 'auto',
-                    lineHeight: viewerMode === 'text' ? '1.8' : '1.6',
+                    lineHeight: String(readerLineHeight),
                     fontSize: readerFontSize + 'px',
                     background: item.line === targetLine && isLinePulsing
                       ? 'rgba(255, 220, 40, 0.35)'
-                      : (item.line === targetLine ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
-                    borderLeft: item.line === targetLine ? '3px solid #f0a020' : '3px solid transparent',
+                      : (item.line === selectedLine ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
+                    borderLeft: item.line === selectedLine ? '3px solid #f0a020' : '3px solid transparent',
                     transition: 'background 0.3s ease'
                   }]"
                 >
-                  <!-- 行号装订线 -->
+                  <!-- 行号装订线（支持隐藏） -->
                   <div
+                    v-if="showLineNumbers"
                     :style="[lineGutterBaseStyle, {
                       width: '56px',
                       textAlign: 'right',
@@ -1548,7 +3041,7 @@ component.template = `
                       color: themeVars.textColor3,
                       userSelect: 'none',
                       fontSize: '12px',
-                      background: 'rgba(128, 128, 128, 0.08)',
+                      background: readingThemeStyle.gutterBg,
                       alignSelf: 'stretch'
                     }]"
                   >
@@ -1558,8 +3051,8 @@ component.template = `
                   <!-- 行代码/文本内容（支持安全高亮片段与实体标注） -->
                   <div
                     :style="[lineTextStyle, {
-                      padding: '2px 14px',
-                      color: themeVars.textColorBase
+                      padding: showLineNumbers ? '2px 14px' : '2px 24px',
+                      color: readingThemeStyle.color
                     }]"
                   >
                     <template v-for="(seg, sIdx) in getLineSegments(item.text)" :key="sIdx">
@@ -1569,7 +3062,7 @@ component.template = `
                         style="background: rgba(250, 173, 20, 0.38); color: inherit; border-radius: 2px; padding: 0 1px"
                       >{{ seg.text }}</mark>
                       <!-- 实体标注识别 (按人名/地名/机构/术语着色 + 快捷联动卡片) -->
-                      <n-popover v-else-if="seg.entity" trigger="hover" placement="top">
+                      <n-popover v-else-if="seg.entity" trigger="hover" placement="top" @update:show="(v) => v && ensureEntityHoverDetails(seg.entity)">
                         <template #trigger>
                           <span
                             :style="{
@@ -1581,14 +3074,39 @@ component.template = `
                             }"
                           >{{ seg.text }}</span>
                         </template>
-                        <div style="font-size: 12px; max-width: 240px">
-                          <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px">
-                            <n-tag size="tiny" :type="seg.entity.meta?.tagType || 'success'">{{ seg.entity.meta?.label || seg.entity.type || '实体' }}</n-tag>
-                            <b>{{ seg.entity.name }}</b>
+                        <div style="font-size: 12px; width: 276px; max-width: 82vw; line-height: 1.5">
+                          <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px">
+                            <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+                              <n-tag size="tiny" :type="seg.entity.meta?.tagType || 'success'" :bordered="false">{{ seg.entity.meta?.label || seg.entity.type || '实体' }}</n-tag>
+                              <b style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">{{ seg.entity.name }}</b>
+                            </div>
+                            <n-tag size="tiny" :bordered="false" type="default">
+                              {{ (entityHoverDetails[seg.entity.name]?.windowHits || seg.entity.frequency || 1) }} 次
+                            </n-tag>
                           </div>
-                          <div style="opacity: 0.8; margin-bottom: 8px">{{ seg.entity.description }}</div>
+                          <div style="opacity: 0.78; font-size: 11.5px; margin-bottom: 6px">
+                            {{ seg.entity.description }}
+                            <template v-if="entityHoverDetails[seg.entity.name]?.docCount > 0 || entityHoverDetails[seg.entity.name]?.chapterCount > 0">
+                              · 关联 {{ entityHoverDetails[seg.entity.name].docCount }} 篇文档 / {{ entityHoverDetails[seg.entity.name].chapterCount }} 章节
+                            </template>
+                          </div>
+                          <div v-if="entityHoverDetails[seg.entity.name]?.loading" style="font-size: 11px; opacity: 0.6; margin-bottom: 8px">正在加载图谱关联…</div>
+                          <div v-else-if="entityHoverDetails[seg.entity.name]?.relatedEntities?.length" style="margin-bottom: 8px">
+                            <div style="font-size: 11px; opacity: 0.6; margin-bottom: 4px">图谱关联实体（点击定位）：</div>
+                            <div style="display: flex; flex-wrap: wrap; gap: 4px">
+                              <n-tag
+                                v-for="rel in entityHoverDetails[seg.entity.name].relatedEntities"
+                                :key="rel.name"
+                                size="tiny"
+                                :type="rel.tagType"
+                                :bordered="false"
+                                style="cursor: pointer"
+                                @click.stop="searchEntityInDocument(rel.name)"
+                              >{{ rel.name }}</n-tag>
+                            </div>
+                          </div>
                           <div style="display: flex; gap: 6px">
-                            <n-button size="tiny" secondary @click="searchEntityInDocument(seg.entity.name)">页内定位</n-button>
+                            <n-button size="tiny" secondary @click="searchEntityInDocument(seg.entity.name)">文内定位</n-button>
                             <n-button size="tiny" type="primary" secondary @click="openEntityInGraph(seg.entity.name)">图谱查看</n-button>
                           </div>
                         </div>
@@ -1606,17 +3124,29 @@ component.template = `
           <div
             v-else-if="viewerMode === 'markdown'"
             ref="markdownContainerRef"
+            @click="handleMarkdownClick"
+            @mouseover="handleMarkdownEntityMouseOver"
+            @mouseout="handleMarkdownEntityMouseOut"
             :style="{
               flex: '1 1 auto',
               minHeight: 0,
               overflowY: 'auto',
               padding: '24px 36px',
-              background: themeVars.cardColor,
-              color: themeVars.textColorBase,
-              lineHeight: 1.7
+              background: readingThemeStyle.background,
+              color: readingThemeStyle.color,
+              fontFamily: readingFontFamily,
+              lineHeight: String(readerLineHeight)
             }"
           >
-            <div v-html="renderedHtml" class="markdown-preview-content"></div>
+            <div v-html="displayMarkdownHtml || renderedHtml" class="markdown-preview-content" :style="readingWidthStyle"></div>
+            <div v-if="isStreamingWindow" :style="[readingWidthStyle, { display: 'flex', justifyContent: 'space-between', padding: '16px 0 48px', gap: '12px' }]">
+              <n-button size="small" secondary :disabled="windowStartLine <= 1 || loadingMore" :loading="loadingMore && loadMoreDirection === 'prev'" @click="handleLoadMore('prev')">
+                ↑ 向上加载 500 行
+              </n-button>
+              <n-button size="small" type="primary" secondary :disabled="windowEndLine >= totalLines || loadingMore" :loading="loadingMore && loadMoreDirection === 'next'" @click="handleLoadMore('next')">
+                ↓ 向下加载 500 行
+              </n-button>
+            </div>
           </div>
 
           <!-- 二进制文件显式提示模式 -->
@@ -1643,17 +3173,208 @@ component.template = `
             </n-button>
           </div>
         </n-spin>
+
+        <!-- 底部极细阅读进度条 -->
+        <div
+          v-if="totalLines > 0"
+          style="height: 3px; width: 100%; background: rgba(128, 128, 128, 0.14); flex-shrink: 0; position: relative"
+          :title="'阅读进度: ' + readingProgressPercent + '% (' + targetLine + '/' + totalLines + ' 行)'"
+        >
+          <div
+            :style="{
+              height: '100%',
+              width: readingProgressPercent + '%',
+              background: '#18a058',
+              transition: 'width 0.25s ease'
+            }"
+          ></div>
+        </div>
       </n-card>
     </div>
 
-    <!-- 沉浸模式右下角浮动退出胶囊（方便单手/移动端退出） -->
+    <!-- 沉浸模式右下角浮动控制微胶囊（默认折叠为极简进度球，点击展开全部工具） -->
     <div
-      v-if="isZenMode"
-      style="position: fixed; right: 20px; bottom: 20px; z-index: 2010; display: flex; gap: 8px"
+      v-if="isZenMode && (paginationMode !== 'paged' || zenPillExpanded)"
+      @mouseenter="zenPillHovered = true"
+      @mouseleave="zenPillHovered = false"
+      :style="{
+        position: 'fixed',
+        right: '14px',
+        bottom: paginationMode === 'paged' ? '54px' : '16px',
+        zIndex: 2010,
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'center',
+        gap: '6px',
+        maxWidth: 'calc(100vw - 28px)',
+        background: zenPillExpanded ? 'rgba(28, 28, 34, 0.96)' : 'rgba(24, 24, 28, 0.86)',
+        border: zenPillExpanded ? '1px solid rgba(255, 255, 255, 0.14)' : '1px solid transparent',
+        padding: zenPillExpanded ? '6px 10px' : '3px 10px',
+        borderRadius: zenPillExpanded ? '12px' : '999px',
+        boxShadow: '0 6px 20px rgba(0,0,0,0.38)',
+        opacity: (zenPillExpanded || zenPillHovered) ? 1 : 0.45,
+        transition: 'opacity 0.25s ease, padding 0.2s ease',
+        cursor: 'pointer'
+      }"
     >
-      <n-button size="small" type="warning" round strong @click="toggleZenMode" style="box-shadow: 0 4px 14px rgba(0,0,0,0.25)">
-        退出沉浸 (ESC)
-      </n-button>
+      <!-- 折叠态：极简进度微胶囊 -->
+      <div
+        v-if="!zenPillExpanded"
+        @click.stop="zenPillExpanded = true"
+        style="display: flex; align-items: center; gap: 6px; color: #f0f0f0; font-size: 12px; line-height: 22px; user-select: none"
+        title="点击展开阅读工具栏"
+      >
+        <span v-if="totalLines > 0">{{ readingProgressPercent }}%</span>
+        <span style="opacity: 0.75">⚙</span>
+      </div>
+
+      <!-- 展开态：高对比度紧凑工具栏 -->
+      <template v-else>
+        <n-popover trigger="click" placement="top-end">
+          <template #trigger>
+            <n-button size="tiny" secondary round>
+              排版
+            </n-button>
+          </template>
+          <div style="width: 260px; display: flex; flex-direction: column; gap: 10px; font-size: 12px; padding: 4px">
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>翻页方式</span>
+              <n-radio-group v-model:value="paginationMode" size="tiny">
+                <n-radio-button value="scroll" label="滚动" />
+                <n-radio-button value="paged" label="翻页" />
+              </n-radio-group>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>显示行号</span>
+              <n-switch v-model:value="showLineNumbers" size="small" />
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>字号 ({{ readerFontSize }}px)</span>
+              <n-space :size="4">
+                <n-button size="tiny" secondary @click="adjustFontSize(-1)" :disabled="readerFontSize <= 12">A-</n-button>
+                <n-button size="tiny" secondary @click="adjustFontSize(1)" :disabled="readerFontSize >= 24">A+</n-button>
+              </n-space>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>行距</span>
+              <n-radio-group v-model:value="readerLineHeight" size="tiny">
+                <n-radio-button :value="1.5" label="1.5" />
+                <n-radio-button :value="1.8" label="1.8" />
+                <n-radio-button :value="2.1" label="2.1" />
+              </n-radio-group>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>版心宽度</span>
+              <n-radio-group v-model:value="readingWidth" size="tiny">
+                <n-radio-button value="narrow" label="680" />
+                <n-radio-button value="medium" label="840" />
+                <n-radio-button value="full" label="铺满" />
+              </n-radio-group>
+            </div>
+            <div style="display: flex; justify-content: space-between; align-items: center">
+              <span>字体</span>
+              <n-radio-group v-model:value="readingFont" size="tiny">
+                <n-radio-button value="auto" label="默认" />
+                <n-radio-button value="serif" label="宋体" />
+                <n-radio-button value="sans" label="黑体" />
+              </n-radio-group>
+            </div>
+            <div>
+              <div style="margin-bottom: 4px">纸张主题</div>
+              <n-radio-group v-model:value="readingTheme" size="tiny">
+                <n-radio-button value="auto" label="默认" />
+                <n-radio-button value="sepia" label="羊皮纸" />
+                <n-radio-button value="green" label="护眼绿" />
+                <n-radio-button value="night" label="暗夜" />
+              </n-radio-group>
+            </div>
+          </div>
+        </n-popover>
+        <n-button size="tiny" secondary round @click="mobileDrawerVisible = true">
+          目录
+        </n-button>
+        <n-button size="tiny" secondary round @click="zenHeaderHovered = !zenHeaderHovered">
+          {{ zenHeaderHovered ? '隐藏顶栏' : '顶栏' }}
+        </n-button>
+        <n-button size="tiny" secondary round @click="toggleFindWidget">
+          搜索
+        </n-button>
+        <n-button size="tiny" type="warning" round strong @click="toggleZenMode">
+          退出
+        </n-button>
+        <n-button size="tiny" quaternary circle @click.stop="zenPillExpanded = false" title="收起">
+          ×
+        </n-button>
+      </template>
+    </div>
+
+    <!-- Markdown 模式实体悬浮富文本卡片 -->
+    <div
+      v-if="hoveredEntityCard?.visible && hoveredEntityCard?.entity"
+      class="reader-entity-hover-card"
+      @mouseenter="cancelEntityHoverClose"
+      @mouseleave="scheduleEntityHoverClose"
+      :style="{
+        position: 'fixed',
+        left: hoveredEntityCard.x + 'px',
+        top: hoveredEntityCard.y + 'px',
+        transform: hoveredEntityCard.placeAbove ? 'translateY(-100%)' : 'none',
+        zIndex: 3200,
+        width: '296px',
+        maxWidth: 'calc(100vw - 24px)',
+        padding: '10px 12px',
+        borderRadius: '10px',
+        background: themeVars.popoverColor || '#1e1e22',
+        color: themeVars.textColor1 || '#eee',
+        border: '1px solid ' + (themeVars.borderColor || 'rgba(255,255,255,0.12)'),
+        boxShadow: '0 8px 28px rgba(0, 0, 0, 0.36)',
+        fontSize: '12px',
+        lineHeight: '1.5',
+        backdropFilter: 'blur(12px)'
+      }"
+    >
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 6px">
+        <div style="display: flex; align-items: center; gap: 6px; min-width: 0">
+          <n-tag size="tiny" :type="hoveredEntityCard.entity.meta?.tagType || 'success'" :bordered="false">
+            {{ hoveredEntityCard.entity.meta?.label || hoveredEntityCard.entity.type || '实体' }}
+          </n-tag>
+          <b style="font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+            {{ hoveredEntityCard.entity.name }}
+          </b>
+        </div>
+        <n-tag size="tiny" :bordered="false" type="default">
+          {{ (entityHoverDetails[hoveredEntityCard.entity.name]?.windowHits || hoveredEntityCard.entity.frequency || 1) }} 次
+        </n-tag>
+      </div>
+      <div style="opacity: 0.78; font-size: 11.5px; margin-bottom: 6px">
+        {{ hoveredEntityCard.entity.description }}
+        <template v-if="entityHoverDetails[hoveredEntityCard.entity.name]?.docCount > 0 || entityHoverDetails[hoveredEntityCard.entity.name]?.chapterCount > 0">
+          · 关联 {{ entityHoverDetails[hoveredEntityCard.entity.name].docCount }} 篇文档 / {{ entityHoverDetails[hoveredEntityCard.entity.name].chapterCount }} 章节
+        </template>
+      </div>
+      <div v-if="entityHoverDetails[hoveredEntityCard.entity.name]?.loading" style="font-size: 11px; opacity: 0.6; margin-bottom: 8px">
+        正在加载图谱关联…
+      </div>
+      <div v-else-if="entityHoverDetails[hoveredEntityCard.entity.name]?.relatedEntities?.length" style="margin-bottom: 8px">
+        <div style="font-size: 11px; opacity: 0.6; margin-bottom: 4px">图谱关联实体（点击定位）：</div>
+        <div style="display: flex; flex-wrap: wrap; gap: 4px">
+          <n-tag
+            v-for="rel in entityHoverDetails[hoveredEntityCard.entity.name].relatedEntities"
+            :key="rel.name"
+            size="tiny"
+            :type="rel.tagType"
+            :bordered="false"
+            style="cursor: pointer"
+            @click.stop="searchEntityInDocument(rel.name)"
+          >{{ rel.name }}</n-tag>
+        </div>
+      </div>
+      <div style="display: flex; gap: 6px; justify-content: flex-end; flex-wrap: wrap;">
+        <n-button size="tiny" type="error" secondary @click="blockHoveredEntityAsStopword(hoveredEntityCard.entity.name)">屏蔽此词</n-button>
+        <n-button size="tiny" quaternary @click="openNerCuration">治理规则</n-button>
+        <n-button size="tiny" secondary @click="searchEntityInDocument(hoveredEntityCard.entity.name)">文内定位</n-button>
+        <n-button size="tiny" type="primary" secondary @click="openEntityInGraph(hoveredEntityCard.entity.name)">图谱查看</n-button>
+      </div>
     </div>
   </div>
 `;

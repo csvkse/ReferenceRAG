@@ -5,6 +5,7 @@ import {
     NText, NEmpty, NTag, NDataTable, NModal, NPopconfirm, useMessage, useDialog
 } from 'naive-ui';
 import { fileSystemApi } from '/app/api/index.js';
+import { useBreakpoints } from '/core/responsive.js';
 
 export default _defineComponent({
     name: 'SourceFileManagerDrawer',
@@ -17,6 +18,7 @@ export default _defineComponent({
         const router = useRouter();
         const message = useMessage();
         const dialog = useDialog();
+        const { isMobile } = useBreakpoints();
 
         const currentPath = ref('');
         const rootPath = computed(() => props.source?.path?.replace(/\\/g, '/').replace(/\/$/, '') || '');
@@ -518,17 +520,21 @@ export default _defineComponent({
             openEditorFromSearch,
             openReaderFromSearch,
             goToFullSearch,
-            handleOpenOutline
+            handleOpenOutline,
+            isMobile,
+            formatBytes,
+            handleOpenInReader,
+            handleDownloadFile
         };
     },
     template: `
-    <n-drawer :show="show" @update:show="$emit('update:show', $event)" width="920" placement="right">
-      <n-drawer-content :title="'📁 知识源文件管理: ' + sourceName" closable>
+    <n-drawer :show="show" @update:show="$emit('update:show', $event)" :placement="isMobile ? 'bottom' : 'right'" :width="isMobile ? '100%' : 920" :height="isMobile ? '90dvh' : '100%'">
+      <n-drawer-content :title="'📁 知识源文件管理: ' + sourceName" closable :body-content-style="isMobile ? 'padding: 12px' : undefined">
         <template #header>
-          <div style="display: flex; align-items: center; justify-content: space-between; width: 100%;">
-            <n-space align="center">
-              <span style="font-weight: 600; font-size: 16px;">📁 源文件管理: {{ sourceName }}</span>
-              <n-tag type="info" size="small">{{ rootPath }}</n-tag>
+          <div style="display: flex; align-items: center; justify-content: space-between; width: 100%; min-width: 0;">
+            <n-space align="center" :size="6" style="flex-wrap: wrap; min-width: 0;">
+              <span style="font-weight: 600; font-size: 15px;">📁 源文件管理: {{ sourceName }}</span>
+              <n-tag type="info" size="small" style="max-width: 100%; overflow: hidden; text-overflow: ellipsis;">{{ rootPath }}</n-tag>
             </n-space>
           </div>
         </template>
@@ -536,37 +542,39 @@ export default _defineComponent({
         <!-- 工具栏 -->
         <n-space vertical :size="10" style="margin-bottom: 12px;">
           <!-- 顶部搜索工具栏 (Agent 级文件搜索) -->
-          <div style="display: flex; align-items: center; gap: 8px; background: rgba(128, 128, 128, 0.05); padding: 8px 12px; border-radius: 6px;">
+          <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 8px; background: rgba(128, 128, 128, 0.05); padding: 8px 12px; border-radius: 6px;">
             <n-input
               v-model:value="searchQuery"
               size="small"
               placeholder="搜索文件文本或正则 (如: TODO:.*, class Controller)..."
-              style="flex: 1;"
+              style="flex: 1 1 200px; min-width: 180px;"
               clearable
               @keydown.enter="handleSearch"
             />
-            <n-button
-              size="small"
-              :type="searchIsRegex ? 'primary' : 'default'"
-              :secondary="!searchIsRegex"
-              @click="searchIsRegex = !searchIsRegex"
-            >
-              .* 正则
-            </n-button>
-            <n-button
-              size="small"
-              :type="searchCaseSensitive ? 'primary' : 'default'"
-              :secondary="!searchCaseSensitive"
-              @click="searchCaseSensitive = !searchCaseSensitive"
-            >
-              Aa 大小写
-            </n-button>
-            <n-button size="small" type="primary" :loading="searchLoading" @click="handleSearch">
-              🔍 搜索
-            </n-button>
-            <n-button size="small" secondary @click="goToFullSearch">
-              全屏搜索
-            </n-button>
+            <div style="display: flex; align-items: center; flex-wrap: wrap; gap: 6px;">
+              <n-button
+                size="small"
+                :type="searchIsRegex ? 'primary' : 'default'"
+                :secondary="!searchIsRegex"
+                @click="searchIsRegex = !searchIsRegex"
+              >
+                .* 正则
+              </n-button>
+              <n-button
+                size="small"
+                :type="searchCaseSensitive ? 'primary' : 'default'"
+                :secondary="!searchCaseSensitive"
+                @click="searchCaseSensitive = !searchCaseSensitive"
+              >
+                Aa 大小写
+              </n-button>
+              <n-button size="small" type="primary" :loading="searchLoading" @click="handleSearch">
+                🔍 搜索
+              </n-button>
+              <n-button size="small" secondary @click="goToFullSearch">
+                全屏搜索
+              </n-button>
+            </div>
           </div>
 
           <n-space justify="space-between" align="center">
@@ -619,9 +627,42 @@ export default _defineComponent({
           {{ error }}
         </n-alert>
 
-        <!-- 文件表格 -->
+        <!-- 文件列表（移动端卡片化，桌面端表格） -->
         <n-spin :show="loading">
+          <div v-if="isMobile" style="display: flex; flex-direction: column; gap: 8px;">
+            <n-empty v-if="!entries.length && !loading" description="该目录下暂无文件或子目录" />
+            <div
+              v-for="row in entries"
+              :key="row.path"
+              style="border: 1px solid rgba(128,128,128,0.22); border-radius: 8px; padding: 10px 12px; background: rgba(128,128,128,0.03);"
+            >
+              <div
+                style="display: flex; align-items: center; justify-content: space-between; gap: 8px; cursor: pointer;"
+                @click="row.isDirectory ? navigateTo(row.path) : handleOpenInReader(row)"
+              >
+                <div style="display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1;">
+                  <span style="font-size: 16px; flex-shrink: 0;">{{ row.isDirectory ? '📁' : '📄' }}</span>
+                  <span :style="{ color: row.isDirectory ? '#18a058' : 'inherit', fontWeight: 500, wordBreak: 'break-all' }">{{ row.name }}</span>
+                </div>
+                <n-text depth="3" style="font-size: 12px; flex-shrink: 0;">{{ row.isDirectory ? '目录' : formatBytes(row.size) }}</n-text>
+              </div>
+              <div style="display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px;">
+                <n-button v-if="!row.isDirectory" size="tiny" type="success" secondary @click="handleOpenInReader(row)">在线阅读</n-button>
+                <n-button v-if="!row.isDirectory" size="tiny" type="primary" secondary @click="handleOpenEditor(row)">查看/编辑</n-button>
+                <n-button v-if="!row.isDirectory && row.name.toLowerCase().endsWith('.md')" size="tiny" type="info" secondary @click="handleOpenOutline(row)">大纲</n-button>
+                <n-button v-if="!row.isDirectory" size="tiny" secondary @click="handleDownloadFile(row)">下载</n-button>
+                <n-button size="tiny" @click="handleOpenRename(row)">重命名</n-button>
+                <n-popconfirm @positive-click="handleDeleteEntry(row)">
+                  <template #trigger>
+                    <n-button size="tiny" type="error" secondary>删除</n-button>
+                  </template>
+                  确定要彻底删除「{{ row.name }}」吗？
+                </n-popconfirm>
+              </div>
+            </div>
+          </div>
           <n-data-table
+            v-else
             :columns="columns"
             :data="entries"
             :pagination="false"

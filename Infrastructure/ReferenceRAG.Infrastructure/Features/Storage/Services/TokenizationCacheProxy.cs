@@ -108,21 +108,25 @@ public sealed class TokenizationCacheProxy
     }
 
     /// <summary>
-    /// 获取适用于 FTS 索引插入的空格拼接分词串
+    /// 获取适用于 FTS 索引插入的空格拼接分词串（支持按知识库/文档规则快照隔离缓存）
     /// </summary>
-    public string TokenizeForIndex(string text)
+    public string TokenizeForIndex(
+        string text,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
     {
         if (string.IsNullOrWhiteSpace(text)) return string.Empty;
+
+        var cacheKey = rules == null ? text : $"{rules.KbId}|{rules.DocumentId}|{rules.Digest}|{text}";
 
         if (text.Length > 8192)
         {
             var tokens = TokenizeCore(SanitizeText(text), false);
-            return string.Join(" ", tokens);
+            return ApplyFtsRuleTokens(text, tokens.ToArray(), rules);
         }
 
         var currentAccess = System.Threading.Interlocked.Increment(ref _accessCounter);
 
-        if (_cache.TryGetValue(text, out var entry))
+        if (_cache.TryGetValue(cacheKey, out var entry))
         {
             entry.LastAccess = currentAccess;
             return entry.IndexedString;
@@ -130,11 +134,11 @@ public sealed class TokenizationCacheProxy
 
         var sanitized = SanitizeText(text);
         var calculatedTokens = TokenizeCore(sanitized, false);
-        var calculatedString = string.Join(" ", calculatedTokens);
+        var calculatedString = ApplyFtsRuleTokens(text, calculatedTokens.ToArray(), rules);
 
         EnsureCapacity();
 
-        _cache[text] = new CacheEntry
+        _cache[cacheKey] = new CacheEntry
         {
             Tokens = calculatedTokens,
             IndexedString = calculatedString,
@@ -142,6 +146,46 @@ public sealed class TokenizationCacheProxy
         };
 
         return calculatedString;
+    }
+
+    private static string ApplyFtsRuleTokens(
+        string rawText,
+        string[] baseTokens,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules)
+    {
+        if (rules == null || (rules.NoSplitTerms.Count == 0 && rules.Whitelist.Count == 0 && rules.ForceSplits.Count == 0 && rules.Stopwords.Count == 0))
+            return string.Join(" ", baseTokens);
+
+        var outTokens = new List<string>(baseTokens.Length + 8);
+        foreach (var tok in baseTokens)
+        {
+            if (rules.Stopwords.Contains(tok)) continue;
+            if (rules.ForceSplits.TryGetValue(tok, out var parts))
+            {
+                outTokens.AddRange(parts);
+            }
+            else
+            {
+                outTokens.Add(tok);
+            }
+        }
+
+        var atomic = rules.NoSplitTerms.Concat(rules.Whitelist.Keys)
+            .Where(t => !string.IsNullOrWhiteSpace(t) && t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (atomic.Length > 0)
+        {
+            var matcher = new ReferenceRAG.Infrastructure.Features.Graph.Services.AhoCorasickMatcher(atomic);
+            foreach (var (patIdx, start, end) in matcher.MatchLongestNonOverlapping(rawText))
+            {
+                if (!ReferenceRAG.Infrastructure.Features.Graph.Ner.CurationRuleNerDecorator.HasValidAsciiBoundary(rawText, start, end))
+                    continue;
+                outTokens.Add(atomic[patIdx]);
+            }
+        }
+
+        return string.Join(" ", outTokens);
     }
 
     /// <summary>

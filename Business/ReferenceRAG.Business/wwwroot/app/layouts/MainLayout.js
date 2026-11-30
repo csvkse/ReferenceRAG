@@ -99,6 +99,11 @@ const component = /*@__PURE__*/ _defineComponent({
                         label: '知识图谱',
                         key: 'Graph',
                         icon: renderIcon(GitNetworkOutline)
+                    },
+                    {
+                        label: '词法与 NER 治理',
+                        key: 'NerCuration',
+                        icon: renderIcon(ConstructOutline)
                     }
                 ]
             },

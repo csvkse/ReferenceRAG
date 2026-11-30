@@ -237,11 +237,11 @@ export class ReaderSearchEngine {
      * @param {string} content - Markdown 原始文本
      * @returns {string} 注入行号锚点后的 HTML
      */
-    static renderMarkdownWithLineAnchors(markedInstance, content = '') {
+    static renderMarkdownWithLineAnchors(markedInstance, content = '', baseLine = 1) {
         if (!markedInstance || !content) return '';
         const normalized = String(content).replace(/\r\n/g, '\n');
         const tokens = markedInstance.lexer(normalized);
-        let lineCursor = 1;
+        let lineCursor = Math.max(1, Number(baseLine) || 1);
         const htmlParts = [];
 
         for (const token of tokens) {

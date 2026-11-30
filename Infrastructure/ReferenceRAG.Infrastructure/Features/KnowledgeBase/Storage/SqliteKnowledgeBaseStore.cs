@@ -23,6 +23,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 {
     public string KnowledgeBaseId { get; }
     public IGraphStore GraphStore => this;
+    public static ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache? GlobalRuleCache { get; set; }
     private readonly string _dbPath;
     private readonly ILogger<SqliteKnowledgeBaseStore>? _logger;
     private readonly SemaphoreSlim _writeGate = new(1, 1);
@@ -672,28 +673,42 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         return rows;
     }
 
+    private ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? TryGetCurationRules(
+        string channel,
+        string? docId = null)
+    {
+        var cache = GlobalRuleCache;
+        if (cache == null) return null;
+        return cache.GetCompiledAsync(channel, KnowledgeBaseId, docId, "jieba", CancellationToken.None)
+            .GetAwaiter().GetResult();
+    }
+
     /// <summary>并行分词（jieba 只读字典，线程安全），显著降低全量构建的 CPU 墙钟时间。</summary>
     private static (string Title, string Heading, string Text)[] TokenizeBatch(
-        List<(long RowId, string ChunkId, string DocumentId, string SourceKey, string Text)> rows)
+        List<(long RowId, string ChunkId, string DocumentId, string SourceKey, string Text)> rows,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? ftsRules = null)
     {
         var result = new (string, string, string)[rows.Count];
         var dop = Math.Clamp(Environment.ProcessorCount, 1, 4);
         if (dop <= 1)
         {
             for (int i = 0; i < rows.Count; i++)
-                result[i] = TokenizeRow(rows[i].SourceKey, rows[i].Text);
+                result[i] = TokenizeRow(rows[i].SourceKey, rows[i].Text, ftsRules);
             return result;
         }
 
         Parallel.For(0, rows.Count, new ParallelOptions { MaxDegreeOfParallelism = dop }, i =>
         {
-            result[i] = TokenizeRow(rows[i].SourceKey, rows[i].Text);
+            result[i] = TokenizeRow(rows[i].SourceKey, rows[i].Text, ftsRules);
         });
         return result;
     }
 
-    private static (string Title, string Heading, string Text) TokenizeRow(string sourceKey, string text)
-        => (TokenizeLexical(ExtractTitle(sourceKey, text)), TokenizeLexical(ExtractHeading(text)), TokenizeLexical(text));
+    private static (string Title, string Heading, string Text) TokenizeRow(
+        string sourceKey,
+        string text,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
+        => (TokenizeLexical(ExtractTitle(sourceKey, text), rules), TokenizeLexical(ExtractHeading(text), rules), TokenizeLexical(text, rules));
 
     /// <summary>清空词法索引（仅用于从零重建前的清理，避免 FTS5 无唯一约束导致的重复行）。</summary>
     private async Task ClearLexicalIndexAsync(CancellationToken ct)
@@ -995,30 +1010,92 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         return string.Empty;
     }
 
-    private static string TokenizeLexical(string text) => string.Join(' ', LexicalSegmenter.CutForSearch(text));
+    private static string TokenizeLexical(
+        string text,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
+    {
+        var baseTokens = LexicalSegmenter.CutForSearch(text).ToList();
+        if (rules == null) return string.Join(' ', baseTokens);
 
-    private static string SanitizeLexicalQuery(string query)
+        var outTokens = new List<string>(baseTokens.Count + 4);
+        foreach (var tok in baseTokens)
+        {
+            if (rules.Stopwords.Contains(tok)) continue;
+            if (rules.ForceSplits.TryGetValue(tok, out var parts))
+                outTokens.AddRange(parts);
+            else
+                outTokens.Add(tok);
+        }
+
+        var atomic = rules.NoSplitTerms.Concat(rules.Whitelist.Keys)
+            .Where(t => !string.IsNullOrWhiteSpace(t) && t.Length >= 2)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (atomic.Length > 0)
+        {
+            var matcher = new ReferenceRAG.Infrastructure.Features.Graph.Services.AhoCorasickMatcher(atomic);
+            foreach (var (patIdx, start, end) in matcher.MatchLongestNonOverlapping(text))
+            {
+                if (ReferenceRAG.Infrastructure.Features.Graph.Ner.CurationRuleNerDecorator.HasValidAsciiBoundary(text, start, end))
+                    outTokens.Add(atomic[patIdx]);
+            }
+        }
+        return string.Join(' ', outTokens);
+    }
+
+    private static string SanitizeLexicalQuery(
+        string query,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
     {
         if (string.IsNullOrWhiteSpace(query)) return string.Empty;
         if (query.Length > 4096) throw new ArgumentOutOfRangeException(nameof(query));
-        var expansionTerms = ReferenceRAG.Core.Features.Search.PhoneticQueryExpander.GetExpansionTerms(query);
-        var tokens = LexicalSegmenter.CutForSearch(query)
+        var expansionTerms = ReferenceRAG.Core.Features.Search.PhoneticQueryExpander.GetExpansionTerms(query).ToList();
+        var cutTokens = LexicalSegmenter.CutForSearch(query).ToList();
+
+        if (rules != null)
+        {
+            foreach (var tok in cutTokens.Concat(new[] { query.Trim() }))
+            {
+                if (rules.EquivalenceClusters.TryGetValue(tok, out var cluster))
+                    expansionTerms.AddRange(cluster);
+                if (rules.NoSplitTerms.Contains(tok) || rules.Whitelist.ContainsKey(tok))
+                    expansionTerms.Add(tok);
+            }
+        }
+
+        var tokens = cutTokens
             .Concat(expansionTerms)
             .Select(t => t.Trim())
-            .Where(t => t.Any(char.IsLetterOrDigit)).Distinct(StringComparer.OrdinalIgnoreCase).Take(64);
+            .Where(t => (rules == null || !rules.Stopwords.Contains(t)) && t.Any(char.IsLetterOrDigit))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(64);
         return string.Join(" OR ", tokens.Select(t => $"\"{t.Replace("\"", "\"\"")}\""));
     }
 
     /// <summary>按原句顺序抽取词元（含音近/同义词扩展），供查询规划器做 df 剪枝与相邻 NEAR。</summary>
-    private static IReadOnlyList<string> ExtractLexicalTerms(string? query)
+    private static IReadOnlyList<string> ExtractLexicalTerms(
+        string? query,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
     {
         if (string.IsNullOrWhiteSpace(query)) return Array.Empty<string>();
         if (query.Length > 4096) throw new ArgumentOutOfRangeException(nameof(query));
-        var expansionTerms = ReferenceRAG.Core.Features.Search.PhoneticQueryExpander.GetExpansionTerms(query);
-        return LexicalSegmenter.CutForSearch(query)
+        var expansionTerms = ReferenceRAG.Core.Features.Search.PhoneticQueryExpander.GetExpansionTerms(query).ToList();
+        var cutTokens = LexicalSegmenter.CutForSearch(query).ToList();
+        if (rules != null)
+        {
+            foreach (var tok in cutTokens.Concat(new[] { query.Trim() }))
+            {
+                if (rules.EquivalenceClusters.TryGetValue(tok, out var cluster))
+                    expansionTerms.AddRange(cluster);
+                if (rules.NoSplitTerms.Contains(tok) || rules.Whitelist.ContainsKey(tok))
+                    expansionTerms.Add(tok);
+            }
+        }
+        return cutTokens
             .Concat(expansionTerms)
             .Select(t => t.Trim())
-            .Where(t => t.Any(char.IsLetterOrDigit))
+            .Where(t => (rules == null || !rules.Stopwords.Contains(t)) && t.Any(char.IsLetterOrDigit))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
             .Take(64)
             .ToList();
     }
@@ -1123,7 +1200,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         CancellationToken ct)
     {
         using var span = TimingScope.Begin("kb.lexical.plan", SpanCategory.SubPhase, "词法查询规划");
-        var terms = ExtractLexicalTerms(query);
+        var queryRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Query);
+        var terms = ExtractLexicalTerms(query, queryRules);
         var corpusSize = await GetCorpusSizeAsync(conn, tx, readRevision, ct);
         var df = await LoadTermDocumentFrequenciesAsync(conn, tx, terms, readRevision, corpusSize, ct);
         var plan = LexicalQueryPlanner.Plan(query, terms, df, corpusSize);
@@ -1330,9 +1408,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     lexical.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
                     lexical.Parameters.AddWithValue("@id", chunk.ChunkId);
                     lexical.Parameters.AddWithValue("@doc", docId);
-                    lexical.Parameters.AddWithValue("@title", TokenizeLexical(title));
-                    lexical.Parameters.AddWithValue("@heading", TokenizeLexical(heading));
-                    lexical.Parameters.AddWithValue("@text", TokenizeLexical(chunk.Text));
+                    var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
+                    lexical.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
+                    lexical.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
+                    lexical.Parameters.AddWithValue("@text", TokenizeLexical(chunk.Text, ftsRules));
                     await lexical.ExecuteNonQueryAsync(ct);
                 }
 
@@ -2111,8 +2190,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         // 长句仍复用 LongQueryRefiner 的蒸馏词与 PRF 能力，但**表达式不再直接取它的 Tier1/2/3 字符串**：
         // 那三层里包含「的/她/他/手」这类 df 高达 70%~180% 的虚词，OR 之后 MATCH 命中全库，
         // FTS5 必须对全部命中行算 bm25 再排序（LIMIT 失效），冷缓存下单条查询 16.7s。
+        var queryRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Query);
         var longQueryPlan = useLexicalRecall && isLongQuery && useLexicalTable
-            ? ReferenceRAG.Core.Features.Search.Lexical.LongQueryRefiner.Default.PlanQuery(request.Query)
+            ? ReferenceRAG.Core.Features.Search.Lexical.LongQueryRefiner.Default.PlanQuery(request.Query, queryRules)
             : null;
 
         var queriesToTry = new List<string>();
@@ -2787,21 +2867,28 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             using var conn = CreateConnection();
+            ReferenceRAG.Storage.SqliteGraphStore.EnsureOriginColumn(conn, "graph_nodes");
+            var origin = node.Metadata.TryGetValue("origin", out var o) &&
+                         string.Equals(o, "manual", StringComparison.OrdinalIgnoreCase)
+                ? "manual"
+                : "auto";
             using var cmd = conn.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
-                VALUES (@id, @title, @type, @chunkIds, @metadata)
+                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata, origin)
+                VALUES (@id, @title, @type, @chunkIds, @metadata, @origin)
                 ON CONFLICT(id) DO UPDATE SET
                     title     = excluded.title,
                     type      = excluded.type,
                     chunk_ids = excluded.chunk_ids,
-                    metadata  = excluded.metadata
+                    metadata  = excluded.metadata,
+                    origin    = CASE WHEN excluded.origin = 'manual' THEN 'manual' ELSE graph_nodes.origin END
                 """;
             cmd.Parameters.AddWithValue("@id", node.Id);
             cmd.Parameters.AddWithValue("@title", node.Title);
             cmd.Parameters.AddWithValue("@type", node.Type);
             cmd.Parameters.AddWithValue("@chunkIds", JsonSerializer.Serialize(node.ChunkIds));
             cmd.Parameters.AddWithValue("@metadata", JsonSerializer.Serialize(node.Metadata));
+            cmd.Parameters.AddWithValue("@origin", origin);
             await cmd.ExecuteNonQueryAsync(ct);
         }
         finally { _writeGate.Release(); }
@@ -2814,18 +2901,22 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             using var conn = CreateConnection();
+            ReferenceRAG.Storage.SqliteGraphStore.EnsureOriginColumn(conn, "graph_edges");
             using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO graph_edges (from_id, to_id, type, line_number)
-                VALUES (@from, @to, @type, @line)
-                ON CONFLICT(from_id, to_id, type) DO UPDATE SET line_number = excluded.line_number
+                INSERT INTO graph_edges (from_id, to_id, type, line_number, origin)
+                VALUES (@from, @to, @type, @line, @origin)
+                ON CONFLICT(from_id, to_id, type) DO UPDATE SET
+                    line_number = excluded.line_number,
+                    origin      = CASE WHEN excluded.origin = 'manual' THEN 'manual' ELSE graph_edges.origin END
                 """;
             var pFrom = cmd.Parameters.Add("@from", SqliteType.Text);
             var pTo = cmd.Parameters.Add("@to", SqliteType.Text);
             var pType = cmd.Parameters.Add("@type", SqliteType.Text);
             var pLine = cmd.Parameters.Add("@line", SqliteType.Integer);
+            var pOrigin = cmd.Parameters.Add("@origin", SqliteType.Text);
 
             foreach (var e in edges)
             {
@@ -2833,6 +2924,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 pTo.Value = e.ToId;
                 pType.Value = e.Type;
                 pLine.Value = e.LineNumber;
+                pOrigin.Value = string.Equals(e.Origin, "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "auto";
                 await cmd.ExecuteNonQueryAsync(ct);
             }
             tx.Commit();
@@ -3095,6 +3187,47 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         finally { _writeGate.Release(); }
     }
 
+    public async Task ClearAutoGeneratedAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            ReferenceRAG.Storage.SqliteGraphStore.ClearAutoGeneratedOnConnection(conn);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task<int> ApplyCurationRulesInPlaceAsync(
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet rules,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            return ReferenceRAG.Storage.SqliteGraphStore.ApplyCurationRulesOnConnection(conn, rules);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task ReplayManualOverridesAsync(
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet rules,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            ReferenceRAG.Storage.SqliteGraphStore.ApplyCurationRulesOnConnection(conn, rules);
+            ReferenceRAG.Storage.SqliteGraphStore.CleanupDanglingManualEdgesOnConnection(conn);
+        }
+        finally { _writeGate.Release(); }
+    }
+
     public async Task<int> CleanupOrphanNodesAsync(IEnumerable<string> validFileNodeIds, CancellationToken ct = default)
     {
         await InitializeAsync(ct);
@@ -3138,6 +3271,33 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             return orphanIds.Count;
         }
         finally { _writeGate.Release(); }
+    }
+
+    public async Task<Dictionary<string, string>> GetDocumentHashesAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        return ReferenceRAG.Storage.SqliteGraphStore.GetDocumentHashesInternal(conn);
+    }
+
+    public async Task UpsertBatchFileGraphsAsync(IReadOnlyList<FileGraphUpsertItem> batch, CancellationToken ct = default)
+    {
+        if (batch == null || batch.Count == 0) return;
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            ReferenceRAG.Storage.SqliteGraphStore.UpsertBatchFileGraphsInternal(conn, batch);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task<GraphViewResult> GetGraphViewAsync(GraphViewFilter filter, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        return ReferenceRAG.Storage.SqliteGraphStore.GetGraphViewInternal(conn, filter);
     }
 
     // ==================== 图谱边删除实现 ====================
@@ -3682,9 +3842,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     insertLex.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
                     insertLex.Parameters.AddWithValue("@id", chunkId);
                     insertLex.Parameters.AddWithValue("@doc", docId);
-                    insertLex.Parameters.AddWithValue("@title", TokenizeLexical(docTitle));
-                    insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading));
-                    insertLex.Parameters.AddWithValue("@text", TokenizeLexical(chunkText));
+                    var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
+                    insertLex.Parameters.AddWithValue("@title", TokenizeLexical(docTitle, ftsRules));
+                    insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
+                    insertLex.Parameters.AddWithValue("@text", TokenizeLexical(chunkText, ftsRules));
                     await insertLex.ExecuteNonQueryAsync(ct);
                 }
             }
@@ -3927,9 +4088,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertLex.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
                 insertLex.Parameters.AddWithValue("@id", chunkId);
                 insertLex.Parameters.AddWithValue("@doc", documentId);
-                insertLex.Parameters.AddWithValue("@title", TokenizeLexical(title));
-                insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading));
-                insertLex.Parameters.AddWithValue("@text", TokenizeLexical(text));
+                var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, documentId);
+                insertLex.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
+                insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
+                insertLex.Parameters.AddWithValue("@text", TokenizeLexical(text, ftsRules));
                 await insertLex.ExecuteNonQueryAsync(ct);
             }
 
@@ -4070,9 +4232,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 ";
                 cleanLex.Parameters.AddWithValue("@id", chunkId);
                 cleanLex.Parameters.AddWithValue("@doc_id", docId);
-                cleanLex.Parameters.AddWithValue("@title", TokenizeLexical(title));
-                cleanLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading));
-                cleanLex.Parameters.AddWithValue("@text", TokenizeLexical(newText));
+                var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
+                cleanLex.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
+                cleanLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
+                cleanLex.Parameters.AddWithValue("@text", TokenizeLexical(newText, ftsRules));
                 await cleanLex.ExecuteNonQueryAsync(ct);
             }
 

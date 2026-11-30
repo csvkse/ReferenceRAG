@@ -22,7 +22,7 @@ namespace ReferenceRAG.Service.Controllers;
 
 [ApiController]
 [Route("api/graph")]
-[RequireScope("search:read")]
+[RequireScope("search:graph")]
 public class GraphController : ControllerBase
 {
     private readonly IGraphStore _graphStore;
@@ -35,6 +35,7 @@ public class GraphController : ControllerBase
     private readonly IServiceProvider? _serviceProvider;
     private readonly KnowledgeBaseJobCoordinator? _jobCoordinator;
     private readonly IIndexEventPublisher? _eventPublisher;
+    private readonly ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache? _compiledRuleCache;
     private readonly WikiLinkExtractor _wikiLinkExtractor = new();
 
     // 控制器是 Scoped，用 static 字段跨请求共享重建状态。
@@ -42,6 +43,7 @@ public class GraphController : ControllerBase
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> _rebuildingByKb =
         new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim _rebuildLock = new(1, 1);
+    private static readonly GraphBuildStateMachine _buildStateMachine = new();
 
     internal static Func<Task>? BeforeGraphClearHook { get; set; }
 
@@ -67,6 +69,59 @@ public class GraphController : ControllerBase
         _catalogStore = catalogStore ?? serviceProvider?.GetService<ICatalogStore>();
         _jobCoordinator = jobCoordinator ?? serviceProvider?.GetService<KnowledgeBaseJobCoordinator>();
         _eventPublisher = eventPublisher ?? serviceProvider?.GetService<IIndexEventPublisher>();
+        _compiledRuleCache = serviceProvider?.GetService<ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache>();
+    }
+
+    private ApiKeyEntity? CurrentApiKey => HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
+
+    /// <summary>
+    /// 装饰器/适配器：将 KnowledgeBaseScopeResolver 的解析结果与当前 API Key 的 ABAC 知识库白名单取交集，
+    /// 防止受限 Key 通过省略或传 __all__ 越权读取未授权知识库的图谱。
+    /// </summary>
+    private async Task<(KnowledgeBaseScope? Scope, ActionResult? ErrorResult)> ResolveAuthorizedReadScopeAsync(string? requestedKbId)
+    {
+        KnowledgeBaseScope scope;
+        try
+        {
+            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, requestedKbId);
+        }
+        catch (KnowledgeBaseScopeNotFoundException ex)
+        {
+            return (null, NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" }));
+        }
+
+        var key = CurrentApiKey;
+        var allowedKbs = ApiKeyPermissionMatrix.GetEffectiveAllowedKnowledgeBases(key);
+        if (allowedKbs == null) return (scope, null);
+
+        var allowedSet = new HashSet<string>(allowedKbs, StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(requestedKbId) &&
+            !string.Equals(requestedKbId.Trim(), "__all__", StringComparison.OrdinalIgnoreCase) &&
+            !allowedSet.Contains(requestedKbId.Trim()))
+        {
+            return (null, StatusCode(403, new { error = $"当前 API Key 无权访问知识库 '{requestedKbId}'", errorCode = "permission_denied" }));
+        }
+
+        var filtered = scope.Ids.Where(id => allowedSet.Contains(id)).ToList();
+        if (scope.Ids.Count > 0 && filtered.Count == 0)
+        {
+            return (null, StatusCode(403, new { error = "当前 API Key 未被授权访问任何目标知识库", errorCode = "permission_denied" }));
+        }
+
+        return (new KnowledgeBaseScope(
+            scope.IsAll && filtered.Count > 1 ? KnowledgeBaseScopeKind.All : KnowledgeBaseScopeKind.Single,
+            filtered,
+            requestedKbId), null);
+    }
+
+    private ActionResult? EnsureWriteKbAuthorized(string? targetKbId)
+    {
+        var key = CurrentApiKey;
+        if (key != null && !string.IsNullOrWhiteSpace(targetKbId) && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, targetKbId))
+        {
+            return StatusCode(403, new { error = $"当前 API Key 无权操作知识库 '{targetKbId}'", errorCode = "permission_denied" });
+        }
+        return null;
     }
 
     /// <summary>
@@ -74,7 +129,11 @@ public class GraphController : ControllerBase
     /// </summary>
     [RequireScope("index:write", "Execute")]
     [HttpPost("rebuild")]
-    public async Task<IActionResult> StartRebuild([FromQuery] string? kbId = null)
+    public async Task<IActionResult> StartRebuild(
+        [FromQuery] string? kbId = null,
+        [FromQuery] bool force = false,
+        [FromQuery] string? strategy = "auto",
+        [FromQuery] string? tier = "auto")
     {
         KnowledgeBaseScope scope;
         try
@@ -107,6 +166,9 @@ public class GraphController : ControllerBase
                 return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
         }
 
+        var entityStrategy = GraphEntityStrategyFactory.Resolve(strategy);
+        var parsedTier = GraphQuotaPolicy.ParseTier(tier);
+        var tierKey = GraphQuotaPolicy.ToKey(parsedTier);
         var targetKbId = scope.Ids.FirstOrDefault() ?? "default";
         var jobId = Guid.NewGuid().ToString("N")[..16];
         var job = new JobDefinition(
@@ -143,20 +205,28 @@ public class GraphController : ControllerBase
                 if (BeforeGraphClearHook != null)
                     await BeforeGraphClearHook();
 
-                // 按作用域逐库重建（全量 = 循环所有启用库；单库 = 只跑一个）
+                // 按作用域逐库重建（Adapter 统一枚举预统计 + Strategy 自适应抽取 + Channel 并行落库 + StateMachine 遥测）
                 if (_kbStorageManager != null && _catalogStore != null && scope.Ids.Count > 0)
                 {
-                  var nerExtractor = new EntityNerExtractor();
                   var docRouter = DocumentExtractorRouter.CreateDefault();
-                  var mdToc = new MarkdownTocStrategy();
-                  var novelToc = new NovelChapterTocStrategy();
+                  var pipeline = new GraphBuildPipeline(docRouter, _wikiLinkExtractor, entityStrategy, _logger);
 
                   foreach (var targetKbId in scope.Ids)
                   {
-                    _logger.LogInformation("开始单知识库图谱重建: {KbId}", targetKbId);
+                    _logger.LogInformation("开始单知识库图谱重建: {KbId}, force={Force}, strategy={Strategy}, tier={Tier}", targetKbId, force, entityStrategy.StrategyName, tierKey);
+                    _buildStateMachine.BeginScan(targetKbId);
                     await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadWrite);
-                    await lease.Store.GraphStore.ClearAllAsync();
+                    Dictionary<string, string>? existingHashes = null;
+                    if (force)
+                    {
+                        await lease.Store.GraphStore.ClearAutoGeneratedAsync();
+                    }
+                    else
+                    {
+                        existingHashes = await lease.Store.GraphStore.GetDocumentHashesAsync(cts.Token);
+                    }
 
+                    var allItems = new List<GraphBuildSourceItem>();
                     var connectors = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(targetKbId);
                     foreach (var connDef in connectors)
                     {
@@ -166,173 +236,81 @@ public class GraphController : ControllerBase
                             if (string.Equals(connDef.Kind, "Folder", StringComparison.OrdinalIgnoreCase))
                             {
                                 if (Directory.Exists(connDef.TargetPath))
-                                {
                                     connector = new LocalFolderConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath, connDef.FilePattern);
-                                }
                             }
                             else if (string.Equals(connDef.Kind, "SingleFile", StringComparison.OrdinalIgnoreCase) ||
                                      string.Equals(connDef.Kind, "File", StringComparison.OrdinalIgnoreCase))
                             {
                                 if (System.IO.File.Exists(connDef.TargetPath))
-                                {
                                     connector = new SingleFileConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath);
-                                }
                             }
 
                             if (connector == null) continue;
-
-                            await foreach (var change in connector.ScanAsync(new SyncRequest(FullScan: true)))
-                            {
-                                if (change.Kind == ChangeKind.Delete) continue;
-                                try
-                                {
-                                    string content;
-                                    await using (var stream = await connector.OpenReadAsync(change))
-                                    {
-                                        var extractRes = await docRouter.ExtractAsync(stream, change.SourceKey, null, cts.Token);
-                                        if (extractRes.Status != DocumentParseStatus.Success || string.IsNullOrWhiteSpace(extractRes.ExtractedText))
-                                            continue;
-                                        content = extractRes.ExtractedText;
-                                    }
-
-                                    var fileNode = new GraphNode
-                                    {
-                                        Id = change.SourceKey,
-                                        Title = Path.GetFileNameWithoutExtension(change.SourceKey),
-                                        Type = "document"
-                                    };
-                                    var extraNodes = new List<GraphNode>();
-                                    var seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
-                                    var edges = new List<GraphEdge>();
-
-                                    // 1. 提取文档标题 / 小说章节目录作为 heading 节点
-                                    var ext = Path.GetExtension(change.SourceKey).ToLowerInvariant();
-                                    var isMd = ext is ".md" or ".markdown" or ".mdown" or ".mkd";
-                                    var contentLines = content.Split('\n');
-                                    int headingCount = 0;
-                                    bool inCode = false;
-                                    for (int li = 0; li < contentLines.Length && headingCount < 300; li++)
-                                    {
-                                        var trimmed = contentLines[li].Trim();
-                                        if (isMd && (trimmed.StartsWith("```") || trimmed.StartsWith("~~~")))
-                                        {
-                                            inCode = !inCode;
-                                            continue;
-                                        }
-                                        if (inCode) continue;
-
-                                        var h = isMd
-                                            ? mdToc.TryExtractHeading(trimmed, li + 1)
-                                            : (novelToc.TryExtractHeading(trimmed, li + 1) ?? mdToc.TryExtractHeading(trimmed, li + 1));
-                                        if (h != null)
-                                        {
-                                            var hId = $"{change.SourceKey}#{h.Title}";
-                                            if (seenNodeIds.Add(hId))
-                                            {
-                                                extraNodes.Add(new GraphNode { Id = hId, Title = h.Title, Type = "heading" });
-                                                edges.Add(new GraphEdge { FromId = change.SourceKey, ToId = hId, Type = "has_heading", LineNumber = h.LineNumber });
-                                                headingCount++;
-                                            }
-                                        }
-                                    }
-
-                                    // 2. 提取 Markdown Wiki-link 与 Tag
-                                    var graphLinks = _wikiLinkExtractor.Extract(content);
-                                    foreach (var (target, heading, type, line) in graphLinks)
-                                    {
-                                        var targetId = target;
-                                        if (!string.IsNullOrEmpty(heading))
-                                        {
-                                            targetId = $"{target}#{heading}";
-                                            if (seenNodeIds.Add(targetId))
-                                                extraNodes.Add(new GraphNode { Id = targetId, Title = heading, Type = "heading" });
-                                        }
-                                        else if (type == "tag")
-                                        {
-                                            targetId = $"#{target}";
-                                            if (seenNodeIds.Add(targetId))
-                                                extraNodes.Add(new GraphNode { Id = targetId, Title = target, Type = "tag" });
-                                        }
-                                        edges.Add(new GraphEdge
-                                        {
-                                            FromId = change.SourceKey,
-                                            ToId = targetId,
-                                            Type = type,
-                                            LineNumber = line
-                                        });
-                                    }
-
-                                    // 3. 通用命名实体抽取 (NER: person/location/org/term) 与共现边
-                                    var (entities, cooccurrences) = nerExtractor.Extract(content, maxEntities: 60, minFrequency: 2);
-                                    foreach (var ent in entities)
-                                    {
-                                        var entityNodeId = $"entity:{ent.Type}:{ent.Name}";
-                                        if (seenNodeIds.Add(entityNodeId))
-                                        {
-                                            extraNodes.Add(new GraphNode
-                                            {
-                                                Id = entityNodeId,
-                                                Title = ent.Name,
-                                                Type = ent.Type
-                                            });
-                                        }
-                                        edges.Add(new GraphEdge
-                                        {
-                                            FromId = change.SourceKey,
-                                            ToId = entityNodeId,
-                                            Type = "mentions",
-                                            LineNumber = ent.Frequency
-                                        });
-                                    }
-
-                                    foreach (var co in cooccurrences)
-                                    {
-                                        var fromId = $"entity:{co.SourceType}:{co.SourceName}";
-                                        var toId = $"entity:{co.TargetType}:{co.TargetName}";
-                                        edges.Add(new GraphEdge
-                                        {
-                                            FromId = fromId,
-                                            ToId = toId,
-                                            Type = "co_occurs",
-                                            LineNumber = co.Weight
-                                        });
-                                    }
-
-                                    await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, fileNode, extraNodes, edges);
-                                    rebuilt++;
-                                    if (rebuilt % 10 == 0 || rebuilt == 1)
-                                    {
-                                        job = job with { ProcessedUnits = rebuilt, TotalUnits = Math.Max(rebuilt, job.TotalUnits) };
-                                        if (_catalogStore != null) await _catalogStore.SaveJobAsync(job);
-                                        await PublishJobEventAsync("IndexProgress", jobId, rebuilt, Math.Max(rebuilt, job.TotalUnits), $"正在提取知识图谱关系 ({rebuilt})", 50);
-                                        await PublishJobEventAsync("ReindexJobProgress", jobId, rebuilt, Math.Max(rebuilt, job.TotalUnits), $"正在提取知识图谱关系 ({rebuilt})", 50);
-                                    }
-                                }
-                                catch (Exception ex)
-                                {
-                                    failed++;
-                                    _logger.LogWarning(ex, "知识库单文档图谱抽取失败: {Key}", change.SourceKey);
-                                }
-                                await Task.Yield();
-                            }
+                            var adapter = new ConnectorGraphSourceAdapter(connector);
+                            var connItems = await adapter.EnumerateAsync(cts.Token);
+                            allItems.AddRange(connItems);
                         }
                         catch (Exception ex)
                         {
-                            _logger.LogError(ex, "处理知识库连接器图谱失败: {ConnId}", connDef.Id);
+                            _logger.LogError(ex, "枚举知识库连接器失败: {ConnId}", connDef.Id);
                         }
                     }
 
-                    sw.Stop();
-                    _logger.LogInformation("知识库图谱独立重建完成: KbId={KbId}, rebuilt={Rebuilt}, failed={Failed}, elapsed={Elapsed}ms",
-                        targetKbId, rebuilt, failed, sw.ElapsedMilliseconds);
+                    if (!force && existingHashes != null && existingHashes.Count > 0)
+                    {
+                        await lease.Store.GraphStore.CleanupOrphanNodesAsync(allItems.Select(x => x.SourceKey), cts.Token);
+                    }
+
+                    var rebuildRuleCache = _compiledRuleCache;
+                    var kbLevelRules = rebuildRuleCache != null
+                        ? await rebuildRuleCache.GetCompiledAsync(
+                            ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Graph,
+                            targetKbId,
+                            null,
+                            "jieba",
+                            cts.Token)
+                        : null;
+
+                    await pipeline.ExecuteAsync(
+                        allItems,
+                        lease.Store.GraphStore,
+                        _buildStateMachine,
+                        async snap =>
+                        {
+                            job = job with { TotalUnits = snap.TotalFiles, ProcessedUnits = snap.ProcessedFiles };
+                            if (_catalogStore != null) await _catalogStore.SaveJobAsync(job);
+                            var msg = $"图谱构建 {snap.ProcessedFiles}/{snap.TotalFiles} ({snap.DocsPerSecond:F1} 篇/秒)";
+                            await PublishJobEventAsync("IndexProgress", jobId, snap.ProcessedFiles, snap.TotalFiles, msg, snap.Percent);
+                            await PublishJobEventAsync("ReindexJobProgress", jobId, snap.ProcessedFiles, snap.TotalFiles, msg, snap.Percent);
+                        },
+                        cts.Token,
+                        existingHashes,
+                        tier: tierKey,
+                        curationRulesResolver: rebuildRuleCache != null
+                            ? docKey => rebuildRuleCache.GetCompiledAsync(
+                                ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Graph,
+                                targetKbId,
+                                docKey,
+                                "jieba",
+                                cts.Token).GetAwaiter().GetResult()
+                            : null);
+
+                    if (kbLevelRules != null)
+                    {
+                        await lease.Store.GraphStore.ReplayManualOverridesAsync(kbLevelRules, cts.Token);
+                    }
+                    var kbSnap = _buildStateMachine.GetSnapshot();
+                    rebuilt += kbSnap.ProcessedFiles - kbSnap.FailedFiles;
+                    failed += kbSnap.FailedFiles;
+                    _logger.LogInformation(
+                        "知识库图谱独立重建完成: KbId={KbId}, rebuilt={Rebuilt}, failed={Failed}, docsPerSec={DocsPerSec}, charsPerSec={CharsPerSec}, nerMs={NerMs}, dbMs={DbMs}",
+                        targetKbId, kbSnap.ProcessedFiles - kbSnap.FailedFiles, kbSnap.FailedFiles, kbSnap.DocsPerSecond, kbSnap.CharsPerSecond, kbSnap.NerMs, kbSnap.DbWriteMs);
                   }
 
                   sw.Stop();
-                  _logger.LogInformation("知识库图谱重建完成: scope={Scope}, kbs={Kbs}, rebuilt={Rebuilt}, failed={Failed}, elapsed={Elapsed}ms",
-                      scope.KindText, string.Join(",", scope.Ids), rebuilt, failed, sw.ElapsedMilliseconds);
-
                   if (cts.Token.IsCancellationRequested)
                   {
+                      _buildStateMachine.Cancel();
                       job = job with { Status = JobStatus.Cancelled, FinishedAt = DateTime.UtcNow };
                       if (_catalogStore != null) await _catalogStore.SaveJobAsync(job);
                       await PublishJobEventAsync("IndexCompleted", jobId, rebuilt, rebuilt, "知识图谱重建已取消", 100);
@@ -340,10 +318,13 @@ public class GraphController : ControllerBase
                   }
                   else
                   {
-                      job = job with { Status = JobStatus.Succeeded, TotalUnits = rebuilt, ProcessedUnits = rebuilt, FinishedAt = DateTime.UtcNow };
+                      _buildStateMachine.Complete();
+                      var finalSnap = _buildStateMachine.GetSnapshot();
+                      job = job with { Status = JobStatus.Succeeded, TotalUnits = rebuilt + failed, ProcessedUnits = rebuilt, FinishedAt = DateTime.UtcNow };
                       if (_catalogStore != null) await _catalogStore.SaveJobAsync(job);
-                      await PublishJobEventAsync("IndexCompleted", jobId, rebuilt, rebuilt, $"知识图谱重建完成（共 {rebuilt} 篇）", 100);
-                      await PublishJobEventAsync("ReindexJobCompleted", jobId, rebuilt, rebuilt, $"知识图谱重建完成（共 {rebuilt} 篇）", 100);
+                      var doneMsg = $"知识图谱重建完成（共 {rebuilt} 篇，{finalSnap.DocsPerSecond:F1} 篇/秒）";
+                      await PublishJobEventAsync("IndexCompleted", jobId, rebuilt, rebuilt + failed, doneMsg, 100);
+                      await PublishJobEventAsync("ReindexJobCompleted", jobId, rebuilt, rebuilt + failed, doneMsg, 100);
                   }
                   return;
                 }
@@ -424,6 +405,8 @@ public class GraphController : ControllerBase
                 ? $"图谱重建已在后台启动（{scope.Ids.Count} 个知识库）"
                 : "图谱重建已在后台启动",
             scope = scope.KindText,
+            strategy = entityStrategy.StrategyName,
+            tier = tierKey,
             knowledgeBaseIds = scope.Ids
         });
     }
@@ -453,15 +436,128 @@ public class GraphController : ControllerBase
         }
     }
 
-    /// <summary>获取图谱重建状态（逐库）</summary>
+    /// <summary>获取图谱重建状态（逐库 + 实时吞吐遥测）</summary>
     [RequireScope("index:read", "Read")]
     [HttpGet("rebuild/status")]
     public ActionResult<object> GetRebuildStatus()
         => Ok(new
         {
             isRebuilding = !_rebuildingByKb.IsEmpty,
-            buildingKbs = _rebuildingByKb.Keys.ToArray()
+            buildingKbs = _rebuildingByKb.Keys.ToArray(),
+            telemetry = _buildStateMachine.GetSnapshot()
         });
+
+    /// <summary>获取可视化关系图谱裁剪视图（支持知识库、文档、路径前缀、类型、章节、孤立点与度数 Top-N 过滤）</summary>
+    [HttpGet("view")]
+    public async Task<IActionResult> GetGraphView(
+        [FromQuery] string? kbId = null,
+        [FromQuery] string? documentId = null,
+        [FromQuery] string? pathPrefix = null,
+        [FromQuery] string? types = null,
+        [FromQuery] bool includeHeadings = false,
+        [FromQuery] bool includeOrphans = false,
+        [FromQuery] int maxNodes = 800,
+        CancellationToken ct = default)
+    {
+        var typeArr = string.IsNullOrWhiteSpace(types)
+            ? null
+            : types.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+        var filter = new GraphViewFilter(
+            DocumentId: documentId,
+            PathPrefix: pathPrefix,
+            Types: typeArr,
+            IncludeHeadings: includeHeadings,
+            IncludeOrphans: includeOrphans,
+            MaxNodes: maxNodes);
+
+        if (_kbStorageManager != null && _catalogStore != null)
+        {
+            var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+            if (scopeErr != null) return scopeErr;
+            if (!scope!.IsAll && scope.Ids.Count == 1)
+            {
+                await using var lease = await _kbStorageManager.AcquireLeaseAsync(scope.Ids[0], StorageAccess.ReadOnly);
+                var result = await lease.Store.GraphStore.GetGraphViewAsync(filter, ct);
+                return Ok(new
+                {
+                    nodes = result.Nodes,
+                    edges = result.Edges,
+                    totalMatchingNodes = result.TotalMatchingNodes,
+                    truncated = result.Truncated,
+                    scope = scope.KindText,
+                    knowledgeBaseIds = scope.Ids
+                });
+            }
+
+            if (scope.Ids.Count > 0)
+            {
+                var nodeMap = new Dictionary<string, GraphViewNode>(StringComparer.Ordinal);
+                var edgeSet = new HashSet<(string From, string To, string Type)>();
+                var mergedEdges = new List<GraphEdge>();
+                int totalMatching = 0;
+
+                foreach (var targetKbId in scope.Ids)
+                {
+                    await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadOnly);
+                    var part = await lease.Store.GraphStore.GetGraphViewAsync(filter, ct);
+                    totalMatching += part.TotalMatchingNodes;
+                    foreach (var n in part.Nodes)
+                    {
+                        if (nodeMap.TryGetValue(n.Id, out var prev))
+                        {
+                            nodeMap[n.Id] = prev with { Degree = prev.Degree + n.Degree };
+                        }
+                        else
+                        {
+                            nodeMap[n.Id] = n;
+                        }
+                    }
+                    foreach (var e in part.Edges)
+                    {
+                        if (edgeSet.Add((e.FromId, e.ToId, e.Type)))
+                        {
+                            mergedEdges.Add(e);
+                        }
+                    }
+                }
+
+                int cap = Math.Clamp(maxNodes, 50, 15000);
+                var topNodes = nodeMap.Values
+                    .OrderByDescending(n => n.Id == documentId ? int.MaxValue : n.Degree)
+                    .Take(cap)
+                    .ToList();
+                var topSet = topNodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+                var filteredEdges = mergedEdges
+                    .Where(e => topSet.Contains(e.FromId) && topSet.Contains(e.ToId))
+                    .ToList();
+
+                return Ok(new
+                {
+                    nodes = topNodes,
+                    edges = filteredEdges,
+                    totalMatchingNodes = totalMatching,
+                    truncated = nodeMap.Count > cap || totalMatching > topNodes.Count,
+                    scope = scope.KindText,
+                    knowledgeBaseIds = scope.Ids
+                });
+            }
+        }
+
+        if (LegacyGraphUnavailable())
+        {
+            return Ok(new { nodes = Array.Empty<object>(), edges = Array.Empty<object>(), totalMatchingNodes = 0, truncated = false });
+        }
+
+        var legacyResult = await _graphStore.GetGraphViewAsync(filter, ct);
+        return Ok(new
+        {
+            nodes = legacyResult.Nodes,
+            edges = legacyResult.Edges,
+            totalMatchingNodes = legacyResult.TotalMatchingNodes,
+            truncated = legacyResult.Truncated
+        });
+    }
 
     [HttpGet("node")]
     public async Task<ActionResult<GraphNode>> GetNode([FromQuery] string nodeId, [FromQuery] string? kbId = null)
@@ -469,15 +565,8 @@ public class GraphController : ControllerBase
         if (string.IsNullOrWhiteSpace(nodeId))
             return BadRequest(new { error = "nodeId 不能为空" });
 
-        KnowledgeBaseScope scope;
-        try
-        {
-            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, kbId);
-        }
-        catch (KnowledgeBaseScopeNotFoundException ex)
-        {
-            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
-        }
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+        if (scopeErr != null) return scopeErr!;
 
         if (_kbStorageManager != null && scope.Ids.Count > 0)
         {
@@ -514,15 +603,8 @@ public class GraphController : ControllerBase
         depth = Math.Clamp(depth, 1, 3);
         var types = edgeTypes?.Split(',', StringSplitOptions.RemoveEmptyEntries);
 
-        KnowledgeBaseScope scope;
-        try
-        {
-            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, kbId);
-        }
-        catch (KnowledgeBaseScopeNotFoundException ex)
-        {
-            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
-        }
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+        if (scopeErr != null) return scopeErr!;
 
         if (_kbStorageManager != null && scope.Ids.Count > 0)
         {
@@ -574,15 +656,8 @@ public class GraphController : ControllerBase
 
         limit = Math.Clamp(limit, 1, 50);
 
-        KnowledgeBaseScope scope;
-        try
-        {
-            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, kbId);
-        }
-        catch (KnowledgeBaseScopeNotFoundException ex)
-        {
-            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
-        }
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+        if (scopeErr != null) return scopeErr!;
 
         if (_kbStorageManager != null && scope.Ids.Count > 0)
         {
@@ -622,15 +697,8 @@ public class GraphController : ControllerBase
         var seenNodes = new HashSet<string>();
         var seenEdges = new HashSet<string>();
 
-        KnowledgeBaseScope scope;
-        try
-        {
-            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, kbId ?? request.KnowledgeBaseId);
-        }
-        catch (KnowledgeBaseScopeNotFoundException ex)
-        {
-            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
-        }
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId ?? request.KnowledgeBaseId);
+        if (scopeErr != null) return scopeErr!;
 
         if (_kbStorageManager != null && scope.Ids.Count > 0)
         {
@@ -677,16 +745,8 @@ public class GraphController : ControllerBase
     [HttpGet("stats")]
     public async Task<ActionResult<GraphStatsEnvelope>> GetStats([FromQuery] string? kbId = null)
     {
-        KnowledgeBaseScope scope;
-        try
-        {
-            // 读接口：省略作用域 = 全部启用库（与 Elasticsearch 省略索引目标等价）。
-            scope = await KnowledgeBaseScopeResolver.ResolveReadAsync(_catalogStore, kbId);
-        }
-        catch (KnowledgeBaseScopeNotFoundException ex)
-        {
-            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
-        }
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+        if (scopeErr != null) return scopeErr!;
 
         if (_kbStorageManager != null && scope.Ids.Count > 0)
         {
@@ -778,12 +838,17 @@ public class GraphController : ControllerBase
         var (targetKbId, scopeError) = await ResolveWriteKbAsync(kbId, ct);
         if (scopeError != null) return scopeError;
 
+        var meta = request.Metadata != null
+            ? new Dictionary<string, string>(request.Metadata, StringComparer.Ordinal)
+            : new Dictionary<string, string>(StringComparer.Ordinal);
+        meta["origin"] = "manual";
+
         var node = new GraphNode
         {
             Id = request.Id.Trim(),
             Title = string.IsNullOrWhiteSpace(request.Title) ? request.Id.Trim() : request.Title.Trim(),
             Type = string.IsNullOrWhiteSpace(request.Type) ? "entity" : request.Type.Trim(),
-            Metadata = request.Metadata ?? new()
+            Metadata = meta
         };
 
         if (!string.IsNullOrEmpty(targetKbId) && _kbStorageManager != null)
@@ -844,7 +909,8 @@ public class GraphController : ControllerBase
             FromId = request.FromId.Trim(),
             ToId = request.ToId.Trim(),
             Type = string.IsNullOrWhiteSpace(request.Type) ? "related" : request.Type.Trim(),
-            LineNumber = request.LineNumber
+            LineNumber = request.LineNumber,
+            Origin = "manual"
         };
 
         var (targetKbId, scopeError) = await ResolveWriteKbAsync(kbId, ct);
@@ -902,16 +968,50 @@ public class GraphController : ControllerBase
         if (string.IsNullOrWhiteSpace(path))
             return BadRequest(new { error = "path 不能为空" });
 
+        if (!string.IsNullOrWhiteSpace(kbId))
+        {
+            var (_, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+            if (scopeErr != null) return scopeErr;
+        }
+
         limit = Math.Clamp(limit, 1, 200);
         var normalizedNodeId = path.Replace('\\', '/').TrimStart('/');
         var entities = new List<DocumentEntityDto>();
 
+        // 若 kbId 未传，则通过 CatalogStore 反查文件所属知识库，确保库级/文档级固化规则自动生效
+        string? resolvedKbId = kbId;
+        if (string.IsNullOrWhiteSpace(resolvedKbId) && _catalogStore != null)
+        {
+            var normPath = path.Replace('\\', '/');
+            var kbs = await _catalogStore.ListKnowledgeBasesAsync(ct);
+            foreach (var kb in kbs)
+            {
+                var conns = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(kb.Id, ct);
+                if (conns.Any(c => !string.IsNullOrWhiteSpace(c.TargetPath) &&
+                    normPath.StartsWith(c.TargetPath.Replace('\\', '/').TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+                {
+                    resolvedKbId = kb.Id;
+                    break;
+                }
+            }
+        }
+
+        var ruleCache = _serviceProvider?.GetService<ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache>();
+        var readerRules = ruleCache != null
+            ? await ruleCache.GetCompiledAsync(
+                ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Reader,
+                resolvedKbId,
+                path,
+                "jieba",
+                ct)
+            : null;
+
         try
         {
             IGraphStore targetStore = _graphStore;
-            if (!string.IsNullOrWhiteSpace(kbId) && _kbStorageManager != null)
+            if (!string.IsNullOrWhiteSpace(resolvedKbId) && _kbStorageManager != null)
             {
-                await using var lease = await _kbStorageManager.AcquireLeaseAsync(kbId, StorageAccess.ReadOnly, ct);
+                await using var lease = await _kbStorageManager.AcquireLeaseAsync(resolvedKbId, StorageAccess.ReadOnly, ct);
                 var traversal = await lease.Store.GraphStore.GetNeighborsAsync(normalizedNodeId, depth: 1, ct: ct);
                 foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
                 {
@@ -932,7 +1032,7 @@ public class GraphController : ControllerBase
             _logger.LogDebug(ex, "从图谱读取文档实体失败，将回退至实时 NER");
         }
 
-        // 若图谱中尚无该文档实体，且本地文件可读，实时运行轻量 Jieba NER 兜底
+        // 若图谱中尚无该文档实体，且本地文件可读，实时运行轻量 NER 兜底
         if (entities.Count == 0 && System.IO.File.Exists(path))
         {
             try
@@ -952,8 +1052,9 @@ public class GraphController : ControllerBase
                 }
 
                 var extractor = new EntityNerExtractor();
-                var (extracted, _) = extractor.Extract(sampleText, maxEntities: limit, minFrequency: 2);
-                foreach (var ent in extracted)
+                var rawOut = extractor.ExtractDetailed(sampleText, maxEntities: limit, minFrequency: 2);
+                var curated = readerRules != null ? EntityNerExtractor.ApplyCurationRules(rawOut, readerRules) : rawOut;
+                foreach (var ent in curated.Entities)
                 {
                     entities.Add(new DocumentEntityDto(
                         ent.Name,
@@ -964,18 +1065,199 @@ public class GraphController : ControllerBase
             }
             catch (Exception ex)
             {
-                _logger.LogDebug(ex, "实时 Jieba NER 抽取失败: {Path}", path);
+                _logger.LogDebug(ex, "实时 NER 抽取失败: {Path}", path);
             }
         }
+        else if (readerRules != null && entities.Count > 0)
+        {
+            // 对图谱返回实体也统一执行停用词剔除、别名归并、类型修正与白名单置顶
+            var merged = new Dictionary<string, DocumentEntityDto>(StringComparer.OrdinalIgnoreCase);
+            foreach (var ent in entities)
+            {
+                if (readerRules.Stopwords.Contains(ent.Name)) continue;
+                var name = readerRules.Aliases.GetValueOrDefault(ent.Name) ?? ent.Name;
+                if (readerRules.Stopwords.Contains(name)) continue;
+                var type = (readerRules.TypeOverrides.GetValueOrDefault(name) ?? ent.Type).ToUpperInvariant();
+                merged[name] = merged.TryGetValue(name, out var prev)
+                    ? prev with { Frequency = prev.Frequency + ent.Frequency }
+                    : new DocumentEntityDto(name, type, ent.Frequency, ent.Description);
+            }
+            foreach (var wl in readerRules.Whitelist)
+            {
+                if (!readerRules.Stopwords.Contains(wl.Key) && !merged.ContainsKey(wl.Key))
+                    merged[wl.Key] = new DocumentEntityDto(wl.Key, wl.Value.ToUpperInvariant(), 1, "固化白名单实体");
+            }
+            entities = merged.Values.ToList();
+        }
+
+        // 将 whitelist / no_split 固化实体置顶保留，不被 Take(limit) 截断挤掉
+        var orderedEntities = readerRules != null
+            ? entities
+                .OrderByDescending(e => readerRules.Whitelist.ContainsKey(e.Name) || readerRules.NoSplitTerms.Contains(e.Name))
+                .ThenByDescending(e => e.Frequency)
+                .Take(limit)
+                .ToList()
+            : entities.Take(limit).ToList();
 
         return Ok(new
         {
             path,
-            count = entities.Count,
-            entities = entities.Take(limit).ToList()
+            kbId = resolvedKbId,
+            count = orderedEntities.Count,
+            entities = orderedEntities
+        });
+    }
+
+    /// <summary>
+    /// 构图策略沙箱对比测试：纯内存运行 exact / balanced / fast，不写入正式图谱库。
+    /// </summary>
+    [HttpPost("benchmark")]
+    [RequireScope("search:benchmark", "Execute")]
+    public async Task<IActionResult> BenchmarkStrategies([FromBody] GraphBenchmarkRequest req, CancellationToken ct)
+    {
+        if (req == null || string.IsNullOrWhiteSpace(req.KbId) || string.IsNullOrWhiteSpace(req.DocumentId))
+            return BadRequest(new { error = "请指定有效的知识库与测试文档" });
+
+        if (_catalogStore == null)
+            return BadRequest(new { error = "知识库目录服务不可用" });
+
+        KnowledgeBaseScope scope;
+        try
+        {
+            scope = await KnowledgeBaseScopeResolver.ResolveWriteAsync(_catalogStore, req.KbId);
+        }
+        catch (KnowledgeBaseScopeRequiredException ex)
+        {
+            return BadRequest(new { error = ex.Message, errorCode = "scope_required" });
+        }
+        catch (KnowledgeBaseScopeNotFoundException ex)
+        {
+            return NotFound(new { error = ex.Message, errorCode = "knowledge_base_not_found" });
+        }
+
+        var targetKbId = scope.Ids.FirstOrDefault();
+        if (string.IsNullOrEmpty(targetKbId))
+            return BadRequest(new { error = "请先选择具体物理知识库" });
+
+        GraphBuildSourceItem? matchedItem = null;
+        var connectors = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(targetKbId);
+        foreach (var connDef in connectors)
+        {
+            IDataConnector? connector = null;
+            if (string.Equals(connDef.Kind, "Folder", StringComparison.OrdinalIgnoreCase) && Directory.Exists(connDef.TargetPath))
+                connector = new LocalFolderConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath, connDef.FilePattern);
+            else if ((string.Equals(connDef.Kind, "SingleFile", StringComparison.OrdinalIgnoreCase) || string.Equals(connDef.Kind, "File", StringComparison.OrdinalIgnoreCase)) && System.IO.File.Exists(connDef.TargetPath))
+                connector = new SingleFileConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath);
+
+            if (connector == null) continue;
+            var adapter = new ConnectorGraphSourceAdapter(connector);
+            var items = await adapter.EnumerateAsync(ct);
+            matchedItem = items.FirstOrDefault(it =>
+                string.Equals(it.SourceKey, req.DocumentId, StringComparison.Ordinal) ||
+                string.Equals(it.SourceKey, req.DocumentId, StringComparison.OrdinalIgnoreCase));
+            if (matchedItem != null) break;
+        }
+
+        if (matchedItem == null)
+            return NotFound(new { error = $"未在知识库 {targetKbId} 中找到文档：{req.DocumentId}" });
+
+        var extractSw = Stopwatch.StartNew();
+        string content;
+        await using (var stream = await matchedItem.OpenStreamAsync(ct))
+        {
+            var docRouter = DocumentExtractorRouter.CreateDefault();
+            var extractRes = await docRouter.ExtractAsync(stream, matchedItem.SourceKey, null, ct);
+            if (extractRes.Status != DocumentParseStatus.Success || string.IsNullOrWhiteSpace(extractRes.ExtractedText))
+                return BadRequest(new { error = $"文档解析失败或内容为空：{extractRes.Status}" });
+            content = extractRes.ExtractedText;
+        }
+        extractSw.Stop();
+
+        var chapterStarts = GraphBuildPipeline.ExtractChapterStarts(matchedItem.SourceKey, content);
+        int lineCount = 1;
+        for (int i = 0; i < content.Length; i++) if (content[i] == '\n') lineCount++;
+
+        var parsedTier = GraphQuotaPolicy.ParseTier(req.Tier);
+        var tierKey = GraphQuotaPolicy.ToKey(parsedTier);
+        var docProfile = GraphDocumentProfileDetector.Detect(matchedItem.SourceKey, content);
+        int quotaLimit = GraphQuotaPolicy.ResolveMaxEntities(content.Length, parsedTier);
+
+        var requestedKeys = (req.Strategies != null && req.Strategies.Length > 0)
+            ? req.Strategies.Select(s => s.Trim().ToLowerInvariant()).Distinct().ToList()
+            : new List<string> { "exact", "balanced_plus", "balanced", "fast" };
+
+        int innerWorkers = Math.Clamp(Environment.ProcessorCount, 2, 6);
+        var rawRuns = new List<(string Key, string StrategyName, long NerMs, EntityExtractionOutput Output)>();
+
+        // 严格串行运行各策略，避免 CPU 线程争抢导致耗时失真
+        foreach (var key in requestedKeys)
+        {
+            ct.ThrowIfCancellationRequested();
+            var strategy = GraphEntityStrategyFactory.Resolve(key);
+            var sw = Stopwatch.StartNew();
+            var output = strategy.ExtractWithOptions(
+                content,
+                new GraphExtractionOptions(matchedItem.SourceKey, parsedTier),
+                minFrequency: 2,
+                maxInnerWorkers: innerWorkers,
+                chapterStarts: chapterStarts);
+            sw.Stop();
+            rawRuns.Add((key, strategy.StrategyName, Math.Max(1, sw.ElapsedMilliseconds), output));
+        }
+
+        var baseline = rawRuns.FirstOrDefault(r => r.Key == "exact");
+        if (baseline.Output == null) baseline = rawRuns[0];
+        var baselineSet = baseline.Output.Entities.Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
+        double baselineMs = baseline.NerMs;
+
+        var results = rawRuns.Select(r =>
+        {
+            var currentSet = r.Output.Entities.Select(e => e.Name).ToHashSet(StringComparer.Ordinal);
+            int hitCount = baselineSet.Count(n => currentSet.Contains(n));
+            double recall = baselineSet.Count > 0 ? Math.Round(hitCount * 100.0 / baselineSet.Count, 1) : 100.0;
+            var missed = baseline.Output.Entities
+                .Where(e => !currentSet.Contains(e.Name))
+                .Take(10)
+                .Select(e => new { e.Name, e.Type, e.Frequency })
+                .ToList();
+            int chEdges = r.Output.ChapterEntities.Values.Sum(list => list.Count);
+            long charsPerSec = r.NerMs > 0 ? (long)(content.Length * 1000.0 / r.NerMs) : content.Length;
+
+            return new
+            {
+                strategy = r.Key,
+                strategyName = r.StrategyName,
+                nerMs = r.NerMs,
+                speedupVsExact = Math.Round(baselineMs / r.NerMs, 2),
+                charsPerSecond = charsPerSec,
+                entityCount = r.Output.Entities.Count,
+                cooccurrenceCount = r.Output.Cooccurrences.Count,
+                chapterEdgeCount = chEdges,
+                recallVsExact = recall,
+                missedEntities = missed,
+                topEntities = r.Output.Entities.Take(12).Select(e => new { e.Name, e.Type, e.Frequency }).ToList()
+            };
+        }).ToList();
+
+        return Ok(new
+        {
+            kbId = targetKbId,
+            documentId = matchedItem.SourceKey,
+            title = Path.GetFileNameWithoutExtension(matchedItem.SourceKey),
+            charCount = content.Length,
+            lineCount,
+            chapterCount = chapterStarts?.Length ?? 0,
+            extractMs = extractSw.ElapsedMilliseconds,
+            baselineStrategy = baseline.Key,
+            tier = tierKey,
+            quotaLimit,
+            documentProfile = docProfile.ToString(),
+            results
         });
     }
 }
+
+public sealed record GraphBenchmarkRequest(string KbId, string DocumentId, string[]? Strategies = null, string? Tier = "auto");
 
 public sealed record DocumentEntityDto(string Name, string Type, int Frequency, string Description);
 

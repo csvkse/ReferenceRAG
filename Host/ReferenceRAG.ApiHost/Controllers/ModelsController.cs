@@ -31,6 +31,7 @@ public class ModelsController : ControllerBase
     private readonly IVectorStore _vectorStore;
     private readonly ILogger<ModelsController> _logger;
     private readonly IModelAssetResolver? _assetResolver;
+    private readonly ReferenceRAG.Infrastructure.Features.ModelManagement.Specialized.SpecializedModelHub? _specializedHub;
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, DownloadProgress> _downloadProgress = new();
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, CancellationTokenSource> _downloadCts = new();
     private static readonly SemaphoreSlim _modelSwitchLock = new(1, 1);
@@ -45,7 +46,8 @@ public class ModelsController : ControllerBase
         IModelTelemetryService? telemetryService = null,
         MafChatService? chatService = null,
         IHardwareDetector? hardwareDetector = null,
-        IModelAssetResolver? assetResolver = null)
+        IModelAssetResolver? assetResolver = null,
+        ReferenceRAG.Infrastructure.Features.ModelManagement.Specialized.SpecializedModelHub? specializedHub = null)
     {
         _configManager = configManager;
         _modelManager = modelManager;
@@ -57,6 +59,7 @@ public class ModelsController : ControllerBase
         _chatService = chatService;
         _hardwareDetector = hardwareDetector ?? new HardwareDetector();
         _assetResolver = assetResolver;
+        _specializedHub = specializedHub;
     }
 
     /// <summary>
@@ -1995,7 +1998,75 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
         var catalog = resolver.GetCatalog(type);
         return Ok(catalog);
     }
+
+    // ── 专用模型中心（NER / 未来扩展能力） ─────────────────────────────────
+
+    [HttpGet("specialized")]
+    public IActionResult ListSpecializedPackages([FromQuery] string? capability = null)
+    {
+        if (_specializedHub == null)
+            return Ok(Array.Empty<object>());
+        return Ok(_specializedHub.ListAll(capability));
+    }
+
+    [RequireScope("models:write", "Execute")]
+    [HttpPost("specialized/{capability}/{packageId}/download")]
+    public async Task<IActionResult> DownloadSpecializedPackage(
+        string capability,
+        string packageId,
+        [FromBody] DownloadSpecializedRequest? req = null,
+        CancellationToken ct = default)
+    {
+        if (_specializedHub == null)
+            return StatusCode(500, new { error = "SpecializedModelHub 未就绪" });
+        try
+        {
+            var pkg = await _specializedHub.GetAdapter(capability).DownloadAsync(
+                packageId, req?.RepoId, req?.ModelFile, req?.VocabFile, ct);
+            return Ok(pkg);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [RequireScope("models:write", "Execute")]
+    [HttpPost("specialized/{capability}/{packageId}/activate")]
+    public IActionResult ActivateSpecializedPackage(string capability, string packageId)
+    {
+        if (_specializedHub == null)
+            return StatusCode(500, new { error = "SpecializedModelHub 未就绪" });
+        try
+        {
+            var pkg = _specializedHub.GetAdapter(capability).Activate(packageId);
+            return Ok(pkg);
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
+
+    [RequireScope("models:write", "Execute")]
+    [HttpPost("specialized/{capability}/deactivate")]
+    public IActionResult DeactivateSpecializedPackage(string capability)
+    {
+        if (_specializedHub == null)
+            return StatusCode(500, new { error = "SpecializedModelHub 未就绪" });
+        try
+        {
+            _specializedHub.GetAdapter(capability).Deactivate();
+            return Ok(new { deactivated = true, capability });
+        }
+        catch (Exception ex)
+        {
+            return BadRequest(new { error = ex.Message });
+        }
+    }
 }
+
+public sealed record DownloadSpecializedRequest(string? RepoId = null, string? ModelFile = null, string? VocabFile = null);
 
 /// <summary>
 /// 切换模型请求

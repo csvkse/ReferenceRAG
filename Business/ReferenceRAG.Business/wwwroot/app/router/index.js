@@ -106,6 +106,12 @@ const routes = [
                 meta: { title: '知识图谱' }
             },
             {
+                path: 'ner-curation',
+                name: 'NerCuration',
+                component: () => import('/app/views/NerCuration.js'),
+                meta: { title: '词法与 NER 治理' }
+            },
+            {
                 path: 'chat',
                 name: 'Chat',
                 component: () => import('/app/views/Chat.js'),

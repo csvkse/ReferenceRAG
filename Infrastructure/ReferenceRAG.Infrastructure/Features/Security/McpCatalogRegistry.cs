@@ -148,24 +148,45 @@ public static class McpCatalogRegistry
                     WhenToUse: "一次要处理多条文本、需要向量本身时使用。",
                     UseInstead: "只有一条请用 embed_text；只要相似度请用 calculate_similarity。",
                     Limits: "单条上限 8000 字符；批量条数建议不超过 32。"),
-                new("GraphSearch", "从给定文件节点出发遍历 wiki-link 关系网，返回直接链接、反向链接与关联文档。",
+                new("GraphSearch", "从指定图谱节点出发遍历关联网络（文档/实体/章节）与关系边。",
                     "Read", "search",
-                    WhenToUse: "已经知道文件路径，想沿链接关系发现相关笔记时使用。",
-                    UseInstead: "只记得标题、不知道路径请先用 graph_search_by_title 找到节点再遍历。",
-                    Limits: "depth 1–3，默认 1；depth 越大结果指数膨胀。"),
-                new("GraphSearchByTitle", "在知识图谱中按标题关键词模糊检索节点。",
+                    WhenToUse: "已知节点 ID（可由 graph_search_by_title 获取），扩展关联实体与文档时使用。",
+                    UseInstead: "仅知名称用 graph_search_by_title；多锚点交集用 graph_subgraph。",
+                    Limits: "depth 1–3（默认1）；maxNodes 默认40（上限120），maxEdges 默认80（上限300）。",
+                    RequiredScope: "search:graph"),
+                new("GraphSearchByTitle", "按名称/标题模糊检索图谱节点（文档/人名/地名/机构/术语/章节）。",
                     "Read", "search",
-                    WhenToUse: "知道笔记标题片段、需要拿到节点 ID 或路径时使用。",
-                    UseInstead: "已经有节点路径要做关系遍历请用 graph_search。",
-                    Limits: "limit 默认 10。")
+                    WhenToUse: "已知实体名或文档标题片段，需要获取节点 ID 与所属库时使用。",
+                    UseInstead: "已有节点 ID 用 graph_search；先探规模用 graph_stats。",
+                    Limits: "limit 默认10，上限50；支持 types 过滤。",
+                    RequiredScope: "search:graph"),
+                new("GraphStats", "获取知识图谱规模与节点构成统计（文档/章节/实体/边数）。",
+                    "Read", "search",
+                    WhenToUse: "图谱检索前探测目标库是否已建图谱及规模。",
+                    UseInstead: "查找具体节点用 graph_search_by_title。",
+                    Limits: "仅返回聚合统计与逐库明细。",
+                    RequiredScope: "search:graph"),
+                new("GraphDocumentEntities", "获取指定文档的 NER 实体清单（图谱优先，未建库时实时 Jieba NER 兜底）。",
+                    "Read", "search",
+                    WhenToUse: "已知文档路径，快速提取人物/地名/机构/术语时使用。",
+                    UseInstead: "读原文用 read_note_content；看大纲用 get_note_outline。",
+                    Limits: "limit 默认40，上限100；实时兜底扫描前512KB且频次≥2。",
+                    RequiredScope: "search:graph"),
+                new("GraphSubgraph", "围绕多个锚点节点抽取合并关联子图，发现多实体共同联系。",
+                    "Read", "search",
+                    WhenToUse: "需同时分析2个及以上实体的交集或关联路径时使用。",
+                    UseInstead: "单锚点遍历用 graph_search。",
+                    Limits: "nodeIds 最多10个；depth 1–2；maxNodes 默认60（上限150），maxEdges 默认120（上限300）。",
+                    RequiredScope: "search:graph")
             },
             ModuleCode: "search",
             SupportsApi: true,
             SupportsMcp: true,
             RestActions: new List<RestActionCatalogItem>
             {
-                new("search:read", "知识检索、有据问答与向量/重排调用", "执行 AI 检索、跨库单轨搜索、知识问答、证据回读、图谱只读浏览与嵌入/重排接口", "Read", "POST /api/ai/*, POST /api/knowledge-base-search, POST /api/knowledge-answers, /api/graph/node|neighbors|search|subgraph|stats, /v1/embeddings, /v1/rerank*"),
-                new("search:benchmark", "语义与重排基准评测台", "运行短/长文本语义调试、重排打分测试、压测及清空评测记录", "Execute", "/api/semantictest/*, /api/reranktest/*")
+                new("search:read", "知识检索、有据问答与向量/重排调用", "执行 AI 检索、跨库单轨搜索、知识问答、证据回读与嵌入/重排接口", "Read", "POST /api/ai/*, POST /api/knowledge-base-search, POST /api/knowledge-answers, /v1/embeddings, /v1/rerank*"),
+                new("search:graph", "知识图谱只读浏览与子图分析", "查询图谱视图、节点、邻域遍历、多实体子图、统计与文档实体清单", "Read", "/api/graph/view|node|neighbors|search|subgraph|stats|document-entities"),
+                new("search:benchmark", "语义、重排与构图基准评测台", "运行短/长文本语义调试、重排打分测试、图谱构图及 NER 治理基准评测", "Execute", "/api/semantictest/*, /api/reranktest/*, POST /api/graph/benchmark, POST /api/ner-curation/benchmark")
             }
         ),
 
@@ -298,15 +319,31 @@ public static class McpCatalogRegistry
                     "Read", "index",
                     WhenToUse: "需要列出某个知识库或连接器下有哪些文件（文件名、切片数）时使用；要的是知识库清单本身请用 knowledge_base_list。",
                     UseInstead: "要看知识库清单本身（ID/名称）用 knowledge_base_list；要看物理目录树用 get_file_tree（读磁盘）；要按内容检索用 search_file_content。",
-                    Limits: "limit 默认 20；未知 connectorId 直接报 connector_not_found；响应回显 appliedFilters/totalMatched/truncated。")
+                    Limits: "limit 默认 20；未知 connectorId 直接报 connector_not_found；响应回显 appliedFilters/totalMatched/truncated。"),
+                new("GraphUpsertNode", "新增或修正图谱实体节点。",
+                    "Execute", "index",
+                    WhenToUse: "人工补充或修正实体节点。",
+                    Limits: "需传 knowledgeBaseId、title、type。",
+                    RequiredScope: "index:write"),
+                new("GraphUpsertEdge", "在指定知识库图谱中新增或修正两个节点间的关系边。",
+                    "Execute", "index",
+                    WhenToUse: "需要人工建立或修正知识图谱节点间的关联边时使用。",
+                    UseInstead: "只读遍历关系用 graph_search。",
+                    Limits: "必须传 knowledgeBaseId、fromId 与 toId；受 index:write 权限管控。",
+                    RequiredScope: "index:write"),
+                new("GraphCurateEntities", "批量写入停用词、别名与白名单规则。",
+                    "Execute", "index",
+                    WhenToUse: "批量屏蔽噪声词或归并实体。",
+                    Limits: "支持全局或指定知识库。",
+                    RequiredScope: "index:write")
             },
             ModuleCode: "index",
             SupportsApi: true,
             SupportsMcp: true,
             RestActions: new List<RestActionCatalogItem>
             {
-                new("index:read", "只读查看索引摘要、文档/切片与任务状态", "查看索引分布、KB 文档与切片、漂移检查、对账事件及活跃/历史任务", "Read", "GET /api/index*, GET /api/bm25index/summary, GET /api/jobs*, GET .../documents|chunks|drift"),
-                new("index:write", "执行索引构建、文档切片、任务控制与图谱更新", "触发全量/增量重建、重切片、词法修复、任务取消清理及图谱节点边写入", "Dangerous", "POST/PUT/DELETE /api/index*, /api/jobs*, .../reindex|rechunk|documents|chunks")
+                new("index:read", "只读查看索引摘要、文档/切片与任务状态", "查看索引分布、KB 文档与切片、漂移检查、对账事件、活跃/历史任务及 NER 治理规则", "Read", "GET /api/index*, GET /api/bm25index/summary, GET /api/jobs*, GET /api/ner-curation/*"),
+                new("index:write", "执行索引构建、文档切片、任务控制与图谱更新", "触发全量/增量重建、重切片、词法修复、任务取消清理、图谱节点边写入及 NER 规则治理", "Dangerous", "POST/PUT/DELETE /api/index*, /api/jobs*, /api/ner-curation/*, .../reindex|rechunk")
             }
         ),
 

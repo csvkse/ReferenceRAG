@@ -33,7 +33,9 @@ public sealed class LongQueryRefiner
     /// <summary>
     /// 构建长句的分层检索执行计划
     /// </summary>
-    public TieredLexicalPlan PlanQuery(string rawQuery)
+    public TieredLexicalPlan PlanQuery(
+        string rawQuery,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? queryRules = null)
     {
         if (string.IsNullOrWhiteSpace(rawQuery))
         {
@@ -43,8 +45,10 @@ public sealed class LongQueryRefiner
         // 1. 提取领域音近错字与泛化同义词
         var phoneticExpansions = PhoneticQueryExpander.GetExpansionTerms(rawQuery);
 
-        // 2. 词性标注与信息熵分析 (保留原句时序)
-        var weightedTokens = _posAdapter.AnalyzeAndWeight(rawQuery);
+        // 2. 词性标注与信息熵分析 (保留原句时序；若存在治理规则则应用停用词/合并/同义词)
+        var weightedTokens = queryRules != null && _posAdapter is JiebaPosAnalysisAdapter jiebaAdapter
+            ? jiebaAdapter.AnalyzeWithRules(rawQuery, queryRules)
+            : _posAdapter.AnalyzeAndWeight(rawQuery);
 
         // 3. 提取原句自然顺序的高权重词元序列 (用于短语滑动窗口)
         var orderedWords = weightedTokens

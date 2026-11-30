@@ -51,13 +51,14 @@ internal class GraphIndexingService : IGraphIndexingService
         var seenNodeIds = new HashSet<string>();  // 去重，避免同文件多次 upsert 同一 tag
         var edges       = new List<GraphEdge>();
 
-        // heading 节点（主动扫描文档标题；若无 Markdown 标题则回退至书籍/小说章节正则提取）
+        // heading 节点（主动扫描文档标题；若无 Markdown 标题则回退至书籍/小说章节正则提取，按行数自适应上限）
         var mdHeadings = ExtractHeadings(markdownContent).ToList();
         if (mdHeadings.Count == 0 && !string.IsNullOrWhiteSpace(markdownContent))
         {
             var novelToc = new NovelChapterTocStrategy();
             var lines = markdownContent.Split('\n');
-            for (int i = 0; i < lines.Length && mdHeadings.Count < 500; i++)
+            int maxHeadings = EntityNerExtractor.ResolveAdaptiveMaxHeadings(lines.Length);
+            for (int i = 0; i < lines.Length && mdHeadings.Count < maxHeadings; i++)
             {
                 var item = novelToc.TryExtractHeading(lines[i].Trim(), i + 1);
                 if (item != null)
@@ -123,8 +124,8 @@ internal class GraphIndexingService : IGraphIndexingService
             edges.Add(new GraphEdge { FromId = nodeId, ToId = resolvedId, Type = type, LineNumber = lineNum });
         }
 
-        // ── 通用命名实体抽取 (NER: 人名/地名/机构/术语) 与段落共现关系 ──
-        var (entities, cooccurrences) = _nerExtractor.Extract(markdownContent, maxEntities: 60, minFrequency: 2);
+        // ── 通用命名实体抽取 (NER: 人名/地名/机构/术语) 与段落共现关系（自适应配额）──
+        var (entities, cooccurrences) = _nerExtractor.Extract(markdownContent, maxEntities: 0, minFrequency: 2);
         foreach (var ent in entities)
         {
             var entityNodeId = $"entity:{ent.Type}:{ent.Name}";

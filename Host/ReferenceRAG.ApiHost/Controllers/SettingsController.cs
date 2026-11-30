@@ -89,6 +89,11 @@ public class SettingsController : ControllerBase
             config.Rerank.ApiKey = MaskKey(config.Rerank.ApiKey);
         }
 
+        if (config.Ner != null && !string.IsNullOrWhiteSpace(config.Ner.HttpApiKey))
+        {
+            config.Ner.HttpApiKey = MaskKey(config.Ner.HttpApiKey);
+        }
+
         if (config.SystemOne != null)
         {
             config.SystemOne.ApiKeyConfigured = !string.IsNullOrWhiteSpace(rawConfig.SystemOne?.ApiKey);
@@ -287,6 +292,20 @@ public class SettingsController : ControllerBase
         if (config.Rerank != null && current.Rerank != null && config.Rerank.ApiKey?.Contains("****") == true)
         {
             config.Rerank.ApiKey = current.Rerank.ApiKey;
+        }
+
+        if (config.Ner != null && current.Ner != null)
+        {
+            if (config.Ner.HttpApiKey?.Contains("****") == true)
+            {
+                config.Ner.HttpApiKey = current.Ner.HttpApiKey;
+            }
+            if (string.IsNullOrWhiteSpace(config.Ner.OnnxModelPath) && !string.IsNullOrWhiteSpace(current.Ner.OnnxModelPath))
+            {
+                config.Ner.OnnxModelName = current.Ner.OnnxModelName;
+                config.Ner.OnnxModelPath = current.Ner.OnnxModelPath;
+                config.Ner.OnnxVocabPath = current.Ner.OnnxVocabPath;
+            }
         }
 
         if (config.SystemOne != null && current.SystemOne != null)
@@ -762,6 +781,72 @@ public class SettingsController : ControllerBase
         }
     }
 
+    [RequireScope("system:write", "Execute")]
+    [HttpPost("test-ner-http")]
+    public async Task<ActionResult> TestNerHttpEndpoint([FromBody] TestNerHttpRequest request, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(request?.EndpointUrl))
+        {
+            return BadRequest(new { success = false, message = "未提供外部 HTTP NLP 端点地址" });
+        }
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        try
+        {
+            using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(8) };
+            var payload = JsonSerializer.Serialize(new { text = "张三丰在武当山创立太极拳。" });
+            using var msg = new HttpRequestMessage(HttpMethod.Post, request.EndpointUrl.Trim())
+            {
+                Content = new StringContent(payload, System.Text.Encoding.UTF8, "application/json")
+            };
+            if (!string.IsNullOrWhiteSpace(request.ApiKey) && !request.ApiKey.Contains("****"))
+                msg.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", request.ApiKey.Trim());
+
+            using var resp = await client.SendAsync(msg, ct);
+            var body = await resp.Content.ReadAsStringAsync(ct);
+            sw.Stop();
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return Ok(new
+                {
+                    success = false,
+                    statusCode = (int)resp.StatusCode,
+                    latencyMs = sw.ElapsedMilliseconds,
+                    error = $"端点返回 HTTP {(int)resp.StatusCode}: {resp.ReasonPhrase}"
+                });
+            }
+
+            int entityCount = 0;
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                if (doc.RootElement.TryGetProperty("entities", out var arr) && arr.ValueKind == JsonValueKind.Array)
+                    entityCount = arr.GetArrayLength();
+            }
+            catch { }
+
+            return Ok(new
+            {
+                success = true,
+                statusCode = (int)resp.StatusCode,
+                latencyMs = sw.ElapsedMilliseconds,
+                entityCount,
+                message = $"HTTP NLP 服务连通成功，返回 {entityCount} 个测试实体"
+            });
+        }
+        catch (Exception ex)
+        {
+            sw.Stop();
+            return Ok(new
+            {
+                success = false,
+                latencyMs = sw.ElapsedMilliseconds,
+                error = ex.Message
+            });
+        }
+    }
+
     /// <summary>
     /// 测试认知增强词法检索后端连通性与评估打分
     /// </summary>
@@ -1022,3 +1107,5 @@ public class SettingsSaveResult
     /// </summary>
     public bool IndexRequiresRebuild { get; set; }
 }
+
+public sealed record TestNerHttpRequest(string EndpointUrl, string? ApiKey = null);

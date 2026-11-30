@@ -1,7 +1,7 @@
 import { defineComponent as _defineComponent } from 'vue';
 import { ref, computed, h, onMounted, onUnmounted, onActivated } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
-import { useMessage, useDialog, NButton, NSpace, NTag, NPopconfirm, NInput, NInputGroup, NRadioGroup, NRadio, NText, NAlert, NCard, NForm, NFormItem, NDataTable, NModal, NSelect } from 'naive-ui';
+import { useMessage, useDialog, NButton, NSpace, NTag, NPopconfirm, NInput, NInputGroup, NRadioGroup, NRadio, NText, NAlert, NCard, NForm, NFormItem, NDataTable, NModal, NSelect, NDropdown } from 'naive-ui';
 import { sourcesApi, knowledgeBasesApi } from '/app/api/index.js';
 import { isDesktop, selectFolder } from '/core/platform.js';
 import { JobCenter } from '/core/jobs/JobCenter.js';
@@ -319,7 +319,7 @@ const component = /*@__PURE__*/ _defineComponent({
             {
                 title: '名称',
                 key: 'name',
-                width: 260,
+                width: 215,
                 render: (row) => {
                     // 名称单行省略、标签另起一行：避免标签撑破 260px 覆盖到「路径」列
                     const renderNameCell = (tags) => h('div', {
@@ -381,35 +381,35 @@ const component = /*@__PURE__*/ _defineComponent({
             {
                 title: '路径',
                 key: 'path',
-                minWidth: 200,
+                minWidth: 130,
                 ellipsis: { tooltip: true }
             },
             {
                 title: '状态',
                 key: 'enabled',
-                width: 80,
+                width: 68,
                 render: (row) => h(NTag, { type: row.enabled ? 'success' : 'default', size: 'small' }, {
                     default: () => row.enabled ? '启用' : '停用'
                 })
             },
             {
-                title: '索引文档数',
+                title: '文档',
                 key: 'fileCount',
-                width: 100,
+                width: 72,
                 // 连接器行同样展示物理计数：计数已由 per-KB kb.db 聚合而来，
                 // 只读行掩盖数字只会让用户以为「又没统计」。
                 render: (row) => (row.fileCount != null ? row.fileCount.toLocaleString() : '-')
             },
             {
-                title: '分块数',
+                title: '分块',
                 key: 'chunkCount',
-                width: 100,
+                width: 78,
                 render: (row) => (row.chunkCount != null ? row.chunkCount.toLocaleString() : '-')
             },
             {
                 title: '操作',
                 key: 'actions',
-                width: 470,
+                width: 248,
                 render: (row) => {
                     const actions = [
                         h(NButton, {
@@ -418,7 +418,7 @@ const component = /*@__PURE__*/ _defineComponent({
                             secondary: true,
                             onClick: () => handleOpenFileManager(row)
                         }, {
-                            default: () => '文件管理'
+                            default: () => '文件'
                         }),
                         h(NButton, {
                             size: 'small',
@@ -431,22 +431,25 @@ const component = /*@__PURE__*/ _defineComponent({
                     ];
 
                     if (isConnectorRow(row)) {
-                        // 连接器由知识库管理；只读能力（文件管理/搜索/探查）保留，写操作收敛
                         actions.push(
-                            h(NButton, {
-                                size: 'small',
-                                type: 'info',
-                                onClick: () => handleInspectSource(row)
-                            }, {
-                                default: () => '探查'
-                            }),
                             h(NButton, {
                                 size: 'small',
                                 type: 'info',
                                 tertiary: true,
                                 onClick: () => goToKnowledgeBases(row)
                             }, {
-                                default: () => '去知识库管理'
+                                default: () => '知识库'
+                            }),
+                            h(NDropdown, {
+                                trigger: 'click',
+                                options: [
+                                    { label: '探查源结构', key: 'inspect' }
+                                ],
+                                onSelect: (key) => {
+                                    if (key === 'inspect') handleInspectSource(row);
+                                }
+                            }, {
+                                default: () => h(NButton, { size: 'small', quaternary: true }, { default: () => '⋯' })
                             })
                         );
                     } else {
@@ -457,39 +460,30 @@ const component = /*@__PURE__*/ _defineComponent({
                                 tertiary: true,
                                 onClick: () => openLinkModal(row)
                             }, {
-                                default: () => '挂载到知识库'
+                                default: () => '挂载'
                             }),
-                            h(NButton, {
-                                size: 'small',
-                                onClick: () => handleEdit(row)
+                            h(NDropdown, {
+                                trigger: 'click',
+                                options: [
+                                    { label: '编辑', key: 'edit' },
+                                    { label: '探查', key: 'inspect' },
+                                    { label: row.enabled ? '停用' : '启用', key: 'toggle' },
+                                    { type: 'divider', key: 'd1' },
+                                    { label: '删除', key: 'delete' }
+                                ],
+                                onSelect: (key) => {
+                                    if (key === 'edit') handleEdit(row);
+                                    else if (key === 'inspect') handleInspectSource(row);
+                                    else if (key === 'toggle') handleToggle(row);
+                                    else if (key === 'delete') handleDelete(row);
+                                }
                             }, {
-                                default: () => '编辑'
-                            }),
-                            h(NButton, {
-                                size: 'small',
-                                type: 'info',
-                                onClick: () => handleInspectSource(row)
-                            }, {
-                                default: () => '探查'
-                            }),
-                            h(NButton, {
-                                size: 'small',
-                                type: row.enabled ? 'warning' : 'primary',
-                                onClick: () => handleToggle(row)
-                            }, {
-                                default: () => row.enabled ? '停用' : '启用'
-                            }),
-                            h(NButton, {
-                                size: 'small',
-                                type: 'error',
-                                onClick: () => handleDelete(row)
-                            }, {
-                                default: () => '删除'
+                                default: () => h(NButton, { size: 'small', quaternary: true }, { default: () => '更多 ▾' })
                             })
                         );
                     }
 
-                    return h(NSpace, { size: 'small' }, { default: () => actions });
+                    return h(NSpace, { size: 4, wrap: false }, { default: () => actions });
                 }
             }
         ];
@@ -860,7 +854,6 @@ component.template = `
       <n-data-table
         v-else
         :columns="columns"
-        :scroll-x="1260"
         :data="sources"
         :loading="loading"
         :bordered="false"

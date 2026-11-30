@@ -15,6 +15,7 @@ public class GraphEdge
     public string ToId { get; set; } = "";
     public string Type { get; set; } = "wikilink";
     public int LineNumber { get; set; }
+    public string Origin { get; set; } = "auto";
 }
 
 public class GraphTraversalResult

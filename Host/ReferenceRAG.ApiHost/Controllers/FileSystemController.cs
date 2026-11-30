@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
+using System.Text.RegularExpressions;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.DependencyInjection;
@@ -424,6 +426,76 @@ public sealed class FileSystemController : ControllerBase
         {
             _logger.LogError(ex, "文件搜索异常: {Pattern}", query.Pattern);
             return StatusCode(StatusCodes.Status500InternalServerError, new { error = $"搜索失败: {ex.Message}" });
+        }
+    }
+
+    /// <summary>
+    /// 单文件全量轻量行号检索：仅返回命中行号集合，避免大文档多命中时返回整行上下文导致 JSON 膨胀与 200/500 条截断。
+    /// </summary>
+    [HttpPost("search-lines")]
+    public async Task<IActionResult> SearchFileLines([FromBody] SingleFileLineSearchRequest req, CancellationToken ct)
+    {
+        if (req == null || string.IsNullOrWhiteSpace(req.Path))
+            return BadRequest(new { error = "文件路径不能为空" });
+        if (string.IsNullOrWhiteSpace(req.Pattern))
+            return BadRequest(new { error = "搜索关键词或模式不能为空" });
+
+        string normalized;
+        try { normalized = FileBrowserPath.Normalize(req.Path); }
+        catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
+
+        if (!TryAuthorizeSandboxPath(normalized, req.SourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
+            return sandboxErr!;
+
+        if (!System.IO.File.Exists(normalized))
+            return NotFound(new { error = $"文件不存在: {normalized}" });
+
+        if (req.IsRegex)
+        {
+            try
+            {
+                _ = RegexLineSearchStrategy.CreateRegex(req.Pattern, req.CaseSensitive);
+            }
+            catch (ArgumentException ex)
+            {
+                return BadRequest(new { error = $"正则表达式无效: {ex.Message}" });
+            }
+        }
+
+        try
+        {
+            var result = await SingleFileLineSearchEngine.ExecuteAsync(
+                new SingleFileLineSearchOptions(
+                    FilePath: normalized,
+                    Pattern: req.Pattern,
+                    IsRegex: req.IsRegex,
+                    CaseSensitive: req.CaseSensitive,
+                    MaxMatchedLines: req.MaxMatches,
+                    MaxFileSizeBytes: 100L * 1024 * 1024),
+                ct);
+
+            if (!result.Success)
+                return BadRequest(new { error = result.ErrorMessage ?? "检索失败" });
+
+            return Ok(new
+            {
+                success = true,
+                totalMatches = result.TotalMatchedLines,
+                totalOccurrences = result.TotalOccurrences,
+                totalLinesScanned = result.TotalLinesScanned,
+                truncated = result.Truncated,
+                elapsedMs = result.ElapsedMs,
+                strategyUsed = result.StrategyUsed,
+                encoding = result.EncodingName,
+                lineNumbers = result.LineNumbers,
+                lineHitCounts = result.LineHitCounts
+            });
+        }
+        catch (OperationCanceledException) { throw; }
+        catch (Exception ex)
+        {
+            _logger.LogError(ex, "单文件全量行号检索异常: {Path}, {Pattern}", normalized, req.Pattern);
+            return StatusCode(StatusCodes.Status500InternalServerError, new { error = $"检索失败: {ex.Message}" });
         }
     }
 
@@ -927,4 +999,13 @@ public sealed record CreateDirectoryResponse(
     bool Success,
     string Path,
     string Message
+);
+
+public sealed record SingleFileLineSearchRequest(
+    string Path,
+    string Pattern,
+    bool IsRegex = false,
+    bool CaseSensitive = false,
+    string? SourcePath = null,
+    int MaxMatches = 20000
 );

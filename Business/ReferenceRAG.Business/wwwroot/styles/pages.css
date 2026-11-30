@@ -793,14 +793,78 @@ body.light-theme {
   --mc-dim: rgba(0, 0, 0, 0.5);
 }
 
-/* P2-2: 移动态触控目标——按钮最小 44×44px 命中区（仅 <768px，桌面像素级不变） */
+/* P2-2: 移动态触控目标——按按钮尺寸分层（仅 <768px，桌面像素级不变） */
 @media (max-width: 767px) {
-  .n-button {
+  .n-button:not(.n-button--tiny-type):not(.n-button--small-type) {
     min-height: 44px;
     min-width: 44px;
+  }
+  .n-button.n-button--small-type {
+    min-height: 32px;
+    min-width: 32px;
+  }
+  .n-button.n-button--tiny-type {
+    min-height: 28px;
+    min-width: 28px;
   }
   .n-tabs-tab {
     padding-top: 10px;
     padding-bottom: 10px;
   }
+}
+
+/* 全局横向 / 纵向细滚动条样式（深浅主题自适应，去除原生刺眼白条） */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(255, 255, 255, 0.16) transparent;
+}
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+*::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+}
+*::-webkit-scrollbar-thumb:hover {
+  background: rgba(99, 226, 183, 0.45);
+}
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+body.light-theme * {
+  scrollbar-color: rgba(0, 0, 0, 0.18) transparent;
+}
+body.light-theme *::-webkit-scrollbar-thumb {
+  background: rgba(0, 0, 0, 0.18);
+}
+body.light-theme *::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 160, 88, 0.45);
+}
+
+/* 阅读器 Markdown 渲染模式选中行常驻高亮 */
+.markdown-preview-content [data-line] {
+  transition: background 0.2s ease;
+  border-radius: 4px;
+}
+.markdown-preview-content [data-line].reader-active-line {
+  background: rgba(24, 160, 88, 0.14);
+  border-left: 3px solid #18a058;
+  padding-left: 10px;
+}
+
+/* 全局悬浮提示条（n-message）半透明毛玻璃，避免完全遮挡底层正文 */
+.n-message-container .n-message {
+  background-color: rgba(40, 40, 46, 0.72) !important;
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+body.light-theme .n-message-container .n-message {
+  background-color: rgba(255, 255, 255, 0.78) !important;
+  border: 1px solid rgba(0, 0, 0, 0.08);
 }

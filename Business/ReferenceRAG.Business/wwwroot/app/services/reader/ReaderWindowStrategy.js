@@ -68,6 +68,14 @@ export class ReaderWindowStrategy {
         this.cache.clear();
     }
 
+    setMaxLines(maxLines) {
+        const parsed = Math.floor(Number(maxLines));
+        if (Number.isFinite(parsed) && parsed >= 500 && parsed <= 20000) {
+            this.maxLines = parsed;
+        }
+        return this.maxLines;
+    }
+
     /** 优先命中缓存，未命中返回 null 由调用方发起请求 */
     resolveChunk(startLine, endLine) {
         return this.cache.get(startLine, endLine);

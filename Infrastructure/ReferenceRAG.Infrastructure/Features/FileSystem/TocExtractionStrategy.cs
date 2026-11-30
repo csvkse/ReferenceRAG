@@ -62,6 +62,14 @@ public sealed partial class NovelChapterTocStrategy : ITocExtractionStrategy
     [GeneratedRegex(@"^(?:序|序言|序章|楔子|引子|前言|后记|尾声|番外(?:篇)?|Prologue|Epilogue|Preface)(?:[\s:：\-]+.*)?$", RegexOptions.IgnoreCase)]
     private static partial Regex SpecialSectionRegex();
 
+    // 中文数字序号章回（如：一　青衫磊落险峰行、三 十　挥洒缚豪英）
+    [GeneratedRegex(@"^[一二三四五六七八九十百千万零〇]{1,6}(?:\s[一二三四五六七八九十百千万零〇]{1,4})?[\s\u3000]+\S.{0,45}$")]
+    private static partial Regex ChineseNumeralChapterRegex();
+
+    // 独占一行的纯中文数字序号章节（如：一、二、十一，常见于无副标题的中短篇小说）
+    [GeneratedRegex(@"^[一二三四五六七八九十百]{1,4}$")]
+    private static partial Regex StandaloneChineseNumeralRegex();
+
     public bool CanHandle(string extension, bool isMarkdown) => !isMarkdown;
 
     public HeadingOutlineItem? TryExtractHeading(string trimmedLine, int lineNumber)
@@ -75,6 +83,13 @@ public sealed partial class NovelChapterTocStrategy : ITocExtractionStrategy
             return new HeadingOutlineItem(1, clean, lineNumber);
         }
         if (ChapterRegex().IsMatch(clean) || SpecialSectionRegex().IsMatch(clean))
+        {
+            return new HeadingOutlineItem(2, clean, lineNumber);
+        }
+        if ((ChineseNumeralChapterRegex().IsMatch(clean) || StandaloneChineseNumeralRegex().IsMatch(clean))
+            && !clean.EndsWith('。')
+            && !clean.EndsWith('”')
+            && !clean.EndsWith('」'))
         {
             return new HeadingOutlineItem(2, clean, lineNumber);
         }

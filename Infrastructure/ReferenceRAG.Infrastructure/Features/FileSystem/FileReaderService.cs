@@ -274,7 +274,8 @@ public sealed partial class FileReaderService : IFileReaderService
         var inCodeBlock = false;
 
         var detectedEncoding = await TextEncodingAdapter.DetectFileEncodingAsync(normalizedPath, ct);
-        ITocExtractionStrategy tocStrategy = isMarkdown ? new MarkdownTocStrategy() : new NovelChapterTocStrategy();
+        var markdownTocStrategy = new MarkdownTocStrategy();
+        var novelTocStrategy = new NovelChapterTocStrategy();
         const int maxHeadings = 5000;
 
         await using var fs = new FileStream(normalizedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
@@ -328,10 +329,13 @@ public sealed partial class FileReaderService : IFileReaderService
                 continue;
             }
 
-            // 4. 策略模式提取大纲标题 (Markdown # 标题 或 小说/书籍章节标题)
+            // 4. 策略模式提取大纲标题 (Markdown # 标题优先，并兼容小说/书籍章节标题)
             if (!inCodeBlock && headings.Count < maxHeadings)
             {
-                var heading = tocStrategy.TryExtractHeading(line.Trim(), totalLines);
+                var trimmedLine = line.Trim();
+                var heading = isMarkdown
+                    ? (markdownTocStrategy.TryExtractHeading(trimmedLine, totalLines) ?? novelTocStrategy.TryExtractHeading(trimmedLine, totalLines))
+                    : (novelTocStrategy.TryExtractHeading(trimmedLine, totalLines) ?? markdownTocStrategy.TryExtractHeading(trimmedLine, totalLines));
                 if (heading != null)
                 {
                     headings.Add(heading);

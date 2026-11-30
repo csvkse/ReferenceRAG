@@ -6,6 +6,7 @@ import {
 } from 'naive-ui';
 import { apiKeysApi, knowledgeBasesApi, settingsApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbModelLabel } from '/shared/kb-label.js';
+import { useBreakpoints } from '/core/responsive.js';
 
 const EXPECTED_CATALOG_MODULES = ['chat', 'search', 'files', 'ocr', 'sources', 'index', 'models', 'system'];
 
@@ -14,6 +15,7 @@ const component = /*@__PURE__*/ _defineComponent({
     setup(__props, { expose: __expose }) {
         __expose();
         const message = useMessage();
+        const { isMobile } = useBreakpoints();
 
         const keys = ref([]);
         const loading = ref(false);
@@ -688,7 +690,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const __returned__ = {
-            keys, loading, metaCatalog, catalogDriftWarning, configuredServicePort, isDesktopOrigin,
+            isMobile, keys, loading, metaCatalog, catalogDriftWarning, configuredServicePort, isDesktopOrigin,
             showModal, isEdit, submitting, form, kbLabel,
             showSecretModal, createdSecret, showGuideModal, guideKey, mcpConfigJson,
             columns, loadKeys, openCreateModal, openEditModal, handleSave, handleToggle,
@@ -730,7 +732,32 @@ component.template = `
         为第三方应用、AI Agent（如 Cursor、Claude Desktop、Dify）及内部系统分配独立的细粒度访问凭证，支持 REST API 二级动作与 MCP 协议功能模块化统一授权、有效期控制与数据源分流。
       </n-text>
 
+      <div v-if="isMobile" style="display: flex; flex-direction: column; gap: 10px">
+        <div
+          v-for="row in keys"
+          :key="row.id"
+          style="border: 1px solid rgba(128,128,128,0.2); border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 8px"
+        >
+          <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px">
+            <n-text strong style="font-size: 14px">{{ row.name }}</n-text>
+            <n-tag size="tiny" :type="row.isEnabled ? 'success' : 'error'">{{ row.isEnabled ? '启用' : '停用' }}</n-tag>
+          </div>
+          <div style="font-size: 12px; opacity: 0.75">前缀: <code>{{ row.keyPrefix }}...</code></div>
+          <n-space :size="6">
+            <n-button size="tiny" secondary @click="openGuide(row)">接入指南</n-button>
+            <n-button size="tiny" type="primary" secondary @click="openEditModal(row)">编辑权限</n-button>
+            <n-button size="tiny" secondary @click="handleToggle(row)">{{ row.isEnabled ? '停用' : '启用' }}</n-button>
+            <n-popconfirm @positive-click="handleDelete(row)">
+              <template #trigger>
+                <n-button size="tiny" type="error" secondary>删除</n-button>
+              </template>
+              确定要彻底删除 API Key「{{ row.name }}」吗？
+            </n-popconfirm>
+          </n-space>
+        </div>
+      </div>
       <n-data-table
+        v-else
         :columns="columns"
         :scroll-x="1360"
         :data="keys"

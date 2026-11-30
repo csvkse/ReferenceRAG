@@ -90,15 +90,19 @@ export class ReaderViewportSentinel {
 
         let triggered = null;
         if (snapshot.isAtEnd && this.onReachEnd) {
-            triggered = 'end';
-            this._lastTriggerAt = now;
-            this._armed = false;
-            this.onReachEnd(snapshot);
+            const accepted = this.onReachEnd(snapshot);
+            if (accepted !== false) {
+                triggered = 'end';
+                this._lastTriggerAt = now;
+                this._armed = false;
+            }
         } else if (snapshot.isAtStart && this.onReachStart) {
-            triggered = 'start';
-            this._lastTriggerAt = now;
-            this._armed = false;
-            this.onReachStart(snapshot);
+            const accepted = this.onReachStart(snapshot);
+            if (accepted !== false) {
+                triggered = 'start';
+                this._lastTriggerAt = now;
+                this._armed = false;
+            }
         }
         return { snapshot, triggered };
     }

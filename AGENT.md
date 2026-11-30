@@ -274,4 +274,24 @@ git branch -d feature-xxx
 1. **`git clean` 免疫机制**：虽然 `.worktrees/` 在 `.gitignore` 中，但 Git 会识别内部的 `.git` 指针并视其为嵌套仓库，在主工作区执行 `git clean -fdx` 时会自动跳过（`Would skip repository`），不会误删工作树代码。
 2. **分支唯一性冲突防范**：若创建工作树时提示 `fatal: '...' is already checked out at '...'`，说明该分支已在另一个工作树中挂载，不可重复检出。
 
+---
+
+## 8. 前端热更新快速部署规范 (-FrontendOnly)
+
+由于本项目前端采用 **原生 ESM 无打包架构**（直接托管 `Business/ReferenceRAG.Business/wwwroot/`），开发容器已内置 **3~5 秒前端热补丁通道**（无需重新编译 .NET 或重启 Docker 容器）：
+
+```powershell
+# 仅修改了 Business/ReferenceRAG.Business/wwwroot/ 下的前端文件时使用：
+pwsh scripts/deploy-linux.ps1 -FrontendOnly
+
+# 若工作区同时存在未提交的后端 .cs 改动，但本次只想热更新前端验证时：
+pwsh scripts/deploy-linux.ps1 -FrontendOnly -Force
+
+# Windows 未安装 pwsh 时可使用系统自带 powershell：
+powershell -ExecutionPolicy Bypass -File scripts/deploy-linux.ps1 -Mode Dev -FrontendOnly -Force
+```
+
+- **工作机制**：直接打包 `wwwroot/` 并通过 SSH 流式解压覆盖至宿主机工作区及运行中容器的 `/app/wwwroot` 目录；完成后在浏览器按 `Ctrl+F5` 强刷即可立即生效。
+- **防呆门禁**：默认当检测到未提交的后端 `.cs`/`.csproj`/`.sln` 改动时会自动拦截，防止误用纯前端同步遗漏后端变更（确需跳过时显式传 `-Force`）。
+
 

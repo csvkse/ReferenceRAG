@@ -45,19 +45,48 @@ public class SqliteGraphStore : IGraphStore, IDisposable
                 title    TEXT NOT NULL DEFAULT '',
                 type     TEXT NOT NULL DEFAULT 'document',
                 chunk_ids TEXT NOT NULL DEFAULT '[]',
-                metadata  TEXT NOT NULL DEFAULT '{}'
+                metadata  TEXT NOT NULL DEFAULT '{}',
+                origin    TEXT NOT NULL DEFAULT 'auto'
             );
             CREATE TABLE IF NOT EXISTS graph_edges (
                 from_id     TEXT NOT NULL,
                 to_id       TEXT NOT NULL,
                 type        TEXT NOT NULL DEFAULT 'wikilink',
                 line_number INTEGER NOT NULL DEFAULT 0,
+                origin      TEXT NOT NULL DEFAULT 'auto',
                 PRIMARY KEY (from_id, to_id, type)
             );
             CREATE INDEX IF NOT EXISTS idx_edges_from ON graph_edges(from_id);
             CREATE INDEX IF NOT EXISTS idx_edges_to   ON graph_edges(to_id);
             """;
         cmd.ExecuteNonQuery();
+
+        EnsureOriginColumn(_connection, "graph_nodes");
+        EnsureOriginColumn(_connection, "graph_edges");
+    }
+
+    internal static void EnsureOriginColumn(SqliteConnection conn, string tableName)
+    {
+        using var check = conn.CreateCommand();
+        check.CommandText = $"PRAGMA table_info({tableName});";
+        bool hasOrigin = false;
+        using (var r = check.ExecuteReader())
+        {
+            while (r.Read())
+            {
+                if (string.Equals(r.GetString(1), "origin", StringComparison.OrdinalIgnoreCase))
+                {
+                    hasOrigin = true;
+                    break;
+                }
+            }
+        }
+        if (!hasOrigin)
+        {
+            using var alter = conn.CreateCommand();
+            alter.CommandText = $"ALTER TABLE {tableName} ADD COLUMN origin TEXT NOT NULL DEFAULT 'auto';";
+            alter.ExecuteNonQuery();
+        }
     }
 
     public async Task UpsertNodeAsync(GraphNode node, CancellationToken ct = default)
@@ -65,21 +94,27 @@ public class SqliteGraphStore : IGraphStore, IDisposable
         await _lock.WaitAsync(ct);
         try
         {
+            var origin = node.Metadata.TryGetValue("origin", out var o) &&
+                         string.Equals(o, "manual", StringComparison.OrdinalIgnoreCase)
+                ? "manual"
+                : "auto";
             using var cmd = _connection.CreateCommand();
             cmd.CommandText = """
-                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
-                VALUES (@id, @title, @type, @chunkIds, @metadata)
+                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata, origin)
+                VALUES (@id, @title, @type, @chunkIds, @metadata, @origin)
                 ON CONFLICT(id) DO UPDATE SET
                     title     = excluded.title,
                     type      = excluded.type,
                     chunk_ids = excluded.chunk_ids,
-                    metadata  = excluded.metadata
+                    metadata  = excluded.metadata,
+                    origin    = CASE WHEN excluded.origin = 'manual' THEN 'manual' ELSE graph_nodes.origin END
                 """;
             cmd.Parameters.AddWithValue("@id", node.Id);
             cmd.Parameters.AddWithValue("@title", node.Title);
             cmd.Parameters.AddWithValue("@type", node.Type);
             cmd.Parameters.AddWithValue("@chunkIds", JsonSerializer.Serialize(node.ChunkIds));
             cmd.Parameters.AddWithValue("@metadata", JsonSerializer.Serialize(node.Metadata));
+            cmd.Parameters.AddWithValue("@origin", origin);
             cmd.ExecuteNonQuery();
         }
         finally { _lock.Release(); }
@@ -94,14 +129,17 @@ public class SqliteGraphStore : IGraphStore, IDisposable
             using var cmd = _connection.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """
-                INSERT INTO graph_edges (from_id, to_id, type, line_number)
-                VALUES (@from, @to, @type, @line)
-                ON CONFLICT(from_id, to_id, type) DO UPDATE SET line_number = excluded.line_number
+                INSERT INTO graph_edges (from_id, to_id, type, line_number, origin)
+                VALUES (@from, @to, @type, @line, @origin)
+                ON CONFLICT(from_id, to_id, type) DO UPDATE SET
+                    line_number = excluded.line_number,
+                    origin      = CASE WHEN excluded.origin = 'manual' THEN 'manual' ELSE graph_edges.origin END
                 """;
             var pFrom = cmd.Parameters.Add("@from", SqliteType.Text);
             var pTo   = cmd.Parameters.Add("@to",   SqliteType.Text);
             var pType = cmd.Parameters.Add("@type", SqliteType.Text);
             var pLine = cmd.Parameters.Add("@line", SqliteType.Integer);
+            var pOrigin = cmd.Parameters.Add("@origin", SqliteType.Text);
 
             foreach (var e in edges)
             {
@@ -109,6 +147,7 @@ public class SqliteGraphStore : IGraphStore, IDisposable
                 pTo.Value   = e.ToId;
                 pType.Value = e.Type;
                 pLine.Value = e.LineNumber;
+                pOrigin.Value = string.Equals(e.Origin, "manual", StringComparison.OrdinalIgnoreCase) ? "manual" : "auto";
                 cmd.ExecuteNonQuery();
             }
             tx.Commit();
@@ -213,7 +252,7 @@ public class SqliteGraphStore : IGraphStore, IDisposable
             Exec("DELETE FROM graph_nodes WHERE id LIKE @p ESCAPE '\\'",
                 c => c.Parameters.AddWithValue("@p", prefix));
 
-            // ── 写节点（文件节点 + heading/tag/external 节点）──
+            // ── 写节点（复用单条 Prepared Command，消除大文档循环内 CreateCommand 开销）──
             const string upsertNodeSql = """
                 INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
                 VALUES (@id, @title, @type, @chunkIds, @metadata)
@@ -224,21 +263,29 @@ public class SqliteGraphStore : IGraphStore, IDisposable
                     metadata  = excluded.metadata
                 """;
 
-            void UpsertNode(GraphNode node)
+            using (var nc = _connection.CreateCommand())
             {
-                using var c = _connection.CreateCommand();
-                c.CommandText = upsertNodeSql;
-                c.Transaction = tx;
-                c.Parameters.AddWithValue("@id",       node.Id);
-                c.Parameters.AddWithValue("@title",    node.Title);
-                c.Parameters.AddWithValue("@type",     node.Type);
-                c.Parameters.AddWithValue("@chunkIds", JsonSerializer.Serialize(node.ChunkIds));
-                c.Parameters.AddWithValue("@metadata", JsonSerializer.Serialize(node.Metadata));
-                c.ExecuteNonQuery();
-            }
+                nc.CommandText = upsertNodeSql;
+                nc.Transaction = tx;
+                var pId = nc.Parameters.Add("@id", SqliteType.Text);
+                var pTitle = nc.Parameters.Add("@title", SqliteType.Text);
+                var pType = nc.Parameters.Add("@type", SqliteType.Text);
+                var pChunks = nc.Parameters.Add("@chunkIds", SqliteType.Text);
+                var pMeta = nc.Parameters.Add("@metadata", SqliteType.Text);
 
-            UpsertNode(fileNode);
-            foreach (var n in nodeList) UpsertNode(n);
+                void BindAndExec(GraphNode node)
+                {
+                    pId.Value = node.Id;
+                    pTitle.Value = node.Title;
+                    pType.Value = node.Type;
+                    pChunks.Value = JsonSerializer.Serialize(node.ChunkIds);
+                    pMeta.Value = JsonSerializer.Serialize(node.Metadata);
+                    nc.ExecuteNonQuery();
+                }
+
+                BindAndExec(fileNode);
+                foreach (var n in nodeList) BindAndExec(n);
+            }
 
             // ── 写边 ──
             if (edgeList.Count > 0)
@@ -384,6 +431,180 @@ public class SqliteGraphStore : IGraphStore, IDisposable
         finally { _lock.Release(); }
     }
 
+    public async Task ClearAutoGeneratedAsync(CancellationToken ct = default)
+    {
+        await _lock.WaitAsync(ct);
+        try
+        {
+            ClearAutoGeneratedOnConnection(_connection);
+        }
+        finally { _lock.Release(); }
+    }
+
+    internal static void ClearAutoGeneratedOnConnection(SqliteConnection conn)
+    {
+        EnsureOriginColumn(conn, "graph_nodes");
+        EnsureOriginColumn(conn, "graph_edges");
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM graph_edges WHERE origin != 'manual'; DELETE FROM graph_nodes WHERE origin != 'manual';";
+        cmd.ExecuteNonQuery();
+    }
+
+    public async Task<int> ApplyCurationRulesInPlaceAsync(
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet rules,
+        CancellationToken ct = default)
+    {
+        await _lock.WaitAsync(ct);
+        try
+        {
+            return ApplyCurationRulesOnConnection(_connection, rules);
+        }
+        finally { _lock.Release(); }
+    }
+
+    internal static int ApplyCurationRulesOnConnection(
+        SqliteConnection conn,
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet rules)
+    {
+        EnsureOriginColumn(conn, "graph_nodes");
+        EnsureOriginColumn(conn, "graph_edges");
+        int affected = 0;
+        using var tx = conn.BeginTransaction();
+
+        // 1. 删除停用词对应的自动实体节点及其边
+        foreach (var sw in rules.Stopwords)
+        {
+            using var delE = conn.CreateCommand();
+            delE.Transaction = tx;
+            delE.CommandText = "DELETE FROM graph_edges WHERE origin != 'manual' AND (from_id IN (SELECT id FROM graph_nodes WHERE title = @t AND origin != 'manual' AND type != 'document') OR to_id IN (SELECT id FROM graph_nodes WHERE title = @t AND origin != 'manual' AND type != 'document'))";
+            delE.Parameters.AddWithValue("@t", sw);
+            affected += delE.ExecuteNonQuery();
+
+            using var delN = conn.CreateCommand();
+            delN.Transaction = tx;
+            delN.CommandText = "DELETE FROM graph_nodes WHERE title = @t AND origin != 'manual' AND type != 'document'";
+            delN.Parameters.AddWithValue("@t", sw);
+            affected += delN.ExecuteNonQuery();
+        }
+
+        // 2. 类型修正
+        foreach (var kv in rules.TypeOverrides)
+        {
+            using var upd = conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE graph_nodes SET type = @type WHERE title = @t AND type != 'document' AND type != 'heading'";
+            upd.Parameters.AddWithValue("@type", kv.Value);
+            upd.Parameters.AddWithValue("@t", kv.Key);
+            affected += upd.ExecuteNonQuery();
+        }
+
+        // 3. 别名归并：把 alias 节点边重指向标准节点，并删除旧 alias 节点
+        foreach (var kv in rules.Aliases)
+        {
+            string aliasTitle = kv.Key;
+            string canonicalTitle = kv.Value;
+
+            string? targetId = null;
+            using (var findTarget = conn.CreateCommand())
+            {
+                findTarget.Transaction = tx;
+                findTarget.CommandText = "SELECT id FROM graph_nodes WHERE title = @t AND type != 'document' LIMIT 1";
+                findTarget.Parameters.AddWithValue("@t", canonicalTitle);
+                using var r = findTarget.ExecuteReader();
+                if (r.Read()) targetId = r.GetString(0);
+            }
+
+            var aliasIds = new List<(string Id, string Type)>();
+            using (var findAlias = conn.CreateCommand())
+            {
+                findAlias.Transaction = tx;
+                findAlias.CommandText = "SELECT id, type FROM graph_nodes WHERE title = @t AND type != 'document'";
+                findAlias.Parameters.AddWithValue("@t", aliasTitle);
+                using var r = findAlias.ExecuteReader();
+                while (r.Read()) aliasIds.Add((r.GetString(0), r.GetString(1)));
+            }
+
+            if (aliasIds.Count == 0) continue;
+
+            if (targetId == null)
+            {
+                var inferredType = rules.Whitelist.GetValueOrDefault(canonicalTitle) ?? aliasIds[0].Type;
+                targetId = $"entity:{inferredType}:{canonicalTitle}";
+                using var insTarget = conn.CreateCommand();
+                insTarget.Transaction = tx;
+                insTarget.CommandText = "INSERT OR IGNORE INTO graph_nodes (id, title, type, chunk_ids, metadata, origin) VALUES (@id, @title, @type, '[]', '{}', 'auto')";
+                insTarget.Parameters.AddWithValue("@id", targetId);
+                insTarget.Parameters.AddWithValue("@title", canonicalTitle);
+                insTarget.Parameters.AddWithValue("@type", inferredType);
+                insTarget.ExecuteNonQuery();
+            }
+
+            foreach (var (aid, _) in aliasIds)
+            {
+                if (string.Equals(aid, targetId, StringComparison.Ordinal)) continue;
+
+                using var mvOut = conn.CreateCommand();
+                mvOut.Transaction = tx;
+                mvOut.CommandText = """
+                    INSERT OR IGNORE INTO graph_edges (from_id, to_id, type, line_number, origin)
+                    SELECT @tid, to_id, type, line_number, origin FROM graph_edges WHERE from_id = @aid AND to_id != @tid;
+                    INSERT OR IGNORE INTO graph_edges (from_id, to_id, type, line_number, origin)
+                    SELECT from_id, @tid, type, line_number, origin FROM graph_edges WHERE to_id = @aid AND from_id != @tid;
+                    DELETE FROM graph_edges WHERE from_id = @aid OR to_id = @aid;
+                    DELETE FROM graph_nodes WHERE id = @aid AND origin != 'manual';
+                    """;
+                mvOut.Parameters.AddWithValue("@tid", targetId);
+                mvOut.Parameters.AddWithValue("@aid", aid);
+                affected += mvOut.ExecuteNonQuery();
+            }
+        }
+
+        // 4. 白名单实体补建
+        foreach (var kv in rules.Whitelist)
+        {
+            var id = $"entity:{kv.Value}:{kv.Key}";
+            using var ins = conn.CreateCommand();
+            ins.Transaction = tx;
+            ins.CommandText = """
+                INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata, origin)
+                VALUES (@id, @title, @type, '[]', '{}', 'manual')
+                ON CONFLICT(id) DO NOTHING
+                """;
+            ins.Parameters.AddWithValue("@id", id);
+            ins.Parameters.AddWithValue("@title", kv.Key);
+            ins.Parameters.AddWithValue("@type", kv.Value);
+            affected += ins.ExecuteNonQuery();
+        }
+
+        tx.Commit();
+        return affected;
+    }
+
+    public async Task ReplayManualOverridesAsync(
+        ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet rules,
+        CancellationToken ct = default)
+    {
+        await ApplyCurationRulesInPlaceAsync(rules, ct);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            CleanupDanglingManualEdgesOnConnection(_connection);
+        }
+        finally { _lock.Release(); }
+    }
+
+    internal static void CleanupDanglingManualEdgesOnConnection(SqliteConnection conn)
+    {
+        using var cmd = conn.CreateCommand();
+        // 清理因文档被删除而产生的悬空手工边（仅当端点已彻底不存在时）
+        cmd.CommandText = """
+            DELETE FROM graph_edges
+            WHERE origin = 'manual'
+              AND (from_id NOT IN (SELECT id FROM graph_nodes) OR to_id NOT IN (SELECT id FROM graph_nodes));
+            """;
+        cmd.ExecuteNonQuery();
+    }
+
     public async Task<int> CleanupOrphanNodesAsync(IEnumerable<string> validFileNodeIds, CancellationToken ct = default)
     {
         var validSet = validFileNodeIds.ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -525,6 +746,303 @@ public class SqliteGraphStore : IGraphStore, IDisposable
             .Replace("\\", "\\\\")
             .Replace("%", "\\%")
             .Replace("_", "\\_");
+    }
+
+    public async Task<Dictionary<string, string>> GetDocumentHashesAsync(CancellationToken ct = default)
+    {
+        await _lock.WaitAsync(ct);
+        try { return GetDocumentHashesInternal(_connection); }
+        finally { _lock.Release(); }
+    }
+
+    internal static Dictionary<string, string> GetDocumentHashesInternal(SqliteConnection conn)
+    {
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT id, metadata FROM graph_nodes WHERE type = 'document'";
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            var id = r.GetString(0);
+            var metaJson = r.IsDBNull(1) ? "{}" : r.GetString(1);
+            var meta = JsonSerializer.Deserialize<Dictionary<string, string>>(metaJson);
+            if (meta != null && meta.TryGetValue("contentHash", out var hash) && !string.IsNullOrEmpty(hash))
+            {
+                map[id] = hash;
+            }
+        }
+        return map;
+    }
+
+    public async Task UpsertBatchFileGraphsAsync(IReadOnlyList<FileGraphUpsertItem> batch, CancellationToken ct = default)
+    {
+        if (batch == null || batch.Count == 0) return;
+        await _lock.WaitAsync(ct);
+        try { UpsertBatchFileGraphsInternal(_connection, batch); }
+        finally { _lock.Release(); }
+    }
+
+    internal static void UpsertBatchFileGraphsInternal(SqliteConnection conn, IReadOnlyList<FileGraphUpsertItem> batch)
+    {
+        if (batch == null || batch.Count == 0) return;
+        using (var pragma = conn.CreateCommand())
+        {
+            pragma.CommandText = "PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY; PRAGMA cache_size = -65536;";
+            pragma.ExecuteNonQuery();
+        }
+
+        using var tx = conn.BeginTransaction();
+
+        using var delOutCmd = conn.CreateCommand();
+        delOutCmd.Transaction = tx;
+        delOutCmd.CommandText = "DELETE FROM graph_edges WHERE from_id = @id";
+        var pDelOutId = delOutCmd.Parameters.Add("@id", SqliteType.Text);
+
+        using var delSubEdgeCmd = conn.CreateCommand();
+        delSubEdgeCmd.Transaction = tx;
+        delSubEdgeCmd.CommandText = "DELETE FROM graph_edges WHERE from_id LIKE @p ESCAPE '\\' OR to_id LIKE @p ESCAPE '\\'";
+        var pDelSubEdge = delSubEdgeCmd.Parameters.Add("@p", SqliteType.Text);
+
+        using var delSubNodeCmd = conn.CreateCommand();
+        delSubNodeCmd.Transaction = tx;
+        delSubNodeCmd.CommandText = "DELETE FROM graph_nodes WHERE id LIKE @p ESCAPE '\\'";
+        var pDelSubNode = delSubNodeCmd.Parameters.Add("@p", SqliteType.Text);
+
+        using var nc = conn.CreateCommand();
+        nc.Transaction = tx;
+        nc.CommandText = """
+            INSERT INTO graph_nodes (id, title, type, chunk_ids, metadata)
+            VALUES (@id, @title, @type, @chunkIds, @metadata)
+            ON CONFLICT(id) DO UPDATE SET
+                title     = excluded.title,
+                type      = excluded.type,
+                chunk_ids = excluded.chunk_ids,
+                metadata  = excluded.metadata
+            """;
+        var pId = nc.Parameters.Add("@id", SqliteType.Text);
+        var pTitle = nc.Parameters.Add("@title", SqliteType.Text);
+        var pType = nc.Parameters.Add("@type", SqliteType.Text);
+        var pChunks = nc.Parameters.Add("@chunkIds", SqliteType.Text);
+        var pMeta = nc.Parameters.Add("@metadata", SqliteType.Text);
+
+        using var ec = conn.CreateCommand();
+        ec.Transaction = tx;
+        ec.CommandText = """
+            INSERT INTO graph_edges (from_id, to_id, type, line_number)
+            VALUES (@from, @to, @type, @line)
+            ON CONFLICT(from_id, to_id, type) DO UPDATE SET line_number = excluded.line_number
+            """;
+        var pFrom = ec.Parameters.Add("@from", SqliteType.Text);
+        var pTo = ec.Parameters.Add("@to", SqliteType.Text);
+        var pEType = ec.Parameters.Add("@type", SqliteType.Text);
+        var pLine = ec.Parameters.Add("@line", SqliteType.Integer);
+
+        foreach (var item in batch)
+        {
+            if (!item.SkipDelete)
+            {
+                var prefix = EscapeLikePattern(item.FileNodeId) + "#%";
+                pDelOutId.Value = item.FileNodeId;
+                delOutCmd.ExecuteNonQuery();
+
+                pDelSubEdge.Value = prefix;
+                delSubEdgeCmd.ExecuteNonQuery();
+
+                pDelSubNode.Value = prefix;
+                delSubNodeCmd.ExecuteNonQuery();
+            }
+
+            void BindNode(GraphNode node)
+            {
+                pId.Value = node.Id;
+                pTitle.Value = node.Title;
+                pType.Value = node.Type;
+                pChunks.Value = JsonSerializer.Serialize(node.ChunkIds);
+                pMeta.Value = JsonSerializer.Serialize(node.Metadata);
+                nc.ExecuteNonQuery();
+            }
+
+            BindNode(item.FileNode);
+            foreach (var n in item.ExtraNodes) BindNode(n);
+
+            foreach (var e in item.Edges)
+            {
+                pFrom.Value = e.FromId;
+                pTo.Value = e.ToId;
+                pEType.Value = e.Type;
+                pLine.Value = e.LineNumber;
+                ec.ExecuteNonQuery();
+            }
+        }
+
+        tx.Commit();
+    }
+
+    public async Task<GraphViewResult> GetGraphViewAsync(GraphViewFilter filter, CancellationToken ct = default)
+    {
+        await _lock.WaitAsync(ct);
+        try { return GetGraphViewInternal(_connection, filter); }
+        finally { _lock.Release(); }
+    }
+
+    internal static GraphViewResult GetGraphViewInternal(SqliteConnection conn, GraphViewFilter filter)
+    {
+        int maxNodes = Math.Clamp(filter.MaxNodes, 50, 15000);
+        var allowedTypes = filter.Types?.Where(t => !string.IsNullOrWhiteSpace(t))
+            .Select(t => t.Trim())
+            .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var allNodes = new Dictionary<string, (string Title, string Type)>(StringComparer.Ordinal);
+        using (var nCmd = conn.CreateCommand())
+        {
+            nCmd.CommandText = "SELECT id, title, type FROM graph_nodes";
+            using var r = nCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var id = r.GetString(0);
+                var title = r.GetString(1);
+                var type = r.GetString(2);
+                if (!filter.IncludeHeadings && string.Equals(type, "heading", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (allowedTypes != null && allowedTypes.Count > 0 && !allowedTypes.Contains(type))
+                    continue;
+                allNodes[id] = (title, type);
+            }
+        }
+
+        var allEdges = new List<GraphEdge>();
+        var degreeMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        var weightMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        using (var eCmd = conn.CreateCommand())
+        {
+            eCmd.CommandText = "SELECT from_id, to_id, type, line_number FROM graph_edges";
+            using var r = eCmd.ExecuteReader();
+            while (r.Read())
+            {
+                var fromId = r.GetString(0);
+                var toId = r.GetString(1);
+                var edgeType = r.GetString(2);
+                if (!filter.IncludeHeadings && string.Equals(edgeType, "has_heading", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                int lineOrWeight = Math.Max(1, r.GetInt32(3));
+                degreeMap[fromId] = degreeMap.GetValueOrDefault(fromId) + 1;
+                degreeMap[toId] = degreeMap.GetValueOrDefault(toId) + 1;
+                if (string.Equals(edgeType, "mentions", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(edgeType, "co_occurs", StringComparison.OrdinalIgnoreCase))
+                {
+                    weightMap[fromId] = weightMap.GetValueOrDefault(fromId) + lineOrWeight;
+                    weightMap[toId] = weightMap.GetValueOrDefault(toId) + lineOrWeight;
+                }
+                else
+                {
+                    weightMap[fromId] = weightMap.GetValueOrDefault(fromId) + 1;
+                    weightMap[toId] = weightMap.GetValueOrDefault(toId) + 1;
+                }
+                if (!allNodes.ContainsKey(fromId) || !allNodes.ContainsKey(toId)) continue;
+                allEdges.Add(new GraphEdge
+                {
+                    FromId = fromId,
+                    ToId = toId,
+                    Type = edgeType,
+                    LineNumber = lineOrWeight
+                });
+            }
+        }
+
+        HashSet<string>? focusIds = null;
+        if (!string.IsNullOrWhiteSpace(filter.DocumentId) || !string.IsNullOrWhiteSpace(filter.PathPrefix))
+        {
+            var seeds = new HashSet<string>(StringComparer.Ordinal);
+            if (!string.IsNullOrWhiteSpace(filter.DocumentId) && allNodes.ContainsKey(filter.DocumentId))
+            {
+                seeds.Add(filter.DocumentId);
+            }
+            if (!string.IsNullOrWhiteSpace(filter.PathPrefix))
+            {
+                foreach (var kv in allNodes)
+                {
+                    if (string.Equals(kv.Value.Type, "document", StringComparison.OrdinalIgnoreCase) &&
+                        kv.Key.Contains(filter.PathPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        seeds.Add(kv.Key);
+                    }
+                }
+            }
+
+            focusIds = new HashSet<string>(seeds, StringComparer.Ordinal);
+            if (filter.IncludeHeadings)
+            {
+                // 多级目录（文档 -> 卷 -> 章）时先沿 has_heading 展开全部子章节
+                bool added;
+                do
+                {
+                    added = false;
+                    foreach (var e in allEdges)
+                    {
+                        if (string.Equals(e.Type, "has_heading", StringComparison.OrdinalIgnoreCase) &&
+                            focusIds.Contains(e.FromId) &&
+                            focusIds.Add(e.ToId))
+                        {
+                            added = true;
+                        }
+                    }
+                } while (added);
+            }
+
+            var hopSeeds = new HashSet<string>(focusIds, StringComparer.Ordinal);
+            foreach (var e in allEdges)
+            {
+                if (hopSeeds.Contains(e.FromId)) focusIds.Add(e.ToId);
+                else if (hopSeeds.Contains(e.ToId)) focusIds.Add(e.FromId);
+            }
+        }
+
+        var candidates = allNodes
+            .Where(kv => focusIds == null || focusIds.Contains(kv.Key))
+            .Select(kv => new GraphViewNode(
+                kv.Key,
+                kv.Value.Title,
+                kv.Value.Type,
+                degreeMap.GetValueOrDefault(kv.Key),
+                weightMap.GetValueOrDefault(kv.Key)))
+            .Where(n => filter.IncludeOrphans || n.Degree > 0 || (focusIds != null && n.Id == filter.DocumentId))
+            .OrderByDescending(n => n.Id == filter.DocumentId ? int.MaxValue : n.Degree)
+            .ThenBy(n => n.Title, StringComparer.Ordinal)
+            .ToList();
+
+        int totalMatching = candidates.Count;
+        bool truncated = totalMatching > maxNodes;
+        List<GraphViewNode> selectedNodes;
+        if (!truncated)
+        {
+            selectedNodes = candidates;
+        }
+        else if (filter.IncludeHeadings)
+        {
+            // 开启章节显示时保留章节配额，避免低度数章节节点被高频实体全部挤出 Top-N
+            int headingQuota = focusIds != null ? maxNodes / 2 : Math.Max(40, maxNodes / 4);
+            var headingNodes = candidates
+                .Where(n => string.Equals(n.Type, "heading", StringComparison.OrdinalIgnoreCase))
+                .Take(headingQuota)
+                .ToList();
+            int remaining = Math.Max(0, maxNodes - headingNodes.Count);
+            selectedNodes = candidates
+                .Where(n => !string.Equals(n.Type, "heading", StringComparison.OrdinalIgnoreCase))
+                .Take(remaining)
+                .Concat(headingNodes)
+                .ToList();
+        }
+        else
+        {
+            selectedNodes = candidates.Take(maxNodes).ToList();
+        }
+        var selectedSet = selectedNodes.Select(n => n.Id).ToHashSet(StringComparer.Ordinal);
+
+        var selectedEdges = allEdges
+            .Where(e => selectedSet.Contains(e.FromId) && selectedSet.Contains(e.ToId))
+            .ToList();
+
+        return new GraphViewResult(selectedNodes, selectedEdges, totalMatching, truncated);
     }
 
     public void Dispose()

@@ -312,7 +312,7 @@ component.template = `
         </n-space>
         <n-space align="center" :size="8">
           <n-tag size="small" round :bordered="false" type="success">{{ scopeLabel }}</n-tag>
-          <n-tag type="info" size="small" round secondary>
+          <n-tag type="info" size="small" round secondary style="max-width: 100%; overflow: hidden; text-overflow: ellipsis">
             SQLite FTS5 + SAG-Wiki 多列加权 (标题 5.0x / 章节 2.5x / 正文 1.0x)
           </n-tag>
         </n-space>

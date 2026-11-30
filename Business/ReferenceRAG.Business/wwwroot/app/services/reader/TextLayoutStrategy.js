@@ -94,3 +94,64 @@ export function splitHighlightSegments(text, pattern = '', isRegex = false) {
     }
     return segments;
 }
+
+export const ReadingWidth = Object.freeze({
+    NARROW: 'narrow', // 680px 经典阅读版心
+    MEDIUM: 'medium', // 840px 标准舒适版心
+    FULL: 'full'      // 100% 铺满
+});
+
+export function resolveReadingWidthStyle(widthMode = ReadingWidth.MEDIUM) {
+    if (widthMode === ReadingWidth.NARROW) {
+        return { maxWidth: '680px', margin: '0 auto', width: '100%' };
+    }
+    if (widthMode === ReadingWidth.MEDIUM) {
+        return { maxWidth: '840px', margin: '0 auto', width: '100%' };
+    }
+    return { maxWidth: '100%', width: '100%' };
+}
+
+export const ReadingTheme = Object.freeze({
+    AUTO: 'auto',
+    SEPIA: 'sepia',
+    GREEN: 'green',
+    NIGHT: 'night'
+});
+
+export const READING_THEME_PRESETS = Object.freeze({
+    [ReadingTheme.AUTO]: { label: '默认主题', background: null, color: null, gutterBg: 'rgba(128, 128, 128, 0.08)' },
+    [ReadingTheme.SEPIA]: { label: '羊皮纸', background: '#f4ecd8', color: '#433422', gutterBg: 'rgba(95, 75, 50, 0.07)' },
+    [ReadingTheme.GREEN]: { label: '护眼绿', background: '#cce8cf', color: '#1a3b2b', gutterBg: 'rgba(26, 59, 43, 0.07)' },
+    [ReadingTheme.NIGHT]: { label: '柔和暗夜', background: '#18181c', color: '#c8c8cc', gutterBg: 'rgba(255, 255, 255, 0.05)' }
+});
+
+export function resolveReadingThemeStyle(theme = ReadingTheme.AUTO, themeVars = {}) {
+    const preset = READING_THEME_PRESETS[theme] || READING_THEME_PRESETS[ReadingTheme.AUTO];
+    return {
+        background: preset.background || themeVars.cardColor || 'transparent',
+        color: preset.color || themeVars.textColorBase || 'inherit',
+        gutterBg: preset.gutterBg
+    };
+}
+
+export const ReadingFont = Object.freeze({
+    AUTO: 'auto',
+    SANS: 'sans',
+    SERIF: 'serif',
+    MONO: 'mono'
+});
+
+export function resolveReadingFontFamily(fontKey = ReadingFont.AUTO, viewerMode = 'text') {
+    if (fontKey === ReadingFont.SERIF) {
+        return '"Source Han Serif SC", "Noto Serif SC", "Songti SC", "SimSun", Georgia, serif';
+    }
+    if (fontKey === ReadingFont.SANS) {
+        return '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+    }
+    if (fontKey === ReadingFont.MONO) {
+        return '"Cascadia Code", Consolas, Monaco, monospace';
+    }
+    return viewerMode === 'code'
+        ? '"Cascadia Code", Consolas, Monaco, monospace'
+        : '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif';
+}
