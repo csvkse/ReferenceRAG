@@ -31,6 +31,7 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
     private bool _initialized;
     private bool _isSimulationMode;
     private bool _disposed;
+    private long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
 
     public string ModelPath => _modelPath;
     public string ModelName => _modelName;
@@ -43,6 +44,10 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
     public bool IsModelLoaded => _weights != null && _initialized;
     public MtmdWeights? MtmdWeights => _mtmdWeights;
     public bool HasVisionProjector => _mtmdWeights != null;
+    /// <summary>最近一次开始或完成本地推理的 UTC 时间（含直接通过 IChatClient 调用的 OCR/多模态请求）。</summary>
+    public DateTime LastActivityUtc => new(Interlocked.Read(ref _lastActivityUtcTicks), DateTimeKind.Utc);
+
+    private void TouchActivity() => Interlocked.Exchange(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
 
     private readonly GgufVisionMatchingStrategy _visionMatcher = new();
     private readonly string? _mmprojPath;
@@ -113,112 +118,119 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
         _enableCircuitBreaker = enableCircuitBreaker;
     }
 
+    private bool HasReadyModelState() => _initialized && (_isSimulationMode || (_weights != null && _executor != null));
+
     private async Task EnsureInitializedAsync(CancellationToken ct)
     {
-        if (_initialized) return;
+        if (HasReadyModelState()) return;
 
         await _semaphore.WaitAsync(ct);
         try
         {
-            if (_initialized) return;
-
-            if (string.IsNullOrWhiteSpace(_modelPath) || !File.Exists(_modelPath))
-            {
-                _logger?.LogWarning("[LocalLlamaChat] GGUF 模型文件不存在: '{Path}'，启用模拟降级模式", _modelPath);
-                _isSimulationMode = true;
-                _initialized = true;
-                return;
-            }
-
-            if (_gpuLayers != 0)
-            {
-                LlamaNativeInitializer.EnsureInitialized(preferCuda: true);
-            }
-
-            var effectiveCtx = (uint)Math.Clamp(_contextSize, 1024, 32768);
-            var batchTokenCapacity = Math.Min(effectiveCtx, (uint)_batchSize);
-            var uBatchCapacity = Math.Min(batchTokenCapacity, (uint)_uBatchSize);
-
-            _logger?.LogInformation(
-                "[LocalLlamaChat] 正在加载本地 GGUF 模型: {ModelName} ({Path}) [GpuLayers={GpuLayers}, ContextSize={Ctx}, BatchSize={Batch}, UBatchSize={UBatch}]",
-                _modelName, _modelPath, _gpuLayers, effectiveCtx, batchTokenCapacity, uBatchCapacity);
-
-            try
-            {
-                var parameters = new ModelParams(_modelPath)
-                {
-                    GpuLayerCount = _gpuLayers,
-                    ContextSize = effectiveCtx,
-                    BatchSize = batchTokenCapacity,
-                    UBatchSize = uBatchCapacity
-                };
-
-                _weights = await Task.Run(() => LLamaWeights.LoadFromFile(parameters), ct);
-                _executor = new StatelessExecutor(_weights, parameters)
-                {
-                    ApplyTemplate = false
-                };
-
-                // 尝试挂载匹配的 GGUF 视觉投影器 (mmproj)
-                var visionMatch = _visionMatcher.Match(_modelName, _mmprojPath ?? _modelPath);
-                if (visionMatch.SupportsVision && !string.IsNullOrEmpty(visionMatch.MatchedProjectorPath) && File.Exists(visionMatch.MatchedProjectorPath))
-                {
-                    try
-                    {
-                        var mtmdParams = new MtmdContextParams();
-                        _mtmdWeights = MtmdWeights.LoadFromFile(visionMatch.MatchedProjectorPath, _weights, mtmdParams);
-                        _logger?.LogInformation("[LocalLlamaChat] GGUF 视觉多模态投影器加载成功: {Path}", visionMatch.MatchedProjectorPath);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogWarning(ex, "[LocalLlamaChat] 视觉投影器加载失败，降级为纯文本模式: {Path}", visionMatch.MatchedProjectorPath);
-                        _mtmdWeights = null;
-                    }
-                }
-
-                _initialized = true;
-                _logger?.LogInformation("[LocalLlamaChat] GGUF 权重加载成功 (GPU 加速已就绪): {ModelName}", _modelName);
-            }
-            catch (Exception ex) when (_gpuLayers != 0)
-            {
-                _logger?.LogWarning(ex, "[LocalLlamaChat] GPU 加载失败，正在降级回退至 CPU 纯算力模式: {ModelPath}", _modelPath);
-                var cpuParams = new ModelParams(_modelPath)
-                {
-                    GpuLayerCount = 0,
-                    ContextSize = effectiveCtx,
-                    BatchSize = batchTokenCapacity,
-                    UBatchSize = uBatchCapacity
-                };
-
-                _weights = await Task.Run(() => LLamaWeights.LoadFromFile(cpuParams), ct);
-                _executor = new StatelessExecutor(_weights, cpuParams)
-                {
-                    ApplyTemplate = false
-                };
-
-                var visionMatch = _visionMatcher.Match(_modelName, _mmprojPath ?? _modelPath);
-                if (visionMatch.SupportsVision && !string.IsNullOrEmpty(visionMatch.MatchedProjectorPath) && File.Exists(visionMatch.MatchedProjectorPath))
-                {
-                    try
-                    {
-                        var mtmdParams = new MtmdContextParams();
-                        _mtmdWeights = MtmdWeights.LoadFromFile(visionMatch.MatchedProjectorPath, _weights, mtmdParams);
-                        _logger?.LogInformation("[LocalLlamaChat] CPU 降级视觉投影器加载成功: {Path}", visionMatch.MatchedProjectorPath);
-                    }
-                    catch (Exception cpuVisionEx)
-                    {
-                        _logger?.LogWarning(cpuVisionEx, "[LocalLlamaChat] CPU 视觉投影器加载失败: {Path}", visionMatch.MatchedProjectorPath);
-                        _mtmdWeights = null;
-                    }
-                }
-
-                _initialized = true;
-                _logger?.LogInformation("[LocalLlamaChat] CPU 降级加载成功: {ModelName}", _modelName);
-            }
+            await EnsureInitializedCoreAsync(ct);
         }
         finally
         {
             _semaphore.Release();
+        }
+    }
+
+    private async Task EnsureInitializedCoreAsync(CancellationToken ct)
+    {
+        if (HasReadyModelState()) return;
+
+        if (string.IsNullOrWhiteSpace(_modelPath) || !File.Exists(_modelPath))
+        {
+            _logger?.LogWarning("[LocalLlamaChat] GGUF 模型文件不存在: '{Path}'，启用模拟降级模式", _modelPath);
+            _isSimulationMode = true;
+            _initialized = true;
+            return;
+        }
+
+        if (_gpuLayers != 0)
+        {
+            LlamaNativeInitializer.EnsureInitialized(preferCuda: true);
+        }
+
+        var effectiveCtx = (uint)Math.Clamp(_contextSize, 1024, 32768);
+        var batchTokenCapacity = Math.Min(effectiveCtx, (uint)_batchSize);
+        var uBatchCapacity = Math.Min(batchTokenCapacity, (uint)_uBatchSize);
+
+        _logger?.LogInformation(
+            "[LocalLlamaChat] 正在加载本地 GGUF 模型: {ModelName} ({Path}) [GpuLayers={GpuLayers}, ContextSize={Ctx}, BatchSize={Batch}, UBatchSize={UBatch}]",
+            _modelName, _modelPath, _gpuLayers, effectiveCtx, batchTokenCapacity, uBatchCapacity);
+
+        try
+        {
+            var parameters = new ModelParams(_modelPath)
+            {
+                GpuLayerCount = _gpuLayers,
+                ContextSize = effectiveCtx,
+                BatchSize = batchTokenCapacity,
+                UBatchSize = uBatchCapacity
+            };
+
+            _weights = await Task.Run(() => LLamaWeights.LoadFromFile(parameters), ct);
+            _executor = new StatelessExecutor(_weights, parameters)
+            {
+                ApplyTemplate = false
+            };
+
+            // 尝试挂载匹配的 GGUF 视觉投影器 (mmproj)
+            var visionMatch = _visionMatcher.Match(_modelName, _mmprojPath ?? _modelPath);
+            if (visionMatch.SupportsVision && !string.IsNullOrEmpty(visionMatch.MatchedProjectorPath) && File.Exists(visionMatch.MatchedProjectorPath))
+            {
+                try
+                {
+                    var mtmdParams = new MtmdContextParams();
+                    _mtmdWeights = MtmdWeights.LoadFromFile(visionMatch.MatchedProjectorPath, _weights, mtmdParams);
+                    _logger?.LogInformation("[LocalLlamaChat] GGUF 视觉多模态投影器加载成功: {Path}", visionMatch.MatchedProjectorPath);
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogWarning(ex, "[LocalLlamaChat] 视觉投影器加载失败，降级为纯文本模式: {Path}", visionMatch.MatchedProjectorPath);
+                    _mtmdWeights = null;
+                }
+            }
+
+            _initialized = true;
+            _logger?.LogInformation("[LocalLlamaChat] GGUF 权重加载成功 (GPU 加速已就绪): {ModelName}", _modelName);
+        }
+        catch (Exception ex) when (_gpuLayers != 0)
+        {
+            _logger?.LogWarning(ex, "[LocalLlamaChat] GPU 加载失败，正在降级回退至 CPU 纯算力模式: {ModelPath}", _modelPath);
+            var cpuParams = new ModelParams(_modelPath)
+            {
+                GpuLayerCount = 0,
+                ContextSize = effectiveCtx,
+                BatchSize = batchTokenCapacity,
+                UBatchSize = uBatchCapacity
+            };
+
+            _weights = await Task.Run(() => LLamaWeights.LoadFromFile(cpuParams), ct);
+            _executor = new StatelessExecutor(_weights, cpuParams)
+            {
+                ApplyTemplate = false
+            };
+
+            var visionMatch = _visionMatcher.Match(_modelName, _mmprojPath ?? _modelPath);
+            if (visionMatch.SupportsVision && !string.IsNullOrEmpty(visionMatch.MatchedProjectorPath) && File.Exists(visionMatch.MatchedProjectorPath))
+            {
+                try
+                {
+                    var mtmdParams = new MtmdContextParams();
+                    _mtmdWeights = MtmdWeights.LoadFromFile(visionMatch.MatchedProjectorPath, _weights, mtmdParams);
+                    _logger?.LogInformation("[LocalLlamaChat] CPU 降级视觉投影器加载成功: {Path}", visionMatch.MatchedProjectorPath);
+                }
+                catch (Exception cpuVisionEx)
+                {
+                    _logger?.LogWarning(cpuVisionEx, "[LocalLlamaChat] CPU 视觉投影器加载失败: {Path}", visionMatch.MatchedProjectorPath);
+                    _mtmdWeights = null;
+                }
+            }
+
+            _initialized = true;
+            _logger?.LogInformation("[LocalLlamaChat] CPU 降级加载成功: {ModelName}", _modelName);
         }
     }
 
@@ -228,6 +240,7 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        TouchActivity();
         await EnsureInitializedAsync(cancellationToken);
 
         var messageList = chatMessages as IList<ChatMessage> ?? chatMessages.ToList();
@@ -391,21 +404,29 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
         float effectivePresPenalty = options?.PresencePenalty ?? _presencePenalty;
         int effectivePenaltyCount = _penaltyCount;
         bool effectiveEnableCircuitBreaker = _enableCircuitBreaker;
+        int? effectiveTopK = null;
+        float? effectiveMinP = null;
 
         if (options?.AdditionalProperties != null)
         {
-            if (options.AdditionalProperties.TryGetValue("RepeatPenalty", out var rpObj) && rpObj is float rp)
+            if (TryReadFloatProperty(options.AdditionalProperties, "RepeatPenalty", out var rp))
                 effectiveRepeatPenalty = rp;
-            if (options.AdditionalProperties.TryGetValue("PenaltyCount", out var pcObj) && pcObj is int pc)
+            if (TryReadIntProperty(options.AdditionalProperties, "PenaltyCount", out var pc))
                 effectivePenaltyCount = pc;
             if (options.AdditionalProperties.TryGetValue("EnableRepetitionCircuitBreaker", out var ecbObj) && ecbObj is bool ecb)
                 effectiveEnableCircuitBreaker = ecb;
+            if (TryReadIntProperty(options.AdditionalProperties, "TopK", out var tk))
+                effectiveTopK = Math.Clamp(tk, 0, 1000);
+            if (TryReadFloatProperty(options.AdditionalProperties, "MinP", out var mp))
+                effectiveMinP = Math.Clamp(mp, 0f, 1f);
         }
 
         var pipeline = new DefaultSamplingPipeline
         {
             Temperature = effectiveTemp,
             TopP = effectiveTopP,
+            TopK = effectiveTopK ?? 40,
+            MinP = effectiveMinP ?? 0.1f,
             RepeatPenalty = effectiveRepeatPenalty,
             FrequencyPenalty = effectiveFreqPenalty,
             PresencePenalty = effectivePresPenalty,
@@ -437,6 +458,12 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
         LLamaContext? interactiveCtx = null;
         try
         {
+            if (!HasReadyModelState())
+            {
+                // 防御并发空闲驱逐导致的 TOCTOU 卸载竞态：持有推理信号量后重新确认权重就绪。
+                await EnsureInitializedCoreAsync(cancellationToken);
+            }
+
             ClearKvCache();
 
             IAsyncEnumerable<string>? tokenStream = null;
@@ -511,6 +538,7 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
                         break;
                     }
 
+                    token = token?.Replace("\0", string.Empty) ?? string.Empty;
                     if (string.IsNullOrEmpty(token)) continue;
 
                     buffer.Append(token);
@@ -660,6 +688,7 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
             }
             interactiveCtx?.Dispose();
             ClearKvCache();
+            TouchActivity();
             _semaphore.Release();
         }
 
@@ -814,6 +843,45 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
             _logger?.LogDebug(ex, "[LocalLlamaChat] Tokenize/Truncate warning");
             return prompt;
         }
+    }
+
+    private static bool TryReadFloatProperty(AdditionalPropertiesDictionary props, string key, out float value)
+    {
+        if (props.TryGetValue(key, out var raw) && raw != null)
+        {
+            switch (raw)
+            {
+                case float f:
+                    value = f;
+                    return true;
+                case double d:
+                    value = (float)d;
+                    return true;
+                case int i:
+                    value = i;
+                    return true;
+            }
+        }
+        value = 0f;
+        return false;
+    }
+
+    private static bool TryReadIntProperty(AdditionalPropertiesDictionary props, string key, out int value)
+    {
+        if (props.TryGetValue(key, out var raw) && raw != null)
+        {
+            switch (raw)
+            {
+                case int i:
+                    value = i;
+                    return true;
+                case long l:
+                    value = (int)l;
+                    return true;
+            }
+        }
+        value = 0;
+        return false;
     }
 
     private void ClearKvCache()

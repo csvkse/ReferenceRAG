@@ -689,12 +689,27 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
         }
     }
 
+    /// <summary>刷新本地对话模型的活跃时间戳，避免 OCR 等共用底层 IChatClient 的调用被误判空闲而驱逐。</summary>
+    public void TouchActivity() => _lastChatActivityUtc = DateTime.UtcNow;
+
     private void CheckChatModelIdleEviction(object? state)
     {
         if (!_isLocalGguf || _client == null) return;
         if (_chatModelIdleTimeoutSeconds <= 0) return;
 
-        if (IsModelLoaded && (DateTime.UtcNow - _lastChatActivityUtc).TotalSeconds >= _chatModelIdleTimeoutSeconds)
+        var lastActivityUtc = _lastChatActivityUtc;
+        var llamaLast = _client.GetService<LocalLlamaChatClient>()?.LastActivityUtc;
+        if (llamaLast.HasValue && llamaLast.Value > lastActivityUtc)
+        {
+            lastActivityUtc = llamaLast.Value;
+        }
+        var onnxLast = _client.GetService<LocalOnnxChatClient>()?.LastActivityUtc;
+        if (onnxLast.HasValue && onnxLast.Value > lastActivityUtc)
+        {
+            lastActivityUtc = onnxLast.Value;
+        }
+
+        if (IsModelLoaded && (DateTime.UtcNow - lastActivityUtc).TotalSeconds >= _chatModelIdleTimeoutSeconds)
         {
             _logger.LogInformation(
                 "[MafChatService] 本地对话模型已空闲超过 {Timeout} 秒，触发自动显存卸载释放...",

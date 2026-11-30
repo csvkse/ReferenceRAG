@@ -991,4 +991,64 @@ public sealed class OcrCustomApiAndMcpTests
         Assert.True(degradedRes.Degraded);
         Assert.Equal("Local Offline Fallback", degradedRes.FullText);
     }
+
+    [Fact]
+    public async Task LocalVlm_StripsNullBytes_AppliesSafeSampling_UpdatesActivity_And_ExplicitFailureReportsActualEngineName()
+    {
+        ChatOptions? capturedOpts = null;
+        int activityCount = 0;
+        var responses = new Queue<string>(["\0Port \0Proxy\0", "\0\0\n\0"]);
+
+        var mockClient = new Mock<IChatClient>();
+        mockClient.Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((_, opts, _) => capturedOpts = opts)
+            .ReturnsAsync(() => new ChatResponse(new ChatMessage(ChatRole.Assistant, responses.Dequeue())));
+
+        var fakeCaps = new ChatModelCapabilities(
+            SupportsVision: true,
+            SupportsToolCalling: false,
+            ModelName: "Qwen3.5-0.8B-Instruct-Q4",
+            BackendType: "LocalGguf",
+            MaxContextTokens: 8192);
+        var localVlm = new LocalVlmOcrAdapter(
+            () => (true, mockClient.Object, fakeCaps),
+            onActivity: () => activityCount++);
+        var frame = new OcrImageFrame(CreateTestPng(80, 80), "image/png", 80, 80, "SHA-NUL");
+
+        // 1. NUL bytes inside content are stripped, sampling params disable MinP/penalties, activity invoked before & after
+        var res1 = await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = false, Temperature = 0.01f });
+        Assert.True(res1.IsSuccess);
+        Assert.Equal("Port Proxy", res1.Text);
+        Assert.DoesNotContain("\0", res1.Text, StringComparison.Ordinal);
+        Assert.Equal(2, activityCount);
+        Assert.NotNull(capturedOpts);
+        Assert.Equal(0.8f, capturedOpts!.TopP!.Value, 2);
+        Assert.Equal(0f, capturedOpts.FrequencyPenalty!.Value, 2);
+        Assert.Equal(0f, capturedOpts.PresencePenalty!.Value, 2);
+        Assert.Equal(1.0f, (float)capturedOpts.AdditionalProperties!["RepeatPenalty"]!, 2);
+        Assert.Equal(20, (int)capturedOpts.AdditionalProperties["TopK"]!);
+        Assert.Equal(0.0f, (float)capturedOpts.AdditionalProperties["MinP"]!, 2);
+
+        // 2. Pure NUL output strips cleanly to empty text with 0 lines (never lineCount == 1)
+        var res2 = await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = false });
+        Assert.True(res2.IsSuccess);
+        Assert.Equal(string.Empty, res2.Text);
+        Assert.Empty(res2.Lines!);
+
+        // 3. When explicit local_vlm fails, OcrService reports LocalVLM DisplayName rather than primary CloudVLM
+        var stubCloud = new StubAdapter("cloud_vlm", "云端多模态视觉模型 (Cloud VLM)", OcrEngineKind.RemoteIo, isAvailable: true,
+            (_, _, _) => Task.FromResult(new OcrEngineOutput("cloud", 0.96f, "CloudVLM")));
+        var failingLocal = new StubAdapter("local_vlm", "本地视觉模型 (Qwen3.5)", OcrEngineKind.LocalCompute, isAvailable: true,
+            (_, _, _) => Task.FromResult(new OcrEngineOutput(string.Empty, 0f, "本地视觉模型 (Qwen3.5)", IsSuccess: false, ErrorMessage: "simulated-failure")));
+
+        var svc = CreateService(new InMemoryConfigHub(), stubCloud, failingLocal);
+        var failedRes = await svc.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "explicit", PreferredEngine = "local_vlm" },
+            Output = new OcrOutputOptions { UseCache = false }
+        });
+        Assert.False(failedRes.IsSuccess);
+        Assert.Equal("本地视觉模型 (Qwen3.5)", failedRes.EngineName);
+        Assert.Contains("simulated-failure", failedRes.ErrorMessage);
+    }
 }

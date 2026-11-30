@@ -203,4 +203,57 @@ public class ChatThoughtAndContextUsageTests
         var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "你好")], chatOptions);
         Assert.DoesNotContain("<think>", response.Text ?? string.Empty);
     }
+
+    [Fact]
+    public async System.Threading.Tasks.Task LocalLlamaClient_And_OnnxClient_SurviveUnloadBetweenRequests_And_TrackLastActivity()
+    {
+        var llama = new LocalLlamaChatClient(
+            modelPath: "fake/path/Qwen3.5-0.8B-Instruct-Q4_K_M.gguf",
+            modelName: "Qwen3.5-0.8B-Instruct",
+            gpuLayers: 0,
+            contextSize: 8192);
+
+        var t0 = llama.LastActivityUtc;
+        await System.Threading.Tasks.Task.Delay(15);
+        var r1 = await llama.GetResponseAsync([new ChatMessage(ChatRole.User, "你好")]);
+        Assert.False(string.IsNullOrWhiteSpace(r1.Text));
+        Assert.True(llama.LastActivityUtc > t0);
+
+        llama.Unload();
+        var r2 = await llama.GetResponseAsync([new ChatMessage(ChatRole.User, "再测一次")]);
+        Assert.False(string.IsNullOrWhiteSpace(r2.Text));
+
+        var onnx = new LocalOnnxChatClient(
+            modelPath: "fake/path/model.onnx",
+            modelName: "Qwen3.5-0.8B-ONNX");
+        var r3 = await onnx.GetResponseAsync([new ChatMessage(ChatRole.User, "你好")]);
+        Assert.False(string.IsNullOrWhiteSpace(r3.Text));
+        onnx.Unload();
+        var r4 = await onnx.GetResponseAsync([new ChatMessage(ChatRole.User, "重入测试")]);
+        Assert.False(string.IsNullOrWhiteSpace(r4.Text));
+    }
+
+    [Fact]
+    public void AntiRegression_LocalClients_ReverifyInitializedStateInsideSemaphore_And_StripNullBytes()
+    {
+        var dir = Path.Combine(AppContext.BaseDirectory);
+        var root = Directory.GetParent(dir);
+        while (root != null && !File.Exists(Path.Combine(root.FullName, "ReferenceRAG.slnx")))
+        {
+            root = root.Parent;
+        }
+        Assert.NotNull(root);
+
+        var llamaSrc = File.ReadAllText(Path.Combine(root!.FullName, "Business", "ReferenceRAG.Business", "Features", "Chat", "Services", "LocalLlamaChatClient.cs"));
+        var onnxSrc = File.ReadAllText(Path.Combine(root.FullName, "Business", "ReferenceRAG.Business", "Features", "Chat", "Services", "LocalOnnxChatClient.cs"));
+        var mafSrc = File.ReadAllText(Path.Combine(root.FullName, "Business", "ReferenceRAG.Business", "Features", "Chat", "Services", "MafChatService.cs"));
+
+        Assert.Contains("if (!HasReadyModelState())", llamaSrc);
+        Assert.Contains("await EnsureInitializedCoreAsync(cancellationToken);", llamaSrc);
+        Assert.Contains(".Replace(\"\\0\", string.Empty)", llamaSrc);
+        Assert.Contains("if (!HasReadyModelState())", onnxSrc);
+        Assert.Contains("await EnsureInitializedCoreAsync(cancellationToken);", onnxSrc);
+        Assert.Contains("public void TouchActivity()", mafSrc);
+        Assert.Contains("LocalLlamaChatClient>()?.LastActivityUtc", mafSrc);
+    }
 }

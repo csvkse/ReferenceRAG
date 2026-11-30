@@ -40,6 +40,12 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
     public IOnnxGenAiEngineAdapter? EngineAdapter => _engineAdapter;
 
     private readonly OnnxVisionMatchingStrategy _visionMatcher = new();
+    private long _lastActivityUtcTicks = DateTime.UtcNow.Ticks;
+
+    /// <summary>最近一次开始或完成本地推理的 UTC 时间（含 OCR 等共用底层 IChatClient 的调用）。</summary>
+    public DateTime LastActivityUtc => new(Interlocked.Read(ref _lastActivityUtcTicks), DateTimeKind.Utc);
+
+    private void TouchActivity() => Interlocked.Exchange(ref _lastActivityUtcTicks, DateTime.UtcNow.Ticks);
 
     public ChatModelCapabilities GetCapabilities()
     {
@@ -72,77 +78,85 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
         _customAdapter = engineAdapter;
     }
 
+    private bool HasReadyModelState() => _initialized && _engineAdapter != null;
+
     private async Task EnsureInitializedAsync(CancellationToken ct)
     {
-        if (_initialized) return;
+        if (HasReadyModelState()) return;
 
         await _semaphore.WaitAsync(ct);
         try
         {
-            if (_initialized) return;
-
-            if (_customAdapter != null)
-            {
-                _engineAdapter = _customAdapter;
-                await _engineAdapter.InitializeAsync(_modelPath, _acceleration, ct);
-                _isSimulationMode = !_engineAdapter.IsNativeAccelerated;
-                _initialized = true;
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(_modelPath) || (!File.Exists(_modelPath) && !Directory.Exists(_modelPath)))
-            {
-                _logger?.LogWarning("[LocalOnnxChat] ONNX 模型路径不存在: '{Path}'，启用模拟就绪模式", _modelPath);
-                var fallback = new ContextAwareFallbackAdapter(_modelName, _logger);
-                await fallback.InitializeAsync(_modelPath, _acceleration, ct);
-                _engineAdapter = fallback;
-                _isSimulationMode = true;
-                _initialized = true;
-                return;
-            }
-
-            var backend = _acceleration?.Backend.ToString() ?? "DirectML";
-            _logger?.LogInformation(
-                "[LocalOnnxChat] 正在初始化本地 ONNX Chat 引擎: ModelName={ModelName}, Path={Path}, Backend={Backend}",
-                _modelName, _modelPath, backend);
-
-            // 自愈并识别 OGA 标准模型目录（支持 model.onnx 物理路径、模型根目录及带有 gpu/cpu 分支子目录的标准分发结构）
-            var ogaDir = OnnxGenAiPathResolver.ResolveModelDirectory(_modelPath);
-
-            if (!string.IsNullOrEmpty(ogaDir) && OnnxGenAiPathResolver.IsValidOgaDirectory(ogaDir))
-            {
-                try
-                {
-                    _logger?.LogInformation("[LocalOnnxChat] 成功识别并解析 OGA 物理模型目录: '{OgaDir}'", ogaDir);
-                    var nativeAdapter = new NativeOgaDirectMlAdapter(_logger);
-                    var initOk = await nativeAdapter.InitializeAsync(ogaDir, _acceleration, ct);
-                    if (initOk)
-                    {
-                        _engineAdapter = nativeAdapter;
-                        _isSimulationMode = false;
-                        _initialized = true;
-                        _logger?.LogInformation("[LocalOnnxChat] 原生 DirectML OGA 对话模型环境就绪: {ModelName} ({Dir})", _modelName, ogaDir);
-                        return;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogWarning(ex, "[LocalOnnxChat] 原生 OGA 引擎加载失败，准备降级至自愈模式: {Message}", ex.Message);
-                }
-            }
-
-            // 降级自愈适配器
-            _logger?.LogWarning("[LocalOnnxChat] 目标目录未满足原生 OGA 运行条件，启用自愈降级适配器: Path={Path}", _modelPath);
-            var fallbackAdapter = new ContextAwareFallbackAdapter(_modelName, _logger);
-            await fallbackAdapter.InitializeAsync(_modelPath, _acceleration, ct);
-            _engineAdapter = fallbackAdapter;
-            _isSimulationMode = true;
-            _initialized = true;
+            await EnsureInitializedCoreAsync(ct);
         }
         finally
         {
+            TouchActivity();
             _semaphore.Release();
         }
+    }
+
+    private async Task EnsureInitializedCoreAsync(CancellationToken ct)
+    {
+        if (HasReadyModelState()) return;
+
+        if (_customAdapter != null)
+        {
+            _engineAdapter = _customAdapter;
+            await _engineAdapter.InitializeAsync(_modelPath, _acceleration, ct);
+            _isSimulationMode = !_engineAdapter.IsNativeAccelerated;
+            _initialized = true;
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(_modelPath) || (!File.Exists(_modelPath) && !Directory.Exists(_modelPath)))
+        {
+            _logger?.LogWarning("[LocalOnnxChat] ONNX 模型路径不存在: '{Path}'，启用模拟就绪模式", _modelPath);
+            var fallback = new ContextAwareFallbackAdapter(_modelName, _logger);
+            await fallback.InitializeAsync(_modelPath, _acceleration, ct);
+            _engineAdapter = fallback;
+            _isSimulationMode = true;
+            _initialized = true;
+            return;
+        }
+
+        var backend = _acceleration?.Backend.ToString() ?? "DirectML";
+        _logger?.LogInformation(
+            "[LocalOnnxChat] 正在初始化本地 ONNX Chat 引擎: ModelName={ModelName}, Path={Path}, Backend={Backend}",
+            _modelName, _modelPath, backend);
+
+        // 自愈并识别 OGA 标准模型目录（支持 model.onnx 物理路径、模型根目录及带有 gpu/cpu 分支子目录的标准分发结构）
+        var ogaDir = OnnxGenAiPathResolver.ResolveModelDirectory(_modelPath);
+
+        if (!string.IsNullOrEmpty(ogaDir) && OnnxGenAiPathResolver.IsValidOgaDirectory(ogaDir))
+        {
+            try
+            {
+                _logger?.LogInformation("[LocalOnnxChat] 成功识别并解析 OGA 物理模型目录: '{OgaDir}'", ogaDir);
+                var nativeAdapter = new NativeOgaDirectMlAdapter(_logger);
+                var initOk = await nativeAdapter.InitializeAsync(ogaDir, _acceleration, ct);
+                if (initOk)
+                {
+                    _engineAdapter = nativeAdapter;
+                    _isSimulationMode = false;
+                    _initialized = true;
+                    _logger?.LogInformation("[LocalOnnxChat] 原生 DirectML OGA 对话模型环境就绪: {ModelName} ({Dir})", _modelName, ogaDir);
+                    return;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger?.LogWarning(ex, "[LocalOnnxChat] 原生 OGA 引擎加载失败，准备降级至自愈模式: {Message}", ex.Message);
+            }
+        }
+
+        // 降级自愈适配器
+        _logger?.LogWarning("[LocalOnnxChat] 目标目录未满足原生 OGA 运行条件，启用自愈降级适配器: Path={Path}", _modelPath);
+        var fallbackAdapter = new ContextAwareFallbackAdapter(_modelName, _logger);
+        await fallbackAdapter.InitializeAsync(_modelPath, _acceleration, ct);
+        _engineAdapter = fallbackAdapter;
+        _isSimulationMode = true;
+        _initialized = true;
     }
 
     public async IAsyncEnumerable<ChatResponseUpdate> GetStreamingResponseAsync(
@@ -151,6 +165,7 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
+        TouchActivity();
         await EnsureInitializedAsync(cancellationToken);
 
         var messageList = chatMessages as IList<ChatMessage> ?? chatMessages.ToList();
@@ -190,6 +205,11 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
         await _semaphore.WaitAsync(cancellationToken);
         try
         {
+            if (!HasReadyModelState())
+            {
+                await EnsureInitializedCoreAsync(cancellationToken);
+            }
+
             var tokens = _engineAdapter!.GenerateTokensAsync(
                 prompt,
                 messageList,
@@ -197,8 +217,9 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
                 options?.MaxOutputTokens ?? 4096,
                 cancellationToken);
 
-            await foreach (var token in tokens)
+            await foreach (var rawToken in tokens)
             {
+                var token = rawToken?.Replace("\0", string.Empty);
                 if (string.IsNullOrEmpty(token)) continue;
 
                 buffer.Append(token);
@@ -311,6 +332,7 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
         }
         finally
         {
+            TouchActivity();
             _semaphore.Release();
         }
     }
@@ -391,6 +413,7 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
         }
         finally
         {
+            TouchActivity();
             _semaphore.Release();
         }
     }

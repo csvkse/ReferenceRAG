@@ -21,23 +21,27 @@ namespace ReferenceRAG.Business.Features.Ocr;
 public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
 {
     private readonly Func<(bool IsLocalChat, IChatClient? Client, ChatModelCapabilities Capabilities)> _clientAccessor;
+    private readonly Action? _onActivity;
     private readonly ILogger<LocalVlmOcrAdapter>? _logger;
 
     [ActivatorUtilitiesConstructor]
     public LocalVlmOcrAdapter(MafChatService chatService, ILogger<LocalVlmOcrAdapter>? logger = null)
         : this(
             () => (chatService.IsConfigured && chatService.IsLocalChat, chatService.Client, chatService.GetCapabilities()),
-            logger)
+            logger,
+            chatService.TouchActivity)
     {
         ArgumentNullException.ThrowIfNull(chatService);
     }
 
     internal LocalVlmOcrAdapter(
         Func<(bool IsLocalChat, IChatClient? Client, ChatModelCapabilities Capabilities)> clientAccessor,
-        ILogger<LocalVlmOcrAdapter>? logger = null)
+        ILogger<LocalVlmOcrAdapter>? logger = null,
+        Action? onActivity = null)
     {
         _clientAccessor = clientAccessor ?? throw new ArgumentNullException(nameof(clientAccessor));
         _logger = logger;
+        _onActivity = onActivity;
     }
 
     public string EngineId => "local_vlm";
@@ -87,6 +91,7 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
                 ErrorMessage: caps.VisionUnsupportedReason ?? "本地对话模型未启用多模态视觉能力或未加载投影器 (mmproj)。");
         }
 
+        _onActivity?.Invoke();
         try
         {
             var mime = string.IsNullOrWhiteSpace(frame.MimeType)
@@ -100,7 +105,7 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
 
             bool enableThinking = options.EnableThinking ?? false;
             // Qwen3/3.5 等端侧视觉模型在 EnableThinking=false 预填 </think> 时，若 Temperature 处于默认极低温 (<=0.1)
-            // 极易发生贪婪采样早期 EOS 坍塌并返回空串；仅在未显式调高温度时抬升至非思考安全采样温度 0.7f。
+            // 极易发生贪婪采样早期 EOS 坍塌并返回空串；同时端侧 OCR 需关闭惩罚与过高 MinP 裁剪，避免小模型候选集被清空或截断。
             float effectiveTemperature = !enableThinking && options.Temperature <= 0.1f
                 ? 0.7f
                 : Math.Clamp(options.Temperature, 0f, 2f);
@@ -108,10 +113,16 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
             var chatOptions = new ChatOptions
             {
                 Temperature = effectiveTemperature,
+                TopP = enableThinking ? 0.95f : 0.8f,
+                FrequencyPenalty = 0f,
+                PresencePenalty = 0f,
                 MaxOutputTokens = Math.Clamp(options.MaxTokens, 64, 8192),
                 AdditionalProperties = new AdditionalPropertiesDictionary
                 {
-                    ["EnableThinking"] = enableThinking
+                    ["EnableThinking"] = enableThinking,
+                    ["RepeatPenalty"] = 1.0f,
+                    ["TopK"] = 20,
+                    ["MinP"] = 0.0f
                 }
             };
 
@@ -126,7 +137,8 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
                 rawText = response.Text ?? string.Empty;
             }
 
-            var text = ReasoningOutputSanitizer.StripReasoningBlocks(rawText);
+            rawText = rawText.Replace("\0", string.Empty);
+            var text = ReasoningOutputSanitizer.StripReasoningBlocks(rawText).Replace("\0", string.Empty);
             if (!string.IsNullOrWhiteSpace(rawText) && string.IsNullOrWhiteSpace(text))
             {
                 _logger?.LogWarning("[LocalVlmOcrAdapter] 本地 VLM 输出仅包含思维链内容，清洗后正文为空，模型={Model}", caps.ModelName);
@@ -151,6 +163,10 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
         {
             _logger?.LogError(ex, "[LocalVlmOcrAdapter] 本地 VLM OCR 推理异常");
             return new OcrEngineOutput(string.Empty, 0f, DisplayName, IsSuccess: false, ErrorMessage: ex.Message);
+        }
+        finally
+        {
+            _onActivity?.Invoke();
         }
     }
 }

@@ -176,6 +176,7 @@ public sealed class OcrService : IOcrService
         string? degradationReason = null;
         OcrEngineOutput? finalOutput = null;
         IOcrEngineAdapter? usedAdapter = null;
+        IOcrEngineAdapter? lastAttemptedAdapter = null;
         bool lastWasTimeout = false;
         string? lastError = null;
 
@@ -195,6 +196,7 @@ public sealed class OcrService : IOcrService
                 degradationReason = $"主引擎不可用或执行失败 ({lastError})，已降级至 {candidate.EngineId}。";
             }
 
+            lastAttemptedAdapter = candidate;
             var (output, isTimeout, rateLimited, errorMsg) = await ExecuteSingleAdapterAsync(
                 candidate, frame, effective, execOpts, fsm, isCascadeEscalation: false, ct);
 
@@ -254,7 +256,7 @@ public sealed class OcrService : IOcrService
             var timings = fsm.BuildTimings();
             return OcrResult.CreateFailed(
                 lastError ?? "所有可用 OCR 引擎均执行失败。",
-                EngineName,
+                lastAttemptedAdapter?.DisplayName ?? EngineName,
                 TimeSpan.FromMilliseconds(timings.Total),
                 isTimeout: lastWasTimeout,
                 category: lastWasTimeout ? OcrFailureCategory.Timeout : OcrFailureCategory.InferenceError);
