@@ -14,13 +14,21 @@ const component = /*@__PURE__*/ _defineComponent({
             document: { label: '文档', tagType: 'info' },
             tag: { label: '标签', tagType: 'success' },
             heading: { label: '标题', tagType: 'warning' },
-            external: { label: '外链', tagType: 'error' }
+            external: { label: '外链', tagType: 'error' },
+            person: { label: '人名', tagType: 'success' },
+            location: { label: '地名', tagType: 'info' },
+            org: { label: '机构', tagType: 'warning' },
+            term: { label: '术语', tagType: 'default' }
         };
         const nodeTypeOptions = [
             { label: '文档', value: 'document' },
             { label: '标签', value: 'tag' },
             { label: '标题', value: 'heading' },
-            { label: '外链', value: 'external' }
+            { label: '外链', value: 'external' },
+            { label: '人名', value: 'person' },
+            { label: '地名', value: 'location' },
+            { label: '机构', value: 'org' },
+            { label: '术语', value: 'term' }
         ];
         const message = useMessage();
         const indexStore = useIndexStore();

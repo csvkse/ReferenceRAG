@@ -12,6 +12,9 @@ using ReferenceRAG.Core.Services;
 using ReferenceRAG.Core.Services.Graph;
 using System.Diagnostics;
 using ReferenceRAG.Storage;
+using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
+using ReferenceRAG.Core.Features.DocumentExtraction.Services;
+using ReferenceRAG.Infrastructure.Features.FileSystem;
 using ReferenceRAG.Infrastructure.Features.Graph.Services;
 using ReferenceRAG.Infrastructure.Features.Storage.Services;
 
@@ -143,6 +146,11 @@ public class GraphController : ControllerBase
                 // 按作用域逐库重建（全量 = 循环所有启用库；单库 = 只跑一个）
                 if (_kbStorageManager != null && _catalogStore != null && scope.Ids.Count > 0)
                 {
+                  var nerExtractor = new EntityNerExtractor();
+                  var docRouter = DocumentExtractorRouter.CreateDefault();
+                  var mdToc = new MarkdownTocStrategy();
+                  var novelToc = new NovelChapterTocStrategy();
+
                   foreach (var targetKbId in scope.Ids)
                   {
                     _logger.LogInformation("开始单知识库图谱重建: {KbId}", targetKbId);
@@ -180,12 +188,13 @@ public class GraphController : ControllerBase
                                 {
                                     string content;
                                     await using (var stream = await connector.OpenReadAsync(change))
-                                    using (var reader = new StreamReader(stream, System.Text.Encoding.UTF8))
                                     {
-                                        content = await reader.ReadToEndAsync();
+                                        var extractRes = await docRouter.ExtractAsync(stream, change.SourceKey, null, cts.Token);
+                                        if (extractRes.Status != DocumentParseStatus.Success || string.IsNullOrWhiteSpace(extractRes.ExtractedText))
+                                            continue;
+                                        content = extractRes.ExtractedText;
                                     }
 
-                                    var graphLinks = _wikiLinkExtractor.Extract(content);
                                     var fileNode = new GraphNode
                                     {
                                         Id = change.SourceKey,
@@ -193,29 +202,56 @@ public class GraphController : ControllerBase
                                         Type = "document"
                                     };
                                     var extraNodes = new List<GraphNode>();
+                                    var seenNodeIds = new HashSet<string>(StringComparer.Ordinal);
                                     var edges = new List<GraphEdge>();
+
+                                    // 1. 提取文档标题 / 小说章节目录作为 heading 节点
+                                    var ext = Path.GetExtension(change.SourceKey).ToLowerInvariant();
+                                    var isMd = ext is ".md" or ".markdown" or ".mdown" or ".mkd";
+                                    var contentLines = content.Split('\n');
+                                    int headingCount = 0;
+                                    bool inCode = false;
+                                    for (int li = 0; li < contentLines.Length && headingCount < 300; li++)
+                                    {
+                                        var trimmed = contentLines[li].Trim();
+                                        if (isMd && (trimmed.StartsWith("```") || trimmed.StartsWith("~~~")))
+                                        {
+                                            inCode = !inCode;
+                                            continue;
+                                        }
+                                        if (inCode) continue;
+
+                                        var h = isMd
+                                            ? mdToc.TryExtractHeading(trimmed, li + 1)
+                                            : (novelToc.TryExtractHeading(trimmed, li + 1) ?? mdToc.TryExtractHeading(trimmed, li + 1));
+                                        if (h != null)
+                                        {
+                                            var hId = $"{change.SourceKey}#{h.Title}";
+                                            if (seenNodeIds.Add(hId))
+                                            {
+                                                extraNodes.Add(new GraphNode { Id = hId, Title = h.Title, Type = "heading" });
+                                                edges.Add(new GraphEdge { FromId = change.SourceKey, ToId = hId, Type = "has_heading", LineNumber = h.LineNumber });
+                                                headingCount++;
+                                            }
+                                        }
+                                    }
+
+                                    // 2. 提取 Markdown Wiki-link 与 Tag
+                                    var graphLinks = _wikiLinkExtractor.Extract(content);
                                     foreach (var (target, heading, type, line) in graphLinks)
                                     {
                                         var targetId = target;
                                         if (!string.IsNullOrEmpty(heading))
                                         {
                                             targetId = $"{target}#{heading}";
-                                            extraNodes.Add(new GraphNode
-                                            {
-                                                Id = targetId,
-                                                Title = heading,
-                                                Type = "heading"
-                                            });
+                                            if (seenNodeIds.Add(targetId))
+                                                extraNodes.Add(new GraphNode { Id = targetId, Title = heading, Type = "heading" });
                                         }
                                         else if (type == "tag")
                                         {
                                             targetId = $"#{target}";
-                                            extraNodes.Add(new GraphNode
-                                            {
-                                                Id = targetId,
-                                                Title = target,
-                                                Type = "tag"
-                                            });
+                                            if (seenNodeIds.Add(targetId))
+                                                extraNodes.Add(new GraphNode { Id = targetId, Title = target, Type = "tag" });
                                         }
                                         edges.Add(new GraphEdge
                                         {
@@ -225,6 +261,43 @@ public class GraphController : ControllerBase
                                             LineNumber = line
                                         });
                                     }
+
+                                    // 3. 通用命名实体抽取 (NER: person/location/org/term) 与共现边
+                                    var (entities, cooccurrences) = nerExtractor.Extract(content, maxEntities: 60, minFrequency: 2);
+                                    foreach (var ent in entities)
+                                    {
+                                        var entityNodeId = $"entity:{ent.Type}:{ent.Name}";
+                                        if (seenNodeIds.Add(entityNodeId))
+                                        {
+                                            extraNodes.Add(new GraphNode
+                                            {
+                                                Id = entityNodeId,
+                                                Title = ent.Name,
+                                                Type = ent.Type
+                                            });
+                                        }
+                                        edges.Add(new GraphEdge
+                                        {
+                                            FromId = change.SourceKey,
+                                            ToId = entityNodeId,
+                                            Type = "mentions",
+                                            LineNumber = ent.Frequency
+                                        });
+                                    }
+
+                                    foreach (var co in cooccurrences)
+                                    {
+                                        var fromId = $"entity:{co.SourceType}:{co.SourceName}";
+                                        var toId = $"entity:{co.TargetType}:{co.TargetName}";
+                                        edges.Add(new GraphEdge
+                                        {
+                                            FromId = fromId,
+                                            ToId = toId,
+                                            Type = "co_occurs",
+                                            LineNumber = co.Weight
+                                        });
+                                    }
+
                                     await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, fileNode, extraNodes, edges);
                                     rebuilt++;
                                     if (rebuilt % 10 == 0 || rebuilt == 1)
