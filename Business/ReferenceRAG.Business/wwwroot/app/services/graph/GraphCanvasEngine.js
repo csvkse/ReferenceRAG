@@ -7,6 +7,7 @@
  * - State Machine (GraphVisualStateMachine): idle -> loading -> layout -> settled -> error。
  */
 import { stepGraphPhysics, cullOverlappingLabels } from './graph-physics-core.js';
+import { isNodeVisibleWithAnchorExemption } from './GraphSelectionPolicy.js';
 
 export const NODE_PALETTE = Object.freeze({
     document: '#18a058',
@@ -195,6 +196,7 @@ export class Canvas2DGraphRenderer {
         this.selectedNode = null;
         this.focusMode = 'highlight'; // 'highlight' | 'isolate'
         this.focusDepth = 1;
+        this.hiddenTypes = new Set();
         this.sizingMode = 'weight';   // 'weight' | 'degree'
         this.draggingNode = null;
         this.panning = false;
@@ -226,6 +228,11 @@ export class Canvas2DGraphRenderer {
         this.draw();
     }
 
+    setHiddenTypes(types) {
+        this.hiddenTypes = new Set(types || []);
+        this.draw();
+    }
+
     setFocusMode(mode, depth = 1) {
         this.focusMode = mode === 'isolate' ? 'isolate' : 'highlight';
         this.focusDepth = Math.max(1, Math.min(3, Number(depth || 1)));
@@ -240,20 +247,29 @@ export class Canvas2DGraphRenderer {
         this.draw();
     }
 
-    setData(rawNodes, rawEdges) {
+    setData(rawNodes, rawEdges, options = {}) {
         const adapted = GraphViewAdapter.adapt(rawNodes, rawEdges, this.sizingMode);
         this.nodes = adapted.nodes;
         this.edges = adapted.edges;
         this.nodeById = adapted.nodeById;
         this.neighbors = adapted.neighbors;
         this.hoveredNode = null;
-        this.selectedNode = null;
+        const restored = options?.preserveSelectionId ? (this.nodeById.get(options.preserveSelectionId) || null) : null;
+        this.selectedNode = restored;
         this.userInteracted = false;
         this.frameCount = 0;
 
         this.layout.reheat(1.0);
         this.fitToView(false);
-        this.stateMachine.setState(this.nodes.length > 0 ? 'layout' : 'idle');
+        if (restored) {
+            this.focusMode = options.focusMode === 'isolate' ? 'isolate' : 'highlight';
+            this.focusDepth = Math.max(1, Math.min(3, Number(options.focusDepth || 1)));
+            this.stateMachine.setState(this.focusMode === 'isolate' ? 'isolated' : 'focused');
+        } else {
+            this.focusMode = 'highlight';
+            this.focusDepth = 1;
+            this.stateMachine.setState(this.nodes.length > 0 ? 'layout' : 'idle');
+        }
         this._startLoop();
     }
 
@@ -272,7 +288,13 @@ export class Canvas2DGraphRenderer {
         const isoSet = (this.focusMode === 'isolate' && this.selectedNode)
             ? computeFocusSet(this.selectedNode, this.neighbors, this.focusDepth)
             : null;
-        const targetNodes = isoSet ? this.nodes.filter(n => isoSet.has(n.id)) : this.nodes;
+        const targetNodes = this.nodes.filter(n => isNodeVisibleWithAnchorExemption({
+            node: n,
+            selectedNodeId: this.selectedNode?.id || null,
+            focusMode: this.focusMode,
+            isoSet,
+            hiddenTypes: this.hiddenTypes
+        }));
         if (targetNodes.length === 0) {
             this.transform = { x: w / 2, y: h / 2, scale: 1 };
             if (redraw) this.draw();
@@ -325,7 +347,13 @@ export class Canvas2DGraphRenderer {
             : null;
         for (let i = this.nodes.length - 1; i >= 0; i--) {
             const n = this.nodes[i];
-            if (isoSet && !isoSet.has(n.id)) continue;
+            if (!isNodeVisibleWithAnchorExemption({
+                node: n,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            })) continue;
             const dx = x - n.x;
             const dy = y - n.y;
             const r = n.radius + hitPad;
@@ -380,7 +408,21 @@ export class Canvas2DGraphRenderer {
 
         for (let i = 0; i < this.edges.length; i++) {
             const e = this.edges[i];
-            if (isoSet && (!isoSet.has(e.source.id) || !isoSet.has(e.target.id))) continue;
+            const visS = isNodeVisibleWithAnchorExemption({
+                node: e.source,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            });
+            const visT = visS && isNodeVisibleWithAnchorExemption({
+                node: e.target,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            });
+            if (!visS || !visT) continue;
             const isHighlighted = focusNode && (e.source === focusNode || e.target === focusNode);
             if (isHighlighted) {
                 ctx.strokeStyle = this.dark ? 'rgba(99, 226, 183, 0.78)' : 'rgba(24, 160, 88, 0.82)';
@@ -401,7 +443,13 @@ export class Canvas2DGraphRenderer {
         // 2. 绘制节点
         for (let i = 0; i < this.nodes.length; i++) {
             const n = this.nodes[i];
-            if (isoSet && !isoSet.has(n.id)) continue;
+            if (!isNodeVisibleWithAnchorExemption({
+                node: n,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            })) continue;
             const isFocus = focusNode === n;
             const isNeighbor = focusNeighbors && focusNeighbors.has(n.id);
             const dimmed = !isoSet && focusNode && !isFocus && !isNeighbor;
@@ -441,7 +489,13 @@ export class Canvas2DGraphRenderer {
         const lineH = (fontSize + 2) / scale;
         for (let i = 0; i < this.nodes.length; i++) {
             const n = this.nodes[i];
-            if (isoSet && !isoSet.has(n.id)) continue;
+            if (!isNodeVisibleWithAnchorExemption({
+                node: n,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            })) continue;
             const isFocus = focusNode === n;
             const isNeighbor = focusNeighbors && focusNeighbors.has(n.id);
             const showLabel = isFocus || (isoSet && n.radius >= 8) || (isNeighbor && (scale >= 0.45 || n.radius >= 10)) || n.radius >= 15 || (scale >= 0.65 && n.radius >= 9) || (scale >= 1.3);
@@ -656,6 +710,7 @@ export class WebGLGraphRenderer {
         this.selectedNode = null;
         this.focusMode = 'highlight'; // 'highlight' | 'isolate'
         this.focusDepth = 1;
+        this.hiddenTypes = new Set();
         this.sizingMode = 'weight';   // 'weight' | 'degree'
         this.draggingNode = null;
         this.panning = false;
@@ -781,6 +836,11 @@ export class WebGLGraphRenderer {
         this.draw();
     }
 
+    setHiddenTypes(types) {
+        this.hiddenTypes = new Set(types || []);
+        this.draw();
+    }
+
     setFocusMode(mode, depth = 1) {
         this.focusMode = mode === 'isolate' ? 'isolate' : 'highlight';
         this.focusDepth = Math.max(1, Math.min(3, Number(depth || 1)));
@@ -795,7 +855,7 @@ export class WebGLGraphRenderer {
         this.draw();
     }
 
-    setData(rawNodes, rawEdges) {
+    setData(rawNodes, rawEdges, options = {}) {
         const adapted = GraphViewAdapter.adapt(rawNodes, rawEdges, this.sizingMode);
         this.nodes = adapted.nodes;
         this.edges = adapted.edges;
@@ -807,11 +867,21 @@ export class WebGLGraphRenderer {
             this.nodeIndexMap.set(n.id, idx);
         });
         this.hoveredNode = null;
-        this.selectedNode = null;
+        const restoredIdx = options?.preserveSelectionId != null ? this.nodeIndexMap.get(options.preserveSelectionId) : undefined;
+        const restored = restoredIdx !== undefined ? this.nodes[restoredIdx] : null;
+        this.selectedNode = restored;
         this.userInteracted = false;
         this.frameCount = 0;
         this.fitToView(false);
-        this.stateMachine.setState(this.nodes.length > 0 ? 'layout' : 'idle');
+        if (restored) {
+            this.focusMode = options.focusMode === 'isolate' ? 'isolate' : 'highlight';
+            this.focusDepth = Math.max(1, Math.min(3, Number(options.focusDepth || 1)));
+            this.stateMachine.setState(this.focusMode === 'isolate' ? 'isolated' : 'focused');
+        } else {
+            this.focusMode = 'highlight';
+            this.focusDepth = 1;
+            this.stateMachine.setState(this.nodes.length > 0 ? 'layout' : 'idle');
+        }
 
         if (this.worker && this.nodes.length > 0) {
             const edgeIdxArr = new Int32Array(this.edges.length * 2);
@@ -868,7 +938,13 @@ export class WebGLGraphRenderer {
         const isoSet = (this.focusMode === 'isolate' && this.selectedNode)
             ? computeFocusSet(this.selectedNode, this.neighbors, this.focusDepth)
             : null;
-        const targetNodes = isoSet ? this.nodes.filter(n => isoSet.has(n.id)) : this.nodes;
+        const targetNodes = this.nodes.filter(n => isNodeVisibleWithAnchorExemption({
+            node: n,
+            selectedNodeId: this.selectedNode?.id || null,
+            focusMode: this.focusMode,
+            isoSet,
+            hiddenTypes: this.hiddenTypes
+        }));
         if (targetNodes.length === 0) {
             this.transform = { x: w / 2, y: h / 2, scale: 1 };
             if (redraw) this.draw();
@@ -916,7 +992,13 @@ export class WebGLGraphRenderer {
             : null;
         for (let i = this.nodes.length - 1; i >= 0; i--) {
             const n = this.nodes[i];
-            if (isoSet && !isoSet.has(n.id)) continue;
+            if (!isNodeVisibleWithAnchorExemption({
+                node: n,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            })) continue;
             const dx = x - n.x;
             const dy = y - n.y;
             const r = n.radius + hitPad;
@@ -954,7 +1036,21 @@ export class WebGLGraphRenderer {
             let edgeVerts = 0;
             for (let i = 0; i < this.edges.length; i++) {
                 const e = this.edges[i];
-                if (isoSet && (!isoSet.has(e.source.id) || !isoSet.has(e.target.id))) continue;
+                const visS = isNodeVisibleWithAnchorExemption({
+                    node: e.source,
+                    selectedNodeId: this.selectedNode?.id || null,
+                    focusMode: this.focusMode,
+                    isoSet,
+                    hiddenTypes: this.hiddenTypes
+                });
+                const visT = visS && isNodeVisibleWithAnchorExemption({
+                    node: e.target,
+                    selectedNodeId: this.selectedNode?.id || null,
+                    focusMode: this.focusMode,
+                    isoSet,
+                    hiddenTypes: this.hiddenTypes
+                });
+                if (!visS || !visT) continue;
                 const isHi = focusNode && (e.source === focusNode || e.target === focusNode);
                 const r = isHi ? 0.39 : baseR;
                 const g = isHi ? 0.89 : baseG;
@@ -991,7 +1087,13 @@ export class WebGLGraphRenderer {
             let nodeCount = 0;
             for (let i = 0; i < this.nodes.length; i++) {
                 const n = this.nodes[i];
-                if (isoSet && !isoSet.has(n.id)) continue;
+                if (!isNodeVisibleWithAnchorExemption({
+                    node: n,
+                    selectedNodeId: this.selectedNode?.id || null,
+                    focusMode: this.focusMode,
+                    isoSet,
+                    hiddenTypes: this.hiddenTypes
+                })) continue;
                 const isFocus = focusNode === n;
                 const isNeighbor = focusNeighbors && focusNeighbors.has(n.id);
                 const alpha = !isoSet && focusNode && !isFocus && !isNeighbor ? 0.14 : 1.0;
@@ -1042,7 +1144,13 @@ export class WebGLGraphRenderer {
         const boxH = fontSize + 6;
         for (let i = 0; i < this.nodes.length; i++) {
             const n = this.nodes[i];
-            if (isoSet && !isoSet.has(n.id)) continue;
+            if (!isNodeVisibleWithAnchorExemption({
+                node: n,
+                selectedNodeId: this.selectedNode?.id || null,
+                focusMode: this.focusMode,
+                isoSet,
+                hiddenTypes: this.hiddenTypes
+            })) continue;
             const isFocus = focusNode === n;
             const isNeighbor = focusNeighbors && focusNeighbors.has(n.id);
             const showLabel = isFocus || (isoSet && n.radius >= 8) || (isNeighbor && (scale >= 0.45 || n.radius >= 10)) || n.radius >= 15 || (scale >= 0.65 && n.radius >= 9) || (scale >= 1.3);

@@ -27,6 +27,9 @@ import {
     ReadingWidth, resolveReadingWidthStyle, ReadingTheme, READING_THEME_PRESETS, resolveReadingThemeStyle,
     ReadingFont, resolveReadingFontFamily
 } from '/app/services/reader/TextLayoutStrategy.js';
+import {
+    ReflowMode, ReflowState, resolveReflowedLines, findReflowedLineIndex, isLineInItemRange
+} from '/app/services/reader/TextReflowStrategy.js';
 import { ReaderSearchEngine, EntityTypeLabels, EntityTrieMatcher, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
 import { resolvePagedTargetIndex } from '/app/services/reader/pagedLayoutUtils.js';
 import {
@@ -139,6 +142,15 @@ const component = /*@__PURE__*/ _defineComponent({
         const readingWidthStyle = computed(() => resolveReadingWidthStyle(readingWidth.value));
         const readingThemeStyle = computed(() => resolveReadingThemeStyle(readingTheme.value, themeVars.value));
         const readingFontFamily = computed(() => resolveReadingFontFamily(readingFont.value, viewerMode.value));
+
+        const reflowMode = ref(readPreferenceValue(LayoutPreferenceKey.READER_REFLOW_MODE, ReflowMode.AUTO));
+        watch(reflowMode, (value) => writePreferenceValue(LayoutPreferenceKey.READER_REFLOW_MODE, value));
+        const reflowResult = computed(() => resolveReflowedLines(fileLines.value, {
+            mode: reflowMode.value,
+            viewerMode: viewerMode.value
+        }));
+        const displayLines = computed(() => reflowResult.value.lines);
+        const reflowState = computed(() => reflowResult.value.state);
 
         let pagedProgressTimer = null;
         let lastPageTurnAt = 0;
@@ -1069,7 +1081,7 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         );
         watch(
-            [paginationMode, viewerMode, renderedHtml, () => fileLines.value.length, readerFontSize, readerLineHeight, readingWidth, readingFont, isZenMode],
+            [paginationMode, viewerMode, renderedHtml, () => displayLines.value.length, readerFontSize, readerLineHeight, readingWidth, readingFont, isZenMode, reflowMode],
             () => {
                 if (paginationMode.value === 'paged') {
                     if (pendingPagedAnchorLine != null) {
@@ -1177,7 +1189,7 @@ const component = /*@__PURE__*/ _defineComponent({
         // ------------------------------------------------------------------
         const viewerAdapter = new VirtualListAdapter({
             getInstance: () => virtualListRef.value,
-            getItems: () => fileLines.value,
+            getItems: () => displayLines.value,
             itemSize: 28
         });
         const windowStrategy = new ReaderWindowStrategy({
@@ -1308,7 +1320,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 pendingPagedAnchorLine = lineNum;
                 await measurePagedLayout({ targetLine: lineNum });
             } else if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
-                const itemIndex = fileLines.value.findIndex(item => item.line === lineNum);
+                const itemIndex = findReflowedLineIndex(displayLines.value, lineNum);
                 if (itemIndex >= 0) {
                     try {
                         // 任意行跳转可能是上万行的长距离定位，采用瞬时滚动，
@@ -1541,7 +1553,7 @@ const component = /*@__PURE__*/ _defineComponent({
                     // 5. 手动点击：明确的跳转意图，瞬时顶对齐到新块首行
                     let scrolled = false;
                     if (isLineBased) {
-                        const newIndex = fileLines.value.findIndex(item => item.line === firstNewLine);
+                        const newIndex = findReflowedLineIndex(displayLines.value, firstNewLine);
                         if (newIndex >= 0) {
                             try {
                                 // 长距离 smooth 动画需数秒且连续点击会互相打断；
@@ -2085,6 +2097,7 @@ const component = /*@__PURE__*/ _defineComponent({
             isZenMode, isOsFullscreen, zenHeaderHovered, zenPillExpanded, zenPillHovered, toggleZenMode, toggleOsFullscreen,
             showLineNumbers, readingWidth, readingTheme, readingFont, readerLineHeight,
             readingWidthStyle, readingThemeStyle, readingFontFamily, READING_THEME_PRESETS,
+            reflowMode, reflowState, displayLines, isLineInItemRange,
             readingProgressPercent, jumpAdjacentChapter,
             findWidgetVisible, toggleFindWidget, findQuery, findIsRegex, findHits, activeHitIndex,
             globalSearchTruncated, hitJumpPopoverShow, hitJumpIndexInput, hitJumpLineInput,
@@ -2860,9 +2873,9 @@ component.template = `
                 <div v-if="viewerMode === 'markdown'" v-html="displayMarkdownHtml || renderedHtml"></div>
                 <div v-else style="font-family: inherit">
                   <div
-                    v-for="item in fileLines"
+                    v-for="item in displayLines"
                     :key="item.line"
-                    v-memo="[item.line === selectedLine, item.text, nerEnabled, knownEntities.length, highlightQuery, isRegexHighlight]"
+                    v-memo="[isLineInItemRange(item, selectedLine), item.text, nerEnabled, knownEntities.length, highlightQuery, isRegexHighlight]"
                     :data-line="item.line"
                     :style="{
                       whiteSpace: 'pre-wrap',
@@ -3009,7 +3022,7 @@ component.template = `
               v-else
               ref="virtualListRef"
               style="height: 100%; max-height: 100%"
-              :items="fileLines"
+              :items="displayLines"
               :item-size="28"
               :item-resizable="true"
               key-field="line"
@@ -3024,10 +3037,10 @@ component.template = `
                     height: 'auto',
                     lineHeight: String(readerLineHeight),
                     fontSize: readerFontSize + 'px',
-                    background: item.line === targetLine && isLinePulsing
+                    background: isLineInItemRange(item, targetLine) && isLinePulsing
                       ? 'rgba(255, 220, 40, 0.35)'
-                      : (item.line === selectedLine ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
-                    borderLeft: item.line === selectedLine ? '3px solid #f0a020' : '3px solid transparent',
+                      : (isLineInItemRange(item, selectedLine) ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
+                    borderLeft: isLineInItemRange(item, selectedLine) ? '3px solid #f0a020' : '3px solid transparent',
                     transition: 'background 0.3s ease'
                   }]"
                 >
@@ -3269,6 +3282,14 @@ component.template = `
                 <n-radio-button value="narrow" label="680" />
                 <n-radio-button value="medium" label="840" />
                 <n-radio-button value="full" label="铺满" />
+              </n-radio-group>
+            </div>
+            <div v-if="viewerMode === 'text'" style="display: flex; justify-content: space-between; align-items: center">
+              <span>智能重排</span>
+              <n-radio-group v-model:value="reflowMode" size="tiny">
+                <n-radio-button value="auto" label="自动" />
+                <n-radio-button value="force" label="强制" />
+                <n-radio-button value="off" label="关闭" />
               </n-radio-group>
             </div>
             <div style="display: flex; justify-content: space-between; align-items: center">

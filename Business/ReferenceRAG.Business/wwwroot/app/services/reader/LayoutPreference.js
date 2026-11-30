@@ -22,7 +22,8 @@ export const LayoutPreferenceKey = Object.freeze({
     READER_LINE_HEIGHT: 'reader.lineHeight',
     READER_WINDOW_MAX_LINES: 'reader.windowMaxLines',
     READER_PAGINATION_MODE: 'reader.paginationMode',
-    READER_NER_ENABLED: 'reader.nerEnabled'
+    READER_NER_ENABLED: 'reader.nerEnabled',
+    READER_REFLOW_MODE: 'reader.reflowMode'
 });
 
 export function readLayoutPreference(key, fallback = true) {

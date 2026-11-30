@@ -5,6 +5,7 @@ import { NIcon, NPopconfirm, NTag, NSelect, useMessage } from 'naive-ui';
 import { RefreshOutline, LayersOutline, AddOutline, TrashOutline } from '@vicons/ionicons5';
 import { graphApi, indexJobsApi, knowledgeBasesApi, nerCurationApi } from '/app/api/index.js';
 import { createGraphRenderer, NODE_PALETTE } from '/app/services/graph/GraphCanvasEngine.js';
+import { reconcileGraphSelectionAfterReload } from '/app/services/graph/GraphSelectionPolicy.js';
 import { loadKbSpecMap, kbOptionLabel } from '/shared/kb-label.js';
 import { useIndexStore } from '/app/stores/index.js';
 
@@ -530,8 +531,23 @@ const component = /*@__PURE__*/ _defineComponent({
                     totalMatching: res.data?.totalMatchingNodes ?? nodes.length,
                     truncated: Boolean(res.data?.truncated)
                 };
-                selectedVisualNode.value = null;
-                graphRenderer?.setData(nodes, edges);
+                const prevSelectedId = selectedVisualNode.value?.id || null;
+                const prevFocusMode = visualFocusMode.value;
+                const prevFocusDepth = visualFocusDepth.value;
+                const reconciled = reconcileGraphSelectionAfterReload({
+                    nodes,
+                    prevSelectedId,
+                    prevFocusMode,
+                    prevFocusDepth
+                });
+                graphRenderer?.setData(nodes, edges, {
+                    preserveSelectionId: reconciled.selectedNode?.id || null,
+                    focusMode: reconciled.focusMode,
+                    focusDepth: reconciled.focusDepth
+                });
+                selectedVisualNode.value = reconciled.selectedNode;
+                visualFocusMode.value = reconciled.focusMode;
+                visualFocusDepth.value = reconciled.focusDepth;
             } catch (err) {
                 message.error('加载关系图谱视图失败: ' + (err.response?.data?.error || err.message));
             } finally {
@@ -541,9 +557,37 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const reheatVisualGraph = () => graphRenderer?.reheat();
         const fitVisualGraph = () => graphRenderer?.fitToView(true);
+        const allVisualTypes = ['document', 'heading', 'person', 'location', 'org', 'term', 'tag'];
+        let skipNextVisualReload = false;
+        let typeFilterDirtyInIsolate = false;
+
+        const syncHiddenTypesToRenderer = (activeTypes) => {
+            const activeSet = new Set(activeTypes || []);
+            const hidden = allVisualTypes.filter(t => !activeSet.has(t));
+            graphRenderer?.setHiddenTypes(hidden);
+        };
+
         const setVisualFocusMode = (mode, targetDepth = 1) => {
-            visualFocusMode.value = mode === 'isolate' ? 'isolate' : 'highlight';
+            const nextMode = mode === 'isolate' ? 'isolate' : 'highlight';
+            visualFocusMode.value = nextMode;
             visualFocusDepth.value = targetDepth;
+            if (nextMode !== 'isolate') {
+                graphRenderer?.setHiddenTypes([]);
+                if (typeFilterDirtyInIsolate) {
+                    typeFilterDirtyInIsolate = false;
+                    if (!selectedNodeTypes.value || selectedNodeTypes.value.length === 0) {
+                        selectedNodeTypes.value = nodeTypeOptions.map(o => o.value);
+                    } else {
+                        loadVisualGraph();
+                    }
+                }
+            } else {
+                syncHiddenTypesToRenderer(
+                    visualIncludeHeadings.value
+                        ? [...selectedNodeTypes.value, ...(selectedNodeTypes.value.includes('heading') ? [] : [])]
+                        : selectedNodeTypes.value
+                );
+            }
             graphRenderer?.setFocusMode(visualFocusMode.value, visualFocusDepth.value);
         };
         const exitIsolateMode = () => setVisualFocusMode('highlight', 1);
@@ -567,6 +611,8 @@ const component = /*@__PURE__*/ _defineComponent({
             });
         };
         const resetVisualFilters = () => {
+            typeFilterDirtyInIsolate = false;
+            graphRenderer?.setHiddenTypes([]);
             visualDocFilter.value = null;
             visualPathPrefix.value = '';
             visualIncludeHeadings.value = false;
@@ -576,13 +622,59 @@ const component = /*@__PURE__*/ _defineComponent({
         const toggleVisualNodeType = (type) => {
             const cur = Array.isArray(selectedNodeTypes.value) ? [...selectedNodeTypes.value] : [];
             const idx = cur.indexOf(type);
+            const inIsolate = visualFocusMode.value === 'isolate' && Boolean(selectedVisualNode.value);
             if (idx >= 0) {
-                if (cur.length > 1) cur.splice(idx, 1);
+                if (inIsolate || cur.length > 1) cur.splice(idx, 1);
             } else {
                 cur.push(type);
             }
-            selectedNodeTypes.value = cur;
+            if (inIsolate) {
+                skipNextVisualReload = true;
+                typeFilterDirtyInIsolate = true;
+                selectedNodeTypes.value = cur;
+                syncHiddenTypesToRenderer(cur);
+            } else {
+                selectedNodeTypes.value = cur;
+            }
         };
+
+        const neighborFocusOptions = [
+            { label: '全部邻居', value: 'all' },
+            { label: '仅看章节', value: 'heading' },
+            { label: '仅看人名', value: 'person' },
+            { label: '仅看地名', value: 'location' },
+            { label: '仅看机构', value: 'org' },
+            { label: '仅看术语', value: 'term' },
+            { label: '仅看文档', value: 'document' },
+            { label: '仅看标签', value: 'tag' }
+        ];
+        const neighborFocusValue = computed({
+            get: () => {
+                const cur = selectedNodeTypes.value || [];
+                if (cur.length === 1 && allVisualTypes.includes(cur[0])) return cur[0];
+                return 'all';
+            },
+            set: async (val) => {
+                if (!selectedVisualNode.value) return;
+                if (visualFocusMode.value !== 'isolate') {
+                    setVisualFocusMode('isolate', 1);
+                }
+                if (val === 'heading' && !visualIncludeHeadings.value) {
+                    skipNextVisualReload = true;
+                    visualIncludeHeadings.value = true;
+                    await loadVisualGraph();
+                }
+                const nextTypes = val === 'all' ? nodeTypeOptions.map(o => o.value) : [val];
+                skipNextVisualReload = true;
+                typeFilterDirtyInIsolate = val !== 'all';
+                selectedNodeTypes.value = nextTypes;
+                if (val === 'all') {
+                    graphRenderer?.setHiddenTypes([]);
+                } else {
+                    syncHiddenTypesToRenderer(nextTypes);
+                }
+            }
+        });
         const visualNodeCardCollapsed = ref(false);
         watch(selectedVisualNode, () => {
             visualNodeCardCollapsed.value = false;
@@ -645,6 +737,10 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         });
         watch([visualDocFilter, visualIncludeHeadings, visualIncludeOrphans, visualMaxNodes, selectedNodeTypes], () => {
+            if (skipNextVisualReload) {
+                skipNextVisualReload = false;
+                return;
+            }
             if (visualPanelExpanded.value) loadVisualGraph();
         });
         watch(visualEngine, () => {
@@ -705,6 +801,7 @@ const component = /*@__PURE__*/ _defineComponent({
             visualNodeCardCollapsed,
             visualMaxNodes, visualMaxNodesOptions, visualEngine, visualActiveEngine, visualEngineOptions,
             visualSizingMode, visualSizingOptions, visualFocusMode, visualFocusDepth, setVisualFocusMode, exitIsolateMode, cycleVisualFocusMode,
+            neighborFocusOptions, neighborFocusValue,
             loadVisualGraph, reheatVisualGraph, fitVisualGraph, toggleVisualFullscreen, resetVisualFilters, toggleVisualNodeType, openSelectedVisualNode,
             searching, traversing, statsLoading, rebuilding, rebuildDetail, rebuildStrategy, rebuildStrategyOptions, rebuildTier, rebuildTierOptions, selectedNodeTypes,
             isAllScope, benchmarkExpanded, benchmarkRunning, benchmarkDocId, benchmarkStrategies, benchmarkTier, benchmarkResult, toggleBenchmarkPanel, runStrategyBenchmark,
@@ -1125,6 +1222,15 @@ component.template = `
                 >
                   {{ visualFocusMode !== 'isolate' ? '当前: 全图' : (visualFocusDepth === 1 ? '当前: 1跳' : '当前: 2跳') }}
                 </n-button>
+                <n-select
+                  v-model:value="neighborFocusValue"
+                  :options="neighborFocusOptions"
+                  size="tiny"
+                  :consistent-menu-width="false"
+                  :menu-props="{ style: { minWidth: '128px', maxHeight: '340px' } }"
+                  style="width: 108px;"
+                  title="聚焦过滤该实体关联的特定邻居类型（中心实体始终保留）"
+                />
                 <n-button size="tiny" type="primary" secondary @click="openSelectedVisualNode">
                   {{ (selectedVisualNode.type === 'document' || selectedVisualNode.type === 'heading') ? '在阅读器中打开' : '遍历邻居' }}
                 </n-button>
