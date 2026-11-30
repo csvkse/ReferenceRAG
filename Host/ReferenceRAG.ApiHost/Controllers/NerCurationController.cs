@@ -533,11 +533,16 @@ public sealed class NerCurationController : ControllerBase
                 .Take(120)
                 .ToList();
 
+            bool degraded = provider.State == NerProviderLifecycleState.Degraded ||
+                            (provider.State != NerProviderLifecycleState.Ready && error == null) ||
+                            !string.IsNullOrWhiteSpace(provider.LastError);
             results.Add(new
             {
                 providerId = pid,
                 provider.DisplayName,
-                state = provider.State.ToString(),
+                state = degraded && provider.State == NerProviderLifecycleState.Ready ? "Degraded" : provider.State.ToString(),
+                degraded,
+                degradedReason = degraded ? (provider.LastError ?? "已熔断降级至 Jieba") : null,
                 elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 1),
                 windowCount,
                 entityCount = spans.Count,
@@ -648,12 +653,17 @@ public sealed class NerCurationController : ControllerBase
                 }
             }
 
+            bool degraded = provider.State == NerProviderLifecycleState.Degraded ||
+                            (provider.State != NerProviderLifecycleState.Ready && error == null) ||
+                            !string.IsNullOrWhiteSpace(provider.LastError);
             double sec = Math.Max(0.0001, sw.Elapsed.TotalSeconds);
             metrics.Add(new
             {
                 providerId = pid,
                 provider.DisplayName,
-                state = provider.State.ToString(),
+                state = degraded && provider.State == NerProviderLifecycleState.Ready ? "Degraded" : provider.State.ToString(),
+                degraded,
+                degradedReason = degraded ? (provider.LastError ?? "已熔断降级至 Jieba") : null,
                 elapsedMs = Math.Round(sw.Elapsed.TotalMilliseconds, 2),
                 charsPerSec = Math.Round(evalText.Length / sec, 0),
                 evaluatedChars = evalText.Length,

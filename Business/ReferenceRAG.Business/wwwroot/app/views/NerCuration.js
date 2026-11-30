@@ -1,4 +1,4 @@
-import { defineComponent as _defineComponent, ref, reactive, computed, onMounted } from 'vue';
+import { defineComponent as _defineComponent, ref, reactive, computed, onMounted, h } from 'vue';
 import {
     NCard, NSpace, NButton, NTag, NDataTable, NModal, NForm, NFormItem,
     NInput, NInputNumber, NSelect, NCheckbox, NCheckboxGroup, NSwitch, NAlert,
@@ -565,7 +565,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const benchmarkColumns = [
             { title: '后端 Provider', key: 'displayName', minWidth: 140, ellipsis: { tooltip: true } },
-            { title: '状态', key: 'state', width: 75 },
+            { title: '状态', key: 'state', width: 105, render: r => (r.degraded || r.state === 'Degraded') ? h(NTag, { size: 'tiny', type: 'warning', title: r.degradedReason || '熔断降级至 Jieba' }, () => '降级(Jieba)') : r.state },
             { title: '分片', key: 'windowCount', width: 55 },
             { title: '耗时(ms)', key: 'elapsedMs', width: 75 },
             { title: '吞吐(字/s)', key: 'charsPerSec', width: 85 },
@@ -763,9 +763,12 @@ const component = /*@__PURE__*/ _defineComponent({
                             <div v-if="pgResult" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 8px;">
                                 <n-card v-for="r in pgResult.results" :key="r.providerId" size="small" :title="r.displayName">
                                     <template #header-extra>
-                                        <n-tag size="tiny" type="info">{{ r.elapsedMs.toFixed(1) }} ms | {{ r.windowCount || 1 }} 窗 | {{ r.uniqueCount ?? r.entityCount }}/{{ r.entityCount }} 实体</n-tag>
+                                        <n-space :size="4" align="center">
+                                            <n-tag v-if="r.degraded || r.state === 'Degraded'" size="tiny" type="warning" :title="r.degradedReason || '熔断降级至 Jieba'">熔断降级(Jieba)</n-tag>
+                                            <n-tag size="tiny" type="info">{{ r.elapsedMs.toFixed(1) }} ms | {{ r.windowCount || 1 }} 窗 | {{ r.uniqueCount ?? r.entityCount }}/{{ r.entityCount }} 实体</n-tag>
+                                        </n-space>
                                     </template>
-                                    <n-alert v-if="r.error" type="warning" size="small" style="margin-bottom:8px;">{{ r.error }}</n-alert>
+                                    <n-alert v-if="r.error || r.degradedReason" type="warning" size="small" style="margin-bottom:8px;">{{ r.error || ('已熔断降级至 Jieba：' + r.degradedReason) }}</n-alert>
                                     <div style="display:flex; flex-wrap:wrap; gap:6px; max-height: 220px; overflow-y: auto;">
                                         <n-tag v-for="(sp, idx) in (r.aggregatedEntities || r.spans || []).filter(x => !pgEntityFilter || x.name.toLowerCase().includes(pgEntityFilter.toLowerCase()))" :key="idx" size="small" :type="sp.type === 'person' ? 'success' : (sp.type === 'location' ? 'info' : 'warning')">
                                             {{ sp.name }} ({{ sp.type }})<template v-if="sp.count > 1"> ×{{ sp.count }}</template>

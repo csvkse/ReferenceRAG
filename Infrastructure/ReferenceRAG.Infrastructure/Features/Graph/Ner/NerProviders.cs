@@ -184,7 +184,9 @@ public sealed class OnnxNerProvider : SlidingWindowNerProviderBase, IDisposable
             foreach (var tok in _wpTokenizer.EncodeToTokens(chunk, out _, considerPreTokenization: true, considerNormalization: true))
             {
                 ids.Add(tok.Id);
-                charRanges.Add((tok.Offset.Start.Value, tok.Offset.End.Value));
+                int ts = Math.Clamp(tok.Offset.Start.Value, 0, chunk.Length);
+                int te = Math.Clamp(tok.Offset.End.Value, ts, chunk.Length);
+                charRanges.Add((ts, te));
             }
             ids.Add(_wpTokenizer.SeparatorTokenId);
             charRanges.Add((-1, -1));
@@ -245,10 +247,10 @@ public sealed class OnnxNerProvider : SlidingWindowNerProviderBase, IDisposable
             }
             var tag = bestIdx < labelMap.Length ? labelMap[bestIdx] : "O";
             var (tokStart, tokEnd) = charRanges[i];
-            if (tokStart < 0 || tokEnd <= tokStart) continue;
+            if (tokStart < 0 || tokEnd <= tokStart || tokEnd > chunk.Length) continue;
             if (tag.StartsWith("B-", StringComparison.Ordinal))
             {
-                if (curType != null && curEnd - curStart >= 2)
+                if (curType != null && curStart >= 0 && curEnd <= chunk.Length && curEnd - curStart >= 2)
                     spans.Add(new NerSpanResult(chunk[curStart..curEnd], curType, curStart, curEnd, 0.92));
                 curType = DefaultNerLabelAdapter.Instance.NormalizeType(tag);
                 curStart = tokStart;
@@ -256,18 +258,18 @@ public sealed class OnnxNerProvider : SlidingWindowNerProviderBase, IDisposable
             }
             else if (tag.StartsWith("I-", StringComparison.Ordinal) && curType != null)
             {
-                curEnd = tokEnd;
+                if (tokEnd >= curStart) curEnd = Math.Max(curEnd, tokEnd);
             }
             else
             {
-                if (curType != null && curEnd - curStart >= 2)
+                if (curType != null && curStart >= 0 && curEnd <= chunk.Length && curEnd - curStart >= 2)
                     spans.Add(new NerSpanResult(chunk[curStart..curEnd], curType, curStart, curEnd, 0.92));
                 curType = null;
                 curStart = -1;
                 curEnd = -1;
             }
         }
-        if (curType != null && curEnd - curStart >= 2)
+        if (curType != null && curStart >= 0 && curEnd <= chunk.Length && curEnd - curStart >= 2)
             spans.Add(new NerSpanResult(chunk[curStart..curEnd], curType, curStart, curEnd, 0.92));
 
         return Task.FromResult<IReadOnlyList<NerSpanResult>>(spans);
@@ -426,22 +428,36 @@ public sealed class LlmNerProvider : SlidingWindowNerProviderBase
 
         var response = await chatClient.GetResponseAsync(prompt, cancellationToken: ct);
         var raw = response.Text ?? "[]";
+        if (raw.Contains("测试模拟模式", StringComparison.Ordinal) || raw.Contains("未检测到真实 GGUF", StringComparison.Ordinal))
+            throw new InvalidOperationException("当前默认对话模型处于模拟模式（未加载真实权重或未切换至在线 Chat 模型）");
+
         int l = raw.IndexOf('[');
         int r = raw.LastIndexOf(']');
         if (l < 0 || r <= l) return Array.Empty<NerSpanResult>();
 
-        using var doc = JsonDocument.Parse(raw[l..(r + 1)]);
-        var spans = new List<NerSpanResult>();
-        foreach (var item in doc.RootElement.EnumerateArray())
+        JsonDocument doc;
+        try
         {
-            var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
-            var type = item.TryGetProperty("type", out var tp) ? tp.GetString() : "term";
-            if (string.IsNullOrWhiteSpace(name) || name.Length < 2) continue;
-            int idx = chunk.IndexOf(name, StringComparison.Ordinal);
-            if (idx < 0) continue;
-            spans.Add(new NerSpanResult(name, DefaultNerLabelAdapter.Instance.NormalizeType(type ?? "term"), idx, idx + name.Length, 0.95));
+            doc = JsonDocument.Parse(raw[l..(r + 1)]);
         }
-        return spans;
+        catch (JsonException ex)
+        {
+            throw new InvalidOperationException($"LLM 返回非有效实体 JSON 数组: {ex.Message}", ex);
+        }
+        using (doc)
+        {
+            var spans = new List<NerSpanResult>();
+            foreach (var item in doc.RootElement.EnumerateArray())
+            {
+                var name = item.TryGetProperty("name", out var n) ? n.GetString() : null;
+                var type = item.TryGetProperty("type", out var tp) ? tp.GetString() : "term";
+                if (string.IsNullOrWhiteSpace(name) || name.Length < 2) continue;
+                int idx = chunk.IndexOf(name, StringComparison.Ordinal);
+                if (idx < 0) continue;
+                spans.Add(new NerSpanResult(name, DefaultNerLabelAdapter.Instance.NormalizeType(type ?? "term"), idx, idx + name.Length, 0.95));
+            }
+            return spans;
+        }
     }
 }
 
@@ -499,12 +515,13 @@ public sealed class CircuitBreakerNerDecorator : INerProvider
     private readonly INerProvider _fallback;
     private int _consecutiveFailures;
     private DateTime _degradedUntilUtc = DateTime.MinValue;
+    private volatile bool _lastCallDegraded;
 
     public string ProviderId => _inner.ProviderId;
     public string DisplayName => _inner.DisplayName;
     public NerProviderCapabilities Capabilities => _inner.Capabilities;
     public NerProviderLifecycleState State =>
-        DateTime.UtcNow < _degradedUntilUtc ? NerProviderLifecycleState.Degraded : _inner.State;
+        (DateTime.UtcNow < _degradedUntilUtc || _lastCallDegraded) ? NerProviderLifecycleState.Degraded : _inner.State;
     public string? LastError { get; private set; }
 
     public CircuitBreakerNerDecorator(INerProvider inner, INerProvider fallback)
@@ -518,6 +535,7 @@ public sealed class CircuitBreakerNerDecorator : INerProvider
     {
         if (_inner.State == NerProviderLifecycleState.Unavailable || DateTime.UtcNow < _degradedUntilUtc)
         {
+            _lastCallDegraded = true;
             LastError = _inner.LastError ?? "已熔断降级至 Jieba";
             return await _fallback.ExtractAsync(request, ct);
         }
@@ -526,11 +544,13 @@ public sealed class CircuitBreakerNerDecorator : INerProvider
         {
             var res = await _inner.ExtractAsync(request, ct);
             Interlocked.Exchange(ref _consecutiveFailures, 0);
+            _lastCallDegraded = false;
             LastError = null;
             return res;
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
+            _lastCallDegraded = true;
             LastError = ex.Message;
             if (Interlocked.Increment(ref _consecutiveFailures) >= 2)
                 _degradedUntilUtc = DateTime.UtcNow.AddSeconds(30);
