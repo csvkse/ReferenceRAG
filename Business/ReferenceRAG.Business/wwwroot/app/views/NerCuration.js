@@ -103,12 +103,14 @@ const component = /*@__PURE__*/ _defineComponent({
 
         // Channel-provider quick add
         const cpForm = reactive({
+            id: null,
             channel: 'graph',
             kbId: null,
             providerId: 'jieba',
             fallbackProviderId: 'jieba',
             isEnabled: true
         });
+        const warmingProviderId = ref('');
 
         // Playground & Benchmark
         const pgForm = reactive({
@@ -421,21 +423,151 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         }
 
+        function resetChannelProviderForm() {
+            cpForm.id = null;
+            cpForm.channel = 'graph';
+            cpForm.kbId = null;
+            cpForm.providerId = 'jieba';
+            cpForm.fallbackProviderId = 'jieba';
+            cpForm.isEnabled = true;
+        }
+
+        function editChannelProvider(row) {
+            if (!row) return;
+            cpForm.id = row.id;
+            cpForm.channel = row.channel;
+            cpForm.kbId = row.kbId || null;
+            cpForm.providerId = row.providerId;
+            cpForm.fallbackProviderId = row.fallbackProviderId || 'jieba';
+            cpForm.isEnabled = Boolean(row.isEnabled);
+        }
+
         async function saveChannelProvider() {
             try {
                 await nerCurationApi.upsertChannelProvider({
+                    id: cpForm.id || null,
                     channel: cpForm.channel,
                     kbId: cpForm.kbId || null,
                     providerId: cpForm.providerId,
                     fallbackProviderId: cpForm.fallbackProviderId,
                     isEnabled: cpForm.isEnabled
                 });
-                message.success('渠道后端路由已保存');
+                message.success(cpForm.id ? '渠道后端路由已更新' : '渠道后端路由已新增');
+                resetChannelProviderForm();
                 await loadAll();
             } catch (e) {
-                message.error('保存路由失败: ' + (e?.message || e));
+                message.error('保存路由失败: ' + (e?.response?.data?.error || e?.message || e));
             }
         }
+
+        async function toggleChannelProviderEnabled(row, enabled) {
+            if (!row) return;
+            try {
+                await nerCurationApi.upsertChannelProvider({
+                    id: row.id,
+                    channel: row.channel,
+                    kbId: row.kbId || null,
+                    providerId: row.providerId,
+                    fallbackProviderId: row.fallbackProviderId || 'jieba',
+                    configJson: row.configJson || '{}',
+                    isEnabled: Boolean(enabled)
+                });
+                row.isEnabled = Boolean(enabled);
+                message.success(enabled ? '路由已启用' : '路由已停用');
+            } catch (e) {
+                message.error('切换状态失败: ' + (e?.response?.data?.error || e?.message || e));
+                await loadAll();
+            }
+        }
+
+        async function deleteChannelProvider(row) {
+            if (!row?.id) return;
+            try {
+                await nerCurationApi.deleteChannelProvider(row.id);
+                message.success('已删除路由绑定');
+                if (cpForm.id === row.id) resetChannelProviderForm();
+                await loadAll();
+            } catch (e) {
+                message.error('删除路由失败: ' + (e?.response?.data?.error || e?.message || e));
+            }
+        }
+
+        async function warmupProvider(providerId) {
+            if (!providerId) return;
+            warmingProviderId.value = providerId;
+            try {
+                const res = unwrap(await nerCurationApi.warmupProvider(providerId));
+                if (res?.success) {
+                    message.success(`提供者 ${providerId} 预热完成 (Ready)`);
+                } else {
+                    message.warning(`提供者 ${providerId} 状态: ${res?.state || '未就绪'}${res?.lastError ? ' - ' + res.lastError : ''}`);
+                }
+                await loadAll();
+            } catch (e) {
+                message.error('预热失败: ' + (e?.response?.data?.error || e?.message || e));
+            } finally {
+                warmingProviderId.value = '';
+            }
+        }
+
+        const kbLabelMap = computed(() => {
+            const map = new Map();
+            for (const kb of (kbOptions.value || [])) {
+                if (kb?.value) map.set(kb.value, kb.label);
+            }
+            return map;
+        });
+
+        const channelBindingColumns = [
+            { title: '渠道', key: 'channel', width: 90 },
+            {
+                title: '知识库作用域',
+                key: 'kbId',
+                minWidth: 160,
+                render: r => r.kbId
+                    ? h(NTag, { size: 'small', type: 'info', bordered: false }, { default: () => kbLabelMap.value.get(r.kbId) || r.kbId })
+                    : h(NTag, { size: 'small', bordered: false }, { default: () => '全局 (*)' })
+            },
+            { title: '主后端', key: 'providerId', width: 100 },
+            { title: '熔断降级', key: 'fallbackProviderId', width: 100 },
+            {
+                title: '启用',
+                key: 'isEnabled',
+                width: 80,
+                render: r => h(NSwitch, {
+                    size: 'small',
+                    value: Boolean(r.isEnabled),
+                    'onUpdate:value': (val) => toggleChannelProviderEnabled(r, val)
+                })
+            },
+            {
+                title: '操作',
+                key: 'actions',
+                width: 150,
+                render: r => h(NSpace, { size: 6, wrap: false }, {
+                    default: () => [
+                        h(NButton, {
+                            size: 'tiny',
+                            secondary: true,
+                            type: cpForm.id === r.id ? 'primary' : 'default',
+                            onClick: () => editChannelProvider(r)
+                        }, { default: () => '编辑' }),
+                        r.kbId
+                            ? h(NPopconfirm, {
+                                onPositiveClick: () => deleteChannelProvider(r)
+                            }, {
+                                trigger: () => h(NButton, { size: 'tiny', type: 'error', secondary: true }, { default: () => '删除' }),
+                                default: () => `确认删除 ${r.channel} 的该知识库路由绑定吗？`
+                            })
+                            : h(NButton, {
+                                size: 'tiny',
+                                disabled: true,
+                                title: '全局默认路由不可删除，请直接点击「编辑」修改'
+                            }, { default: () => '默认' })
+                    ]
+                })
+            }
+        ];
 
         async function runPlayground() {
             pgLoading.value = true;
@@ -588,7 +720,9 @@ const component = /*@__PURE__*/ _defineComponent({
             ruleColumns, benchmarkColumns,
             selectGroup, openGroupModal, saveGroup, removeGroup, openRuleModal, saveRulesBatch,
             deleteSelectedRules, moveSelectedRules, openBindingModal, saveBindings,
-            runCompilePreview, applyToKb, saveChannelProvider, runPlayground, runBenchmark
+            runCompilePreview, applyToKb, saveChannelProvider, editChannelProvider, resetChannelProviderForm,
+            deleteChannelProvider, toggleChannelProviderEnabled, channelBindingColumns,
+            warmingProviderId, warmupProvider, runPlayground, runBenchmark
         };
     },
     template: `
@@ -694,13 +828,20 @@ const component = /*@__PURE__*/ _defineComponent({
                             <n-card v-for="p in providers" :key="p.providerId" size="small" embedded>
                                 <div style="display:flex; justify-content:space-between; align-items:center;">
                                     <strong>{{ p.displayName }}</strong>
-                                    <n-tag size="small" :type="p.state === 'Ready' ? 'success' : (p.state === 'Unavailable' ? 'warning' : 'error')">{{ p.state }}</n-tag>
+                                    <n-tag size="small" :type="p.state === 'Ready' ? 'success' : (p.state === 'Uninitialized' ? 'info' : (p.state === 'Unavailable' ? 'warning' : 'error'))">
+                                        {{ p.state === 'Uninitialized' ? '待预热 (懒加载)' : p.state }}
+                                    </n-tag>
                                 </div>
                                 <div style="margin-top:6px; font-size:12px; opacity:0.75;">
                                     ID: {{ p.providerId }} | 分片上限: {{ p.capabilities?.maxCharsPerChunk }} 字
                                 </div>
                                 <div v-if="p.lastError" style="margin-top:6px; font-size:12px; color:#d03050;">
                                     {{ p.lastError }}
+                                </div>
+                                <div v-if="p.state === 'Uninitialized'" style="margin-top:8px;">
+                                    <n-button size="tiny" secondary type="info" :loading="warmingProviderId === p.providerId" @click="warmupProvider(p.providerId)">
+                                        预热加载
+                                    </n-button>
                                 </div>
                                 <div v-if="p.state === 'Unavailable'" style="margin-top:8px;">
                                     <n-button v-if="p.providerId === 'onnx'" size="tiny" secondary type="primary" @click="$router.push('/models?tab=ocr')">前往模型管理配置 →</n-button>
@@ -712,25 +853,25 @@ const component = /*@__PURE__*/ _defineComponent({
                     </n-card>
 
                     <n-card title="配置渠道路由绑定" size="small">
+                        <template #header-extra>
+                            <n-tag v-if="cpForm.id" size="small" type="info" :bordered="false">
+                                正在编辑: {{ cpForm.id }}
+                            </n-tag>
+                        </template>
                         <n-space align="center" wrap style="margin-bottom: 12px;">
                             <n-select v-model:value="cpForm.channel" :options="CHANNEL_OPTIONS" style="width: 180px" size="small" />
                             <n-select v-model:value="cpForm.kbId" :options="kbOptions" clearable placeholder="全局默认 (或选定 KB)" style="width: 220px" size="small" />
                             <n-select v-model:value="cpForm.providerId" :options="providerOptions" style="width: 220px" size="small" />
                             <n-select v-model:value="cpForm.fallbackProviderId" :options="providerOptions" placeholder="熔断降级后端" style="width: 180px" size="small" />
                             <n-switch v-model:value="cpForm.isEnabled" />
-                            <n-button type="primary" size="small" @click="saveChannelProvider">保存路由</n-button>
+                            <n-button type="primary" size="small" @click="saveChannelProvider">{{ cpForm.id ? '更新路由' : '新增路由' }}</n-button>
+                            <n-button v-if="cpForm.id" size="small" secondary @click="resetChannelProviderForm">取消编辑</n-button>
                         </n-space>
                         <n-data-table
                             size="small"
-                            :scroll-x="540"
+                            :scroll-x="680"
                             :data="channelBindings"
-                            :columns="[
-                                { title: '渠道', key: 'channel', width: 100 },
-                                { title: '知识库', key: 'kbId', render: r => r.kbId || '全局 (*)' },
-                                { title: '主后端', key: 'providerId', width: 130 },
-                                { title: '熔断降级', key: 'fallbackProviderId', width: 130 },
-                                { title: '启用', key: 'isEnabled', width: 80, render: r => r.isEnabled ? '是' : '否' }
-                            ]"
+                            :columns="channelBindingColumns"
                         />
                     </n-card>
                 </n-space>

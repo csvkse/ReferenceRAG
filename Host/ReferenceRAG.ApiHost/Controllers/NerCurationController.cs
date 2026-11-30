@@ -233,22 +233,77 @@ public sealed class NerCurationController : ControllerBase
         if (string.IsNullOrWhiteSpace(req?.Channel) || string.IsNullOrWhiteSpace(req?.ProviderId))
             return BadRequest(new { error = "channel 与 providerId 不能为空" });
 
+        var normChannel = req.Channel.Trim().ToLowerInvariant();
+        var normKbId = string.IsNullOrWhiteSpace(req.KbId) ? null : req.KbId.Trim();
+        var existing = await _store.GetChannelProvidersAsync(ct);
+        var conflict = existing.FirstOrDefault(b =>
+            string.Equals(b.Channel, normChannel, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(b.KbId ?? string.Empty, normKbId ?? string.Empty, StringComparison.OrdinalIgnoreCase));
+
+        if (string.IsNullOrWhiteSpace(req.Id))
+        {
+            if (conflict != null)
+                return Conflict(new { error = "该渠道与知识库组合的路由已存在，请点击列表中的「编辑」修改" });
+        }
+        else if (conflict != null && !string.Equals(conflict.Id, req.Id.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return Conflict(new { error = "目标渠道与知识库组合已存在其他路由绑定" });
+        }
+
         var id = string.IsNullOrWhiteSpace(req.Id)
-            ? $"cp_{req.Channel.Trim().ToLowerInvariant()}_{(string.IsNullOrWhiteSpace(req.KbId) ? "global" : req.KbId.Trim())}"
+            ? $"npb_{normChannel}_{(string.IsNullOrWhiteSpace(normKbId) ? "global" : normKbId)}"
             : req.Id.Trim();
 
         var saved = await _store.UpsertChannelProviderAsync(new NerChannelProviderBinding(
             Id: id,
-            Channel: req.Channel.Trim().ToLowerInvariant(),
-            KbId: string.IsNullOrWhiteSpace(req.KbId) ? null : req.KbId.Trim(),
+            Channel: normChannel,
+            KbId: normKbId,
             ProviderId: req.ProviderId.Trim().ToLowerInvariant(),
             FallbackProviderId: string.IsNullOrWhiteSpace(req.FallbackProviderId) ? "jieba" : req.FallbackProviderId.Trim().ToLowerInvariant(),
             ConfigJson: string.IsNullOrWhiteSpace(req.ConfigJson) ? "{}" : req.ConfigJson,
             IsEnabled: req.IsEnabled,
             UpdatedAt: DateTime.UtcNow.ToString("O")), ct);
 
-        _ruleCache.Invalidate(req.KbId);
+        _ruleCache.Invalidate(normKbId);
         return Ok(saved);
+    }
+
+    [RequireScope("index:write", "Execute")]
+    [HttpDelete("providers/{id}")]
+    public async Task<IActionResult> DeleteChannelProvider(string id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id))
+            return BadRequest(new { error = "路由绑定 id 不能为空" });
+
+        var existing = await _store.GetChannelProvidersAsync(ct);
+        var target = existing.FirstOrDefault(b => string.Equals(b.Id, id.Trim(), StringComparison.OrdinalIgnoreCase));
+        if (target == null)
+            return NotFound(new { error = $"未找到路由绑定: {id}" });
+
+        if (string.IsNullOrWhiteSpace(target.KbId))
+            return BadRequest(new { error = "全局默认路由不可删除，请直接点击「编辑」修改" });
+
+        await _store.DeleteChannelProviderAsync(target.Id, ct);
+        _ruleCache.Invalidate(target.KbId);
+        return Ok(new { success = true, id = target.Id });
+    }
+
+    [RequireScope("index:write", "Execute")]
+    [HttpPost("providers/{providerId}/warmup")]
+    public async Task<IActionResult> WarmupProvider(string providerId, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(providerId))
+            return BadRequest(new { error = "providerId 不能为空" });
+
+        var provider = _providerRegistry.Resolve(providerId.Trim().ToLowerInvariant());
+        var ready = await provider.WarmUpAsync(ct);
+        return Ok(new
+        {
+            success = ready,
+            providerId = provider.ProviderId,
+            state = provider.State.ToString(),
+            lastError = provider.LastError
+        });
     }
 
     [RequireScope("index:read")]

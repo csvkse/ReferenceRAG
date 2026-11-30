@@ -24,6 +24,7 @@ public interface ICurationStore
 
     Task<IReadOnlyList<NerChannelProviderBinding>> GetChannelProvidersAsync(CancellationToken ct = default);
     Task<NerChannelProviderBinding> UpsertChannelProviderAsync(NerChannelProviderBinding binding, CancellationToken ct = default);
+    Task<bool> DeleteChannelProviderAsync(string id, CancellationToken ct = default);
 }
 
 /// <summary>

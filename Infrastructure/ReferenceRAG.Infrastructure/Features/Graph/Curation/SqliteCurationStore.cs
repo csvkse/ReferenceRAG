@@ -554,6 +554,8 @@ public sealed class SqliteCurationStore : ICurationStore
                 INSERT INTO ner_channel_provider_bindings (id, channel, kb_id, provider_id, fallback_provider_id, config_json, is_enabled, updated_at)
                 VALUES (@id, @ch, @kb, @pid, @fb, @cfg, @en, @ua)
                 ON CONFLICT(id) DO UPDATE SET
+                    channel = excluded.channel,
+                    kb_id = excluded.kb_id,
                     provider_id = excluded.provider_id,
                     fallback_provider_id = excluded.fallback_provider_id,
                     config_json = excluded.config_json,
@@ -570,6 +572,22 @@ public sealed class SqliteCurationStore : ICurationStore
             cmd.Parameters.AddWithValue("@ua", now);
             cmd.ExecuteNonQuery();
             return binding with { Id = id, UpdatedAt = now };
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task<bool> DeleteChannelProviderAsync(string id, CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(id)) return false;
+        await EnsureInitializedAsync(ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "DELETE FROM ner_channel_provider_bindings WHERE id = @id";
+            cmd.Parameters.AddWithValue("@id", id.Trim());
+            return cmd.ExecuteNonQuery() > 0;
         }
         finally { _gate.Release(); }
     }

@@ -84,6 +84,14 @@ public interface INerProvider
     NerProviderLifecycleState State { get; }
     string? LastError { get; }
     Task<IReadOnlyList<NerSpanResult>> ExtractAsync(NerExtractRequest request, CancellationToken ct = default);
+
+    async Task<bool> WarmUpAsync(CancellationToken ct = default)
+    {
+        if (State == NerProviderLifecycleState.Ready) return true;
+        if (State == NerProviderLifecycleState.Unavailable) return false;
+        await ExtractAsync(new NerExtractRequest("北京清华大学张三", CurationChannel.Graph), ct);
+        return State == NerProviderLifecycleState.Ready;
+    }
 }
 
 /// <summary>
