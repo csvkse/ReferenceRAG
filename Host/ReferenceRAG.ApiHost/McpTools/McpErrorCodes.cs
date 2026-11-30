@@ -5,7 +5,7 @@ namespace ReferenceRAG.Service.McpTools;
 ///
 /// 门禁依据（G-D1）：客户端应能按 <c>errorCode</c> 分支处理，而不是解析中文文本。
 /// 全部 <see cref="McpResult.Fail"/> 调用必须显式给出其中一个常量，
-/// <c>McpResult.Fail(string?, string)</code> 的 errorCode 参数因此是非可空必填。
+/// <c>McpResult.Fail(string?, string)</c> 的 errorCode 参数因此是非可空必填。
 /// </summary>
 public static class McpErrorCodes
 {
@@ -26,4 +26,9 @@ public static class McpErrorCodes
     public const string SearchFailed = "search_failed";
     public const string KnowledgeBaseUnavailable = "knowledge_base_unavailable";
     public const string NoKnowledgeBase = "no_knowledge_base";
+
+    public const string OcrFailed = "ocr_failed";
+    public const string RateLimited = "rate_limited";
+    public const string Timeout = "timeout";
+    public const string ExternalFetchDenied = "external_fetch_denied";
 }

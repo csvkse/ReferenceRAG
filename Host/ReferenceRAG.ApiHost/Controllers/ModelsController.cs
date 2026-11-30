@@ -18,6 +18,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("models:read")]
 public class ModelsController : ControllerBase
 {
     private readonly ConfigManager _configManager;
@@ -61,6 +62,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 扫描模型目录
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("scan")]
     public async Task<ActionResult> ScanModels()
     {
@@ -225,6 +227,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 切换同一模型的特定变体版本（如 Q4_K_M, Q8_0, ONNX 等）
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("switch-variant")]
     public async Task<ActionResult> SwitchVariant([FromBody] SwitchVariantRequest request)
     {
@@ -281,6 +284,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 删除特定模型变体文件
     /// </summary>
+    [RequireScope("models:write", "Dangerous")]
     [HttpDelete("variant")]
     public async Task<ActionResult> DeleteVariant(
         [FromQuery] string modelName,
@@ -343,6 +347,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 切换模型
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("switch")]
     public async Task<ActionResult> SwitchModel([FromBody] SwitchModelRequest request)
     {
@@ -483,6 +488,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 开始下载模型
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("download/{modelName}")]
     public async Task<ActionResult> DownloadModel(string modelName, [FromBody] DownloadModelRequest? request = null)
     {
@@ -648,6 +654,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 取消下载
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpDelete("download/{modelName}")]
     public ActionResult CancelDownload(string modelName)
     {
@@ -685,6 +692,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 取消重排模型下载
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpDelete("rerank/download/{modelName}")]
     public ActionResult CancelRerankDownload(string modelName)
     {
@@ -694,6 +702,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 删除模型
     /// </summary>
+    [RequireScope("models:write", "Dangerous")]
     [HttpDelete("{modelName}")]
     public async Task<ActionResult> DeleteModel(string modelName)
     {
@@ -729,6 +738,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 转换模型格式
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("{modelName}/convert")]
     public async Task<ActionResult> ConvertModelFormat(
         string modelName,
@@ -845,6 +855,7 @@ public class ModelsController : ControllerBase
     /// <summary>
     /// 添加自定义 HuggingFace 模型
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("custom")]
     public async Task<ActionResult> AddCustomModel([FromBody] AddCustomModelRequest request)
     {
@@ -962,6 +973,7 @@ public ActionResult<ModelInfo?> GetCurrentRerankModel()
 /// <summary>
 /// 切换重排模型
 /// </summary>
+[RequireScope("models:write", "Execute")]
 [HttpPost("rerank/switch")]
 public async Task<ActionResult> SwitchRerankModel([FromBody] SwitchModelRequest request)
 {
@@ -1022,6 +1034,7 @@ public async Task<ActionResult> SwitchRerankModel([FromBody] SwitchModelRequest 
 /// <summary>
 /// 下载重排模型
 /// </summary>
+[RequireScope("models:write", "Execute")]
 [HttpPost("rerank/download/{modelName}")]
 public async Task<ActionResult> DownloadRerankModel(string modelName, [FromBody] DownloadModelRequest? request = null)
 {
@@ -1176,6 +1189,7 @@ public ActionResult<DownloadProgress> GetRerankDownloadProgress(string modelName
 /// <summary>
 /// 删除重排模型
 /// </summary>
+[RequireScope("models:write", "Dangerous")]
 [HttpDelete("rerank/{modelName}")]
 public async Task<ActionResult> DeleteRerankModel(string modelName)
 {
@@ -1242,6 +1256,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 切换聊天模型
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("chat/switch")]
     public async Task<ActionResult> SwitchChatModel([FromBody] SwitchModelRequest request)
     {
@@ -1284,6 +1299,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 下载聊天模型
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("chat/download/{modelName}")]
     public async Task<ActionResult> DownloadChatModel(string modelName, [FromBody] DownloadModelRequest? request = null)
     {
@@ -1302,6 +1318,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 取消聊天模型下载
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpDelete("chat/download/{modelName}")]
     public ActionResult CancelChatDownload(string modelName)
     {
@@ -1335,6 +1352,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 单独下载/补全聊天模型的视觉投影器（mmproj）
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("chat/{modelName}/projector/download")]
     public async Task<ActionResult> DownloadChatProjector(string modelName, [FromBody] DownloadProjectorRequest? request = null)
     {
@@ -1437,6 +1455,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 删除聊天模型
     /// </summary>
+    [RequireScope("models:write", "Dangerous")]
     [HttpDelete("chat/{modelName}")]
     public async Task<ActionResult> DeleteChatModel(string modelName)
     {
@@ -1606,6 +1625,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 切换模型启用/禁用状态
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("{modelName}/toggle-enabled")]
     public ActionResult ToggleModelEnabled(string modelName, [FromBody] ToggleModelEnabledRequest? request)
     {
@@ -1622,6 +1642,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// 设置模型展示名（本地或在线服务商模型）。
     /// 仅影响 UI 呈现，不改变模型身份，也不影响已建索引与配置漂移判定。
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPut("{modelName}/display-name")]
     public ActionResult SetModelDisplayName(string modelName, [FromBody] SetDisplayNameRequest? request)
     {
@@ -1658,6 +1679,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 清除模型展示名覆盖，回退到系统推导名（预定义 DisplayName / 目录名 / ModelId）
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpDelete("{modelName}/display-name")]
     public ActionResult ResetModelDisplayName(string modelName, [FromQuery] string? providerId = null)
     {
@@ -1741,6 +1763,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 添加或更新集中式模型供应商
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("providers")]
     public ActionResult SaveModelProvider([FromBody] SaveModelProviderRequest request)
     {
@@ -1790,6 +1813,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 删除指定集中式模型供应商
     /// </summary>
+    [RequireScope("models:write", "Dangerous")]
     [HttpDelete("providers/{id}")]
     public ActionResult DeleteModelProvider(string id)
     {
@@ -1805,6 +1829,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 切换供应商启用/停用状态
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("providers/{id}/toggle")]
     public ActionResult ToggleProviderEnabled(string id)
     {
@@ -1944,6 +1969,7 @@ public async Task<ActionResult<ModelDownloadOptions>> GetRerankDownloadOptions(s
     /// <summary>
     /// 切换供应商下某个特定模型的启用/停用状态
     /// </summary>
+    [RequireScope("models:write", "Execute")]
     [HttpPost("providers/{id}/toggle-model")]
     public ActionResult ToggleProviderModel(string id, [FromBody] ToggleProviderModelRequest request)
     {

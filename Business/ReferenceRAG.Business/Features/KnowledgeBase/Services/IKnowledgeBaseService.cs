@@ -140,7 +140,10 @@ public interface IKnowledgeBaseService
         int pageSize = 50,
         string? search = null,
         string? connectorId = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        string? name = null,
+        DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
+        IReadOnlyList<string>? allowedSources = null);
 
     Task<KnowledgeBaseDocumentRecord?> GetDocumentByIdAsync(
         string knowledgeBaseId,
@@ -179,7 +182,8 @@ public interface IKnowledgeBaseService
         int pageSize = 50,
         string? search = null,
         bool? enabledOnly = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        IReadOnlyList<string>? allowedSources = null);
 
     Task<KnowledgeBaseChunkRecord?> GetChunkByIdAsync(
         string knowledgeBaseId,

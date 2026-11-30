@@ -16,6 +16,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("sources:read")]
 public class SourcesController : ControllerBase
 {
     private readonly ConfigManager _configManager;
@@ -539,6 +540,7 @@ public class SourcesController : ControllerBase
     /// <summary>
     /// 添加源
     /// </summary>
+    [RequireScope("sources:write", "Execute")]
     [HttpPost]
     public async Task<ActionResult<SourceFolder>> Add([FromBody] AddSourceRequest request)
     {
@@ -644,6 +646,7 @@ public class SourcesController : ControllerBase
     /// 将已有源挂载到知识库（幂等：同一知识库内同路径已存在时返回 already-linked）。
     /// 允许同一物理路径挂到多个知识库。
     /// </summary>
+    [RequireScope("sources:write", "Execute")]
     [HttpPost("{name}/link")]
     public async Task<ActionResult> Link(string name, [FromBody] LinkSourceRequest? request = null)
     {
@@ -694,6 +697,7 @@ public class SourcesController : ControllerBase
     /// 解除源与知识库的挂载关系（不删除 config.Sources 与物理文件）。
     /// reclaim=retain 保留索引数据，reclaim=delete 级联清理该连接器数据。
     /// </summary>
+    [RequireScope("sources:write", "Execute")]
     [HttpDelete("{name}/link")]
     public async Task<ActionResult> Unlink(
         string name,
@@ -725,6 +729,7 @@ public class SourcesController : ControllerBase
     /// <summary>
     /// 更新源
     /// </summary>
+    [RequireScope("sources:write", "Execute")]
     [HttpPut("{name}")]
     public async Task<ActionResult> Update(string name, [FromBody] UpdateSourceRequest request)
     {
@@ -764,6 +769,7 @@ public class SourcesController : ControllerBase
     /// <summary>
     /// 删除源
     /// </summary>
+    [RequireScope("sources:write", "Dangerous")]
     [HttpDelete("{name}")]
     public async Task<ActionResult> Delete(string name, [FromQuery] bool deleteData = false, [FromQuery] bool cascade = false)
     {
@@ -849,6 +855,7 @@ public class SourcesController : ControllerBase
     /// <summary>
     /// 启用/禁用源
     /// </summary>
+    [RequireScope("sources:write", "Execute")]
     [HttpPatch("{name}/toggle")]
     public async Task<ActionResult> Toggle(string name, [FromBody] ToggleRequest request)
     {

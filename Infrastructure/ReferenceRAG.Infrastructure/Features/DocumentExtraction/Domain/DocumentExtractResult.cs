@@ -9,5 +9,6 @@ public sealed record DocumentExtractResult(
     int PageCount = 0,
     int ExtractedCharCount = 0,
     bool IsScannedPdf = false,
-    string? DiagnosticMessage = null
+    string? DiagnosticMessage = null,
+    string? Title = null
 );

@@ -147,6 +147,16 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             }
         }
 
+        var documentIds = request.DocumentIds;
+        if (documentIds != null)
+        {
+            if (request.KnowledgeBaseIds is not { Count: 1 } || string.IsNullOrWhiteSpace(request.KnowledgeBaseIds[0]))
+                throw new ArgumentException("指定 documentIds 时必须指定一个知识库。");
+            if (documentIds.Count is 0 or > 32 || documentIds.Any(id => string.IsNullOrWhiteSpace(id) || id.Length > 128))
+                throw new ArgumentException("documentIds 必须包含 1 至 32 个有效文档 ID。");
+            documentIds = documentIds.Select(id => id.Trim()).Distinct(StringComparer.Ordinal).ToArray();
+        }
+
         var caller = request.Caller;
         if (caller == null && request.AuthorizedSourceNames != null)
         {
@@ -192,6 +202,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
 
         if (targetKbIds.Count == 0 || (caller != null && !caller.IsAdmin && caller.AuthorizedSourceNames is { Count: 0 }) || request.AuthorizedSourceNames is { Count: 0 })
         {
+            if (documentIds != null) throw new UnauthorizedAccessException("指定的文档范围不可用。");
             return new KnowledgeBaseSearchResponse(
                 Outcome: "insufficient_evidence",
                 Completeness: "complete",
@@ -363,18 +374,16 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         var connectors = await _catalog.GetConnectorsByKnowledgeBaseAsync(kbId, ct);
                         auth = new KnowledgeBaseFileAuthorization(_configManager, caller.AuthorizedSourceNames, connectors);
                     }
+                    else if (documentIds != null && caller?.AuthorizedSourceNames != null)
+                    {
+                        throw new UnauthorizedAccessException("指定的文档范围不可用。");
+                    }
 
                     var effectiveFolders = request.Folders?.ToList() ?? new List<string>();
-                    if (!string.IsNullOrWhiteSpace(request.PathPrefix))
+                    if (documentIds == null && !string.IsNullOrWhiteSpace(request.PathPrefix))
                     {
                         effectiveFolders.Add(request.PathPrefix);
                     }
-                    var metaFilters = new Dictionary<string, string>();
-                    if (!string.IsNullOrWhiteSpace(request.ConnectorId))
-                    {
-                        metaFilters["connectorId"] = request.ConnectorId;
-                    }
-
                     var topKCandidate = Math.Min(80, Math.Max(20, 3 * request.TopK));
                     var kbUseLexical = plannedChannels.Contains("lexical");
                     var kbQueryVector = plannedChannels.Contains("vector") ? queryVector : null;
@@ -385,15 +394,20 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         QueryVector: kbQueryVector,
                         UseLexicalTokenizer: kbUseLexical,
                         AllowDegrade: request.AllowDegrade,
+                        ConnectorId: request.ConnectorId,
                         Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
-                        MetadataFilters: metaFilters.Count > 0 ? metaFilters : null
+                        DocumentIds: documentIds,
+                        PathPrefix: documentIds == null ? null : request.PathPrefix,
+                        VectorOnly: documentIds != null && !kbUseLexical && kbQueryVector is { Length: > 0 }
                     ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
 
-                    if (auth != null)
+                    if (auth != null || documentIds != null)
                     {
                         snapshot = snapshot with
                         {
-                            Items = snapshot.Items.Where(i => i.ConnectorId != null && auth.Allows(i.ConnectorId, i.SourceKey, i.Locator)).ToArray()
+                            Items = snapshot.Items.Where(i =>
+                                (documentIds == null || documentIds.Contains(i.DocumentId, StringComparer.Ordinal)) &&
+                                (auth == null || (i.ConnectorId != null && auth.Allows(i.ConnectorId, i.SourceKey, i.Locator)))).ToArray()
                         };
                     }
 
@@ -413,6 +427,10 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
                 recallSpan.SetDetail("请求取消");
+                throw;
+            }
+            catch (UnauthorizedAccessException) when (documentIds != null)
+            {
                 throw;
             }
             catch (Exception ex)

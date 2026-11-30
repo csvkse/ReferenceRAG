@@ -16,6 +16,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// 输出严格遵循 OpenAI camelCase 格式
 /// </summary>
 [ApiController]
+[RequireScope("models:read")]
 public class OpenAIModelsController : ControllerBase
 {
     private readonly IEmbeddingService _embeddingService;

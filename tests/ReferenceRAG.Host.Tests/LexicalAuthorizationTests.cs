@@ -119,6 +119,21 @@ public class LexicalAuthorizationTests
             app.MapControllers();
             await app.StartAsync();
             var server = app.Services.GetRequiredService<InProcessServer>();
+            var (visible, _) = await kb.GetDocumentsAsync("mixed", name: "note", allowedSources: ["allowed-source"]);
+            Assert.Equal("allowed/note.md", Assert.Single(visible).SourceKey);
+            var (all, _) = await kb.GetDocumentsAsync("mixed");
+            var hiddenDocument = Assert.Single(all.Where(d => d.SourceKey == "secret/note.md"));
+            using (var scopedInput = new MemoryStream(JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                query = "crossneedle", knowledgeBaseIds = new[] { "mixed" }, documentIds = new[] { hiddenDocument.Id }
+            })))
+            using (var scopedOutput = new MemoryStream())
+            {
+                var scopedResponse = new HttpResponseFeature();
+                await server.DispatchAsync("POST", "/api/knowledge-base-search", new Dictionary<string, string> { ["Content-Type"] = "application/json" },
+                    scopedInput, scopedOutput, scopedResponse, CancellationToken.None);
+                Assert.Equal(403, scopedResponse.StatusCode);
+            }
             using (var input = new MemoryStream(Encoding.UTF8.GetBytes("{\"query\":\"crossneedle\",\"knowledgeBaseIds\":[\"mixed\"],\"topK\":1,\"authorizedSourceNames\":[\"secret-source\"]}")))
             using (var output = new MemoryStream())
             {

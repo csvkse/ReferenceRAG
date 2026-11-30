@@ -294,5 +294,21 @@ public class FileSearchAndReaderTests : IDisposable
         Assert.Equal(2, filesFound.Count);
         Assert.Contains(filesFound, f => f.Contains("神雕侠侣.md"));
         Assert.Contains(filesFound, f => f.Contains("倚天屠龙记.txt"));
+
+        var exact = await engine.SearchAsync(new FileSearchQuery
+        {
+            Pattern = "小龙女", Sources = [kbDir], FilePath = "神雕侠侣.md"
+        });
+        Assert.True(exact.Success);
+        Assert.Equal(1, exact.TotalFilesScanned);
+        Assert.Equal("神雕侠侣.md", Assert.Single(exact.Files).RelativePath);
+
+        var missing = await engine.SearchAsync(new FileSearchQuery
+        {
+            Pattern = "小龙女", Sources = [kbDir], FilePath = "missing.md"
+        });
+        Assert.False(missing.Success);
+        Assert.Equal(0, missing.TotalFilesScanned);
+        Assert.Empty(await engine.FindFilesAsync(null, "*", allowedSources: ["OtherSource"]));
     }
 }

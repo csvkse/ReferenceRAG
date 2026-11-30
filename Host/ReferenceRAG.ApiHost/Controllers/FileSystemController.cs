@@ -14,6 +14,7 @@ namespace ReferenceRAG.ApiHost.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("files:read")]
 public sealed class FileSystemController : ControllerBase
 {
     private const long MaxTextBytes = 5 * 1024 * 1024; // 5MB 放宽全量读取阈值，超限文件由流式滑动窗口接管
@@ -195,6 +196,7 @@ public sealed class FileSystemController : ControllerBase
         ));
     }
 
+    [RequireScope("files:write", "Dangerous")]
     [HttpPost("mkdir")]
     public IActionResult CreateDirectory([FromBody] CreateDirectoryRequest request)
     {
@@ -382,6 +384,8 @@ public sealed class FileSystemController : ControllerBase
     {
         if (query == null || string.IsNullOrWhiteSpace(query.Pattern))
             return BadRequest(new { error = "搜索关键词或模式不能为空" });
+        if (query.FilePath != null && query.Sources?.Count != 1)
+            return BadRequest(new { error = "指定 filePath 时必须提供一个数据源。" });
 
         if (_fileSearchEngine == null)
             return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "文件搜索引擎未就绪" });
@@ -420,6 +424,7 @@ public sealed class FileSystemController : ControllerBase
         try
         {
             var result = await _fileSearchEngine.SearchAsync(query, HttpContext.RequestAborted);
+            if (!result.Success && query.FilePath != null) return BadRequest(result);
             return Ok(result);
         }
         catch (Exception ex)
@@ -450,7 +455,8 @@ public sealed class FileSystemController : ControllerBase
 
         try
         {
-            var results = await _fileSearchEngine.FindFilesAsync(sourceName, globPattern ?? "*", maxResults, HttpContext.RequestAborted);
+            var results = await _fileSearchEngine.FindFilesAsync(sourceName, globPattern ?? "*", maxResults,
+                HttpContext.RequestAborted, effectiveSources);
             return Ok(new { success = true, count = results.Count, files = results });
         }
         catch (Exception ex)
@@ -460,6 +466,7 @@ public sealed class FileSystemController : ControllerBase
         }
     }
 
+    [RequireScope("files:write", "Dangerous")]
     [HttpPost("write-text")]
     [HttpPost("content")]
     public async Task<IActionResult> WriteText([FromBody] WriteTextRequest request)
@@ -506,6 +513,7 @@ public sealed class FileSystemController : ControllerBase
         }
     }
 
+    [RequireScope("files:write", "Dangerous")]
     [HttpPost("action")]
     public IActionResult ExecuteAction([FromBody] FileActionRequest request)
     {
@@ -634,6 +642,7 @@ public sealed class FileSystemController : ControllerBase
         }
     }
 
+    [RequireScope("files:write", "Dangerous")]
     [HttpPost("upload")]
     public async Task<IActionResult> Upload([FromQuery] string path, IFormFile? file, [FromQuery] string? sourcePath = null)
     {

@@ -38,6 +38,9 @@ public sealed class FileSearchQuery
     /// </summary>
     public string? FilePattern { get; set; }
 
+    /// <summary>精确的源内相对文件路径。要求指定一个数据源。</summary>
+    public string? FilePath { get; set; }
+
     /// <summary>
     /// 前后文行数（0 ~ 5，默认 1）
     /// </summary>

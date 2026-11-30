@@ -26,7 +26,14 @@ const api = axios.create({
 });
 // Transform outgoing request body: camelCase → PascalCase
 api.interceptors.request.use((config) => {
-    if (config.data && typeof config.data === 'object') {
+    if (config.data instanceof FormData) {
+        if (config.headers) {
+            if (typeof config.headers.delete === 'function') config.headers.delete('Content-Type');
+            delete config.headers['Content-Type'];
+        }
+        return config;
+    }
+    if (config.data && typeof config.data === 'object' && !(config.data instanceof Blob) && !(config.data instanceof ArrayBuffer)) {
         config.data = transformKeysDeep(config.data, toPascal);
     }
     return config;
@@ -69,6 +76,8 @@ export const sourcesApi = {
     startIndex: (name, force = false) => api.post(`/Sources/${encodeURIComponent(name)}/index`, { force }),
     scan: (name) => api.get(`/Sources/${encodeURIComponent(name)}/scan`),
     getFiles: (name) => api.get(`/Sources/${encodeURIComponent(name)}/files`),
+    getFileLines: (data) => api.post('/Sources/file/lines', data),
+    getFilesInfo: (data) => api.post('/Sources/files/info', data),
     link: (name, knowledgeBaseId) => api.post(`/Sources/${encodeURIComponent(name)}/link`, { knowledgeBaseId }),
     unlink: (name, knowledgeBaseId, reclaim = 'retain') =>
         api.delete(`/Sources/${encodeURIComponent(name)}/link`, { params: { knowledgeBaseId, reclaim } })
@@ -113,10 +122,25 @@ export const settingsApi = {
     resetComponentConfig: (key) => api.delete(`/Settings/components/${encodeURIComponent(key)}`),
     listComponentConfigs: () => api.get('/Settings/components')
 };
-// OCR 多模态视觉感知
+// OCR 多模态视觉感知与通用识别
 export const ocrApi = {
     recognize: (data) => api.post('/ocr/recognize', data),
+    recognizeMultipart: (formData) => api.post('/ocr/recognize', formData),
+    recognizeBatch: (data) => api.post('/ocr/recognize/batch', data),
+    createJob: (data) => api.post('/ocr/jobs', data),
+    createJobMultipart: (formData) => api.post('/ocr/jobs', formData),
+    getJob: (jobId) => api.get(`/ocr/jobs/${encodeURIComponent(jobId)}`),
+    cancelJob: (jobId) => api.post(`/ocr/jobs/${encodeURIComponent(jobId)}/cancel`),
     getStatus: () => api.get('/ocr/status'),
+    getCapabilities: () => api.get('/ocr/capabilities'),
+    getProfiles: () => api.get('/ocr/profiles'),
+    getProfile: (id) => api.get(`/ocr/profiles/${encodeURIComponent(id)}`),
+    saveProfile: (profile) => api.put(`/ocr/profiles/${encodeURIComponent(profile.id)}`, {
+        name: profile.name,
+        description: profile.description,
+        parameters: profile.parameters
+    }),
+    deleteProfile: (id) => api.delete(`/ocr/profiles/${encodeURIComponent(id)}`),
     getPackages: () => api.get('/ocr/packages'),
     downloadPackage: (packageId) => api.post(`/ocr/packages/${encodeURIComponent(packageId)}/download`),
     getPackageProgress: (packageId) => api.get(`/ocr/packages/${encodeURIComponent(packageId)}/progress`)
@@ -212,7 +236,9 @@ export const modelsApi = {
     probeProviderModels: (id) => api.post(`/Models/providers/${encodeURIComponent(id)}/probe-models`),
     toggleProviderModel: (id, modelId, enabled) => api.post(`/Models/providers/${encodeURIComponent(id)}/toggle-model`, { modelId, enabled }),
     // 统一模型 URN Catalog 检索 (type = chat | embedding | rerank)
-    getCatalog: (type) => api.get('/Models/catalog', { params: { type } })
+    getCatalog: (type) => api.get('/Models/catalog', { params: { type } }),
+    getDownloaded: () => api.get('/Models/downloaded'),
+    getRecommended: (language = null) => api.get('/Models/recommended', { params: language ? { language } : undefined })
 };
 // vectorsApi / vectorIndexApi removed — use indexJobsApi + indexApi
 // System
@@ -222,10 +248,32 @@ export const systemApi = {
     getMetrics: () => api.get('/system/metrics'),
     getIndexMetrics: () => api.get('/system/metrics/index'),
     getMetricsSummary: () => api.get('/system/metrics/queries'),
+    getRawMetrics: () => api.get('/system/metrics/raw'),
     getAlerts: () => api.get('/system/alerts'),
     checkAlerts: () => api.post('/system/alerts/check'),
     getAlertRules: () => api.get('/system/alerts/rules'),
+    addAlertRule: (rule) => api.post('/system/alerts/rules', rule),
+    deleteAlertRule: (ruleName) => api.delete(`/system/alerts/rules/${encodeURIComponent(ruleName)}`),
     restart: () => api.post('/system/restart')
+};
+// GPU 显存监控与释放
+export const gpuApi = {
+    getMemory: (deviceId = 0) => api.get('/gpu/memory', { params: { deviceId } }),
+    getSessions: () => api.get('/gpu/sessions'),
+    shrink: (name = null) => api.post('/gpu/shrink', null, { params: name ? { name } : undefined })
+};
+// 平台能力探测
+export const platformApi = {
+    getCapabilities: () => api.get('/platform/capabilities'),
+    selectFolder: () => api.post('/platform/select-folder')
+};
+// OpenAI / Cohere / Jina 兼容端点探测
+export const openAiCompatApi = {
+    getModels: (includeAll = false) => api.get('/v1/models', { baseURL: '', params: includeAll ? { include_all: true } : undefined }),
+    getModel: (modelId) => api.get(`/v1/models/${encodeURIComponent(modelId)}`, { baseURL: '' }),
+    embeddings: (data) => api.post('/v1/embeddings', data, { baseURL: '' }),
+    rerank: (data) => api.post('/v1/rerank', data, { baseURL: '' }),
+    rerankSingle: (data) => api.post('/v1/rerank/single', data, { baseURL: '' })
 };
 // BM25 Index
 export const bm25IndexApi = {
@@ -269,10 +317,13 @@ export const graphApi = {
 // Chat
 export const chatApi = {
     createSession: () => api.post('/chat/sessions'),
+    getSessionContext: (id) => api.get(`/chat/sessions/${encodeURIComponent(id)}/context`),
     deleteSession: (id) => api.delete(`/chat/sessions/${id}`),
+    getCapabilities: () => api.get('/chat/capabilities'),
     getTools: () => api.get('/chat/tools'),
     getConfig: () => api.get('/chat/config'),
-    saveConfig: (data) => api.post('/chat/config', data)
+    saveConfig: (data) => api.post('/chat/config', data),
+    streamUrl: `${API_URL}/chat/stream`
 };
 // FileSystem
 export const fileSystemApi = {
@@ -289,6 +340,8 @@ export const fileSystemApi = {
         api.get('/FileSystem/read-range', { params: { path, startLine, endLine, sourcePath }, ...config }),
     getMetadata: (path, sourcePath = '') =>
         api.get('/FileSystem/metadata', { params: { path, sourcePath } }),
+    getOutline: (path, sourcePath = '') =>
+        api.get('/FileSystem/outline', { params: { path, sourcePath } }),
     search: (query) => api.post('/FileSystem/search', query),
     findFiles: (sourceName = null, globPattern = '*', maxResults = 100) =>
         api.get('/FileSystem/find-files', { params: { sourceName, globPattern, maxResults } }),
@@ -350,9 +403,15 @@ export const knowledgeBasesApi = {
     unbindModel: (id) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/unbind-model`),
     getJob: (jobId) => api.get(`/jobs/${encodeURIComponent(jobId)}`),
     listJobs: (kbId = null) => api.get('/jobs', { params: { knowledgeBaseId: kbId } }),
+    getActiveJobs: (kbId = null) => api.get('/jobs/active', { params: kbId ? { knowledgeBaseId: kbId } : undefined }),
+    getJobHistory: (kbId = null) => api.get('/jobs/history', { params: kbId ? { knowledgeBaseId: kbId } : undefined }),
     cancelJob: (jobId) => api.post(`/jobs/${encodeURIComponent(jobId)}/cancel`),
     deleteJob: (jobId) => api.delete(`/jobs/${encodeURIComponent(jobId)}`),
     pruneJobs: (params) => api.post('/jobs/prune', null, { params }),
+    // 词法倒排自检与修复
+    getLexicalIndexStatus: (id) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/lexical-index`),
+    backfillLexicalIndex: (id, data = {}) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/lexical-index/backfill`, null, { params: data }),
+    repairLexicalIndex: (id) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/lexical-index/repair`),
     // Documents & Chunks CRUD
     getDocuments: (id, params) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents`, { params }),
     getDocument: (id, docId) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`),

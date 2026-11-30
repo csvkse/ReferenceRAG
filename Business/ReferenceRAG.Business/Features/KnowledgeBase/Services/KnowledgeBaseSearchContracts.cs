@@ -123,7 +123,8 @@ public sealed record KnowledgeBaseSearchRequest(
     [property: JsonPropertyName("allowDegrade")] bool AllowDegrade = false,
     [property: JsonPropertyName("folders")] IReadOnlyList<string>? Folders = null,
     [property: JsonPropertyName("queryVector")] float[]? QueryVector = null,
-    [property: JsonPropertyName("useLexicalTokenizer")] bool UseLexicalTokenizer = false)
+    [property: JsonPropertyName("useLexicalTokenizer")] bool UseLexicalTokenizer = false,
+    [property: JsonPropertyName("documentIds")] IReadOnlyList<string>? DocumentIds = null)
 {
     [JsonIgnore]
     public SearchCaller? Caller { get; init; }

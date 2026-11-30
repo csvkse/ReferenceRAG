@@ -24,6 +24,8 @@ public sealed class ListFilesAppliedFilters
     // 未应用该过滤时为 null：必须声明可空，否则客户端按 string 校验必然失败。
     public string? ConnectorId { get; set; }
     public string? PathKeyword { get; set; }
+    public string? Name { get; set; }
+    public string? NameMatch { get; set; }
 }
 
 public sealed class ListFilesItem
@@ -33,6 +35,11 @@ public sealed class ListFilesItem
     public string ConnectorId { get; set; } = "";
     public string DocumentId { get; set; } = "";
     public string SourceKey { get; set; } = "";
+    public string FileName { get; set; } = "";
+    public string? Title { get; set; }
+    public string? NameMatchField { get; set; }
+    public long DocumentVersion { get; set; }
+    public string? ParseStatus { get; set; }
     public string? Locator { get; set; }
     public int ChunkCount { get; set; }
     public string UpdatedAt { get; set; } = "";
@@ -221,4 +228,89 @@ public sealed class SystemStatsIndex
     public int TotalChunks { get; set; }
     public int TotalDocuments { get; set; }
     public int TotalVectors { get; set; }
+}
+
+/// <summary>ocr_recognize_image 的响应契约（outputSchema 来源）。</summary>
+public sealed class OcrRecognizeResult
+{
+    public bool Success { get; set; }
+    public string FullText { get; set; } = "";
+    public string Format { get; set; } = "plain_text";
+    public int LineCount { get; set; }
+    public float AverageConfidence { get; set; }
+    public string EngineName { get; set; } = "";
+    public string? AppliedProfile { get; set; }
+    public bool Degraded { get; set; }
+    public string? DegradationReason { get; set; }
+    public bool CacheHit { get; set; }
+    public double ElapsedMs { get; set; }
+    public OcrTimingsContract? Timings { get; set; }
+    public List<OcrRecognizeLineItem> Lines { get; set; } = new();
+}
+
+public sealed class OcrTimingsContract
+{
+    public double Decode { get; set; }
+    public double Preprocess { get; set; }
+    public double QueueWait { get; set; }
+    public double Inference { get; set; }
+    public double Postprocess { get; set; }
+    public double Total { get; set; }
+}
+
+public sealed class OcrRecognizeLineItem
+{
+    public string Text { get; set; } = "";
+    public float Confidence { get; set; }
+    public OcrBoundingBoxContract? Box { get; set; }
+    public List<OcrWordBoxContract>? Words { get; set; }
+}
+
+public sealed class OcrWordBoxContract
+{
+    public string Text { get; set; } = "";
+    public float Confidence { get; set; }
+    public OcrBoundingBoxContract? Box { get; set; }
+}
+
+public sealed class OcrBoundingBoxContract
+{
+    public OcrPointContract TopLeft { get; set; } = new();
+    public OcrPointContract TopRight { get; set; } = new();
+    public OcrPointContract BottomRight { get; set; } = new();
+    public OcrPointContract BottomLeft { get; set; } = new();
+}
+
+public sealed class OcrPointContract
+{
+    public int X { get; set; }
+    public int Y { get; set; }
+}
+
+/// <summary>ocr_list_profiles 的响应契约（outputSchema 来源）。</summary>
+public sealed class OcrListProfilesResult
+{
+    public bool Success { get; set; }
+    public bool Enabled { get; set; }
+    public string DefaultEngine { get; set; } = "";
+    public string DefaultProfile { get; set; } = "";
+    public List<OcrEngineStatusContract> Engines { get; set; } = new();
+    public List<OcrProfileSummaryContract> Profiles { get; set; } = new();
+}
+
+public sealed class OcrEngineStatusContract
+{
+    public string EngineId { get; set; } = "";
+    public string DisplayName { get; set; } = "";
+    public string Kind { get; set; } = "";
+    public bool IsAvailable { get; set; }
+    public string CircuitState { get; set; } = "";
+}
+
+public sealed class OcrProfileSummaryContract
+{
+    public string Id { get; set; } = "";
+    public string Name { get; set; } = "";
+    public string Description { get; set; } = "";
+    public bool IsBuiltin { get; set; }
 }

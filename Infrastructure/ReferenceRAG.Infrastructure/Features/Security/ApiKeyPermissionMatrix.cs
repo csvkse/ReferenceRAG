@@ -27,22 +27,38 @@ public static class ApiKeyPermissionMatrix
 
     public static bool HasScope(ApiKeyEntity key, string scope)
     {
-        if (string.IsNullOrWhiteSpace(key.AllowedScopes)) return false;
+        if (string.IsNullOrWhiteSpace(key.AllowedScopes) || string.IsNullOrWhiteSpace(scope))
+        {
+            return false;
+        }
+
         var scopes = ParseJsonOrTokens(key.AllowedScopes);
-        if (scopes.Contains("*")) return true;
-
-        // 1. 直接精确匹配
-        if (scopes.Contains(scope, StringComparer.OrdinalIgnoreCase)) return true;
-
-        // 2. 如果入参是具体动作（如 "chat:completions"），且权限集包含粗粒度模块（如 "chat"），放行
-        var colonIdx = scope.IndexOf(':');
-        if (colonIdx > 0 && scopes.Contains(scope[..colonIdx], StringComparer.OrdinalIgnoreCase)) return true;
-        var slashIdx = scope.IndexOf('/');
-        if (slashIdx > 0 && scopes.Contains(scope[..slashIdx], StringComparer.OrdinalIgnoreCase)) return true;
-
-        // 反向：如果入参是模块（如 "chat"），且权限集包含该模块下的任意细粒度动作（以 "chat:" 或 "chat/" 开头），放行
-        if (scopes.Any(s => s.StartsWith(scope + ":", StringComparison.OrdinalIgnoreCase) || s.StartsWith(scope + "/", StringComparison.OrdinalIgnoreCase)))
+        if (scopes.Contains("*"))
+        {
             return true;
+        }
+
+        var normalizedScope = scope.Trim();
+
+        // 1. 直接精确匹配（例如 Granted="ocr:recognize", Required="ocr:recognize"）
+        if (scopes.Contains(normalizedScope, StringComparer.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // 2. 层级父权限向下覆盖（例如 Granted="ocr" 或 "ocr:profiles" 时放行 "ocr:profiles:write"）
+        // 严格单向继承：禁止子权限反向放大为父级模块权限，防止越权提权。
+        for (int i = 0; i < normalizedScope.Length; i++)
+        {
+            if (normalizedScope[i] == ':' || normalizedScope[i] == '/')
+            {
+                var ancestor = normalizedScope[..i];
+                if (!string.IsNullOrEmpty(ancestor) && scopes.Contains(ancestor, StringComparer.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+        }
 
         return false;
     }
@@ -134,9 +150,9 @@ public static class ApiKeyPermissionMatrix
     {
         if (!key.AllowMcp) return false;
 
-        // 1. 业务功能模块级联校验 (核心安全屏障：模块未授权则其下所有工具禁止访问)
-        var module = McpCatalogRegistry.GetModuleByToolName(toolName);
-        if (!string.IsNullOrEmpty(module) && !HasScope(key, module))
+        // 1. 业务功能模块/二级动作级联校验 (核心安全屏障：所属作用域未授权则其下所有工具禁止访问)
+        var requiredScope = McpCatalogRegistry.GetRequiredScopeByToolName(toolName);
+        if (!string.IsNullOrEmpty(requiredScope) && !HasScope(key, requiredScope))
         {
             return false;
         }

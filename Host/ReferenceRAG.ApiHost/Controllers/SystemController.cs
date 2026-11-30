@@ -21,6 +21,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/system")]
+[RequireScope("system:read")]
 public class SystemController : ControllerBase
 {
     private readonly MetricsCollector _metricsCollector;
@@ -131,6 +132,7 @@ public class SystemController : ControllerBase
     /// <summary>
     /// 检查告警
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("alerts/check")]
     public async Task<ActionResult<List<Alert>>> CheckAlerts()
     {
@@ -151,6 +153,7 @@ public class SystemController : ControllerBase
     /// <summary>
     /// 添加告警规则
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("alerts/rules")]
     public ActionResult AddAlertRule([FromBody] AlertRule rule)
     {
@@ -161,6 +164,7 @@ public class SystemController : ControllerBase
     /// <summary>
     /// 删除告警规则
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpDelete("alerts/rules/{ruleName}")]
     public ActionResult RemoveAlertRule(string ruleName)
     {
@@ -203,6 +207,7 @@ public class SystemController : ControllerBase
     /// <summary>
     /// 重启服务
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpPost("restart")]
     public ActionResult RestartService()
     {

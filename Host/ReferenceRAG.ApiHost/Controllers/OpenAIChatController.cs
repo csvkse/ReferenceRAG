@@ -20,6 +20,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// 输出严格遵循 OpenAI 标准 camelCase 规范
 /// </summary>
 [ApiController]
+[RequireScope("chat:completions", "Execute")]
 public class OpenAIChatController : ControllerBase
 {
     private readonly MafChatService _chatService;

@@ -1,32 +1,42 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
+using ReferenceRAG.Service.McpTools;
 
 namespace ReferenceRAG.ApiHost.Controllers;
 
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("system:apikeys", "Dangerous")]
 public sealed class ApiKeysController : ControllerBase
 {
     private readonly IApiKeyStore _apiKeyStore;
     private readonly ConfigManager _configManager;
     private readonly ILogger<ApiKeysController> _logger;
+    private readonly ISourceCatalog? _sourceCatalog;
+    private readonly IKnowledgeBaseService? _kbService;
 
     public ApiKeysController(
         IApiKeyStore apiKeyStore,
         ConfigManager configManager,
-        ILogger<ApiKeysController> logger)
+        ILogger<ApiKeysController> logger,
+        ISourceCatalog? sourceCatalog = null,
+        IKnowledgeBaseService? kbService = null)
     {
         _apiKeyStore = apiKeyStore;
         _configManager = configManager;
         _logger = logger;
+        _sourceCatalog = sourceCatalog;
+        _kbService = kbService;
     }
 
     [HttpGet]
@@ -156,18 +166,55 @@ public sealed class ApiKeysController : ControllerBase
     }
 
     [HttpGet("meta-catalog")]
-    public IActionResult GetMetaCatalog()
+    public async Task<IActionResult> GetMetaCatalog(CancellationToken ct = default)
     {
         try
         {
             var config = _configManager.Load();
-            var availableSources = config.Sources
-                .Select(s => new { name = s.Name, path = s.Path, enabled = s.Enabled })
-                .ToList();
+            var availableSources = _sourceCatalog != null
+                ? (await _sourceCatalog.ListAsync(ct))
+                    .Select(s => new
+                    {
+                        name = s.Name,
+                        path = s.Path,
+                        enabled = s.Enabled,
+                        origin = s.Origin,
+                        knowledgeBaseId = s.KnowledgeBaseId
+                    })
+                    .Cast<object>()
+                    .ToList()
+                : config.Sources
+                    .Select(s => new
+                    {
+                        name = s.Name,
+                        path = s.Path,
+                        enabled = s.Enabled,
+                        origin = "config",
+                        knowledgeBaseId = (string?)null
+                    })
+                    .Cast<object>()
+                    .ToList();
+
+            var knowledgeBases = _kbService != null
+                ? (await _kbService.ListKnowledgeBasesAsync(ct))
+                    .Select(kb => new
+                    {
+                        id = kb.Id,
+                        name = kb.Name,
+                        description = kb.Description,
+                        enabled = kb.Enabled,
+                        effectiveRevision = kb.EffectiveConfigRevision,
+                        embeddingSpecId = kb.EmbeddingSpecId,
+                        chunkingSpecId = kb.ChunkingSpecId,
+                        mode = kb.Mode.ToString()
+                    })
+                    .Cast<object>()
+                    .ToList()
+                : new List<object>();
 
             var categories = McpCatalogRegistry.GetCatalog();
 
-            // 保持向后兼容现有前端/接口调用方字段
+            // 兼容字段 + 丰富 REST 动作级目录摘要
             var modules = categories.Select(c => new
             {
                 key = c.ModuleCode,
@@ -175,23 +222,42 @@ public sealed class ApiKeysController : ControllerBase
                 description = c.Description,
                 supportsApi = c.SupportsApi,
                 supportsMcp = c.SupportsMcp,
-                toolCount = c.Tools.Count
+                toolCount = c.Tools.Count,
+                restActions = c.RestActions ?? new List<RestActionCatalogItem>()
             }).ToList();
+
+            var restActions = categories
+                .Where(c => c.RestActions != null)
+                .SelectMany(c => c.RestActions!.Select(a => new
+                {
+                    scope = a.Scope,
+                    name = a.Name,
+                    description = a.Description,
+                    riskLevel = a.RiskLevel,
+                    routeHint = a.RouteHint,
+                    module = c.ModuleCode
+                }))
+                .ToList();
 
             var mcpTools = categories.SelectMany(c => c.Tools).Select(t => new
             {
                 name = t.Name,
                 description = t.Description,
                 riskLevel = t.RiskLevel,
-                module = t.ModuleCode
+                module = t.ModuleCode,
+                requiredScope = t.RequiredScope ?? $"{t.ModuleCode}:read"
             }).ToList();
 
             return Ok(new
             {
-                categories, // 统一按功能模块划分的树状目录（对齐 WebToolForLinux）
-                modules,    // 兼容字段
-                mcpTools,   // 兼容字段
-                sources = availableSources
+                categories,
+                modules,
+                restActions,
+                mcpTools,
+                sources = availableSources,
+                knowledgeBases,
+                catalogDigest = McpCatalogRegistry.ComputeCatalogDigest(),
+                serverVersion = typeof(ApiKeysController).Assembly.GetName().Version?.ToString() ?? "1.0.0"
             });
         }
         catch (Exception ex)

@@ -114,6 +114,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     content_hash TEXT NOT NULL,
                     document_version INTEGER NOT NULL DEFAULT 1,
                     parse_status TEXT,
+                    title TEXT,
                     diagnostic_message TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -239,6 +240,16 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 alterDiag.CommandText = "ALTER TABLE documents ADD COLUMN diagnostic_message TEXT;";
                 await alterDiag.ExecuteNonQueryAsync(ct);
             } catch (SqliteException) { }
+
+            using (var ensureTitle = conn.CreateCommand())
+            {
+                ensureTitle.CommandText = "SELECT 1 FROM pragma_table_info('documents') WHERE name = 'title'";
+                if (await ensureTitle.ExecuteScalarAsync(ct) == null)
+                {
+                    ensureTitle.CommandText = "ALTER TABLE documents ADD COLUMN title TEXT";
+                    await ensureTitle.ExecuteNonQueryAsync(ct);
+                }
+            }
 
             // 确保 chunks 表包含 enabled 字段与索引
             try
@@ -1226,11 +1237,11 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 upsertCmd.CommandText = @"
                     INSERT INTO documents (
                         id, connector_id, source_key, locator, source_revision,
-                        content_hash, document_version, parse_status, diagnostic_message,
+                        content_hash, document_version, parse_status, diagnostic_message, title,
                         created_at, updated_at
                     ) VALUES (
                         @id, @c_id, @s_key, @locator, @s_rev,
-                        @hash, @ver, @parse_status, @diag_msg,
+                        @hash, @ver, @parse_status, @diag_msg, @title,
                         @now, @now
                     )
                     ON CONFLICT(connector_id, source_key) DO UPDATE SET
@@ -1240,6 +1251,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         document_version = excluded.document_version,
                         parse_status = excluded.parse_status,
                         diagnostic_message = excluded.diagnostic_message,
+                        title = excluded.title,
                         updated_at = excluded.updated_at;
                 ";
                 upsertCmd.Parameters.AddWithValue("@id", docId);
@@ -1251,6 +1263,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 upsertCmd.Parameters.AddWithValue("@ver", nextDocVersion);
                 upsertCmd.Parameters.AddWithValue("@parse_status", (object?)batch.ParseStatus ?? DBNull.Value);
                 upsertCmd.Parameters.AddWithValue("@diag_msg", (object?)batch.DiagnosticMessage ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@title", (object?)batch.Title ?? DBNull.Value);
                 upsertCmd.Parameters.AddWithValue("@now", now);
                 await upsertCmd.ExecuteNonQueryAsync(ct);
             }
@@ -1463,7 +1476,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         pool.SwapSnapshot(vectorGeneration, dimension, items);
     }
 
-    private static (string Clause, List<SqliteParameter> Parameters) BuildFolderFilter(IReadOnlyList<string>? folders)
+    private static (string Clause, List<SqliteParameter> Parameters) BuildFolderFilter(IReadOnlyList<string>? folders,
+        string parameterPrefix = "fld", bool allowConnectorMatch = true)
     {
         if (folders == null || folders.Count == 0)
             return (string.Empty, new List<SqliteParameter>());
@@ -1485,22 +1499,23 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var normSlash = folder.Replace('\\', '/').TrimEnd('/');
             var normBackslash = folder.Replace('/', '\\').TrimEnd('\\');
 
-            var pName = $"@fld_{i}";
-            var pPreSlash = $"@fld_ps_{i}";
-            var pBackslash = $"@fld_bs_{i}";
-            var pPreBackslash = $"@fld_pbs_{i}";
+            var pName = $"@{parameterPrefix}_{i}";
+            var pPreSlash = $"@{parameterPrefix}_ps_{i}";
+            var pBackslash = $"@{parameterPrefix}_bs_{i}";
+            var pPreBackslash = $"@{parameterPrefix}_pbs_{i}";
+            var connectorMatch = allowConnectorMatch ? $"OR d.connector_id = {pName}" : "";
 
             clauses.Add($@"(
-                d.source_key = {pName} OR d.source_key LIKE {pPreSlash}
-                OR d.locator = {pName} OR d.locator LIKE {pPreSlash}
-                OR d.locator = {pBackslash} OR d.locator LIKE {pPreBackslash}
-                OR d.connector_id = {pName}
+                d.source_key = {pName} OR d.source_key LIKE {pPreSlash} ESCAPE '\'
+                OR d.locator = {pName} OR d.locator LIKE {pPreSlash} ESCAPE '\'
+                OR d.locator = {pBackslash} OR d.locator LIKE {pPreBackslash} ESCAPE '\'
+                {connectorMatch}
             )");
 
             parameters.Add(new SqliteParameter(pName, normSlash));
-            parameters.Add(new SqliteParameter(pPreSlash, normSlash + "/%"));
+            parameters.Add(new SqliteParameter(pPreSlash, EscapeLikePattern(normSlash + "/") + "%"));
             parameters.Add(new SqliteParameter(pBackslash, normBackslash));
-            parameters.Add(new SqliteParameter(pPreBackslash, normBackslash + "\\%"));
+            parameters.Add(new SqliteParameter(pPreBackslash, EscapeLikePattern(normBackslash + "\\") + "%"));
         }
 
         return (" AND (" + string.Join(" OR ", clauses) + ") ", parameters);
@@ -1633,7 +1648,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             // 退化查询（估算命中 > 预算）：bm25 排序必须对全部命中行打分，LIMIT 完全无效。
             // 有界预取 SQL（rowid IN 子查询）实测反而慢 110 倍（FTS5 虚表不支持下推），
             // 所以这里换成「流式取 chunk_id → 批量回表 → 覆盖率重排」，见 CollectByBoundedPrefetchAsync。
-            var boundedPrefetch = plan is { BudgetExceeded: true } && table == "fts_chunks_lexical";
+            var documentScoped = request.DocumentIds != null;
+            var boundedPrefetch = !documentScoped && plan is { BudgetExceeded: true } && table == "fts_chunks_lexical";
             span.AddAttribute("bounded", boundedPrefetch ? "prefetch" : "bm25");
 
             var collected = new List<RecallItem>(topK);
@@ -1656,11 +1672,23 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 {
                     using var cmd = conn.CreateCommand();
                     cmd.Transaction = tx;
-                    cmd.CommandText = BuildLexicalRecallSql(scoreExpr, table, scopeClause, folderClause);
+                    cmd.CommandText = documentScoped
+                        ? $@"SELECT c.id, c.document_id, d.source_key, c.text,
+                                    c.document_version, d.connector_id, d.locator,
+                                    c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score
+                             FROM {table}
+                             JOIN chunks c ON c.id = {table}.chunk_id
+                             JOIN documents d ON d.id = c.document_id
+                             WHERE {table} MATCH @match AND c.enabled = 1 {scopeClause}
+                             ORDER BY score, c.id LIMIT @topK"
+                        : BuildLexicalRecallSql(scoreExpr, table, scopeClause, folderClause);
                     cmd.Parameters.AddWithValue("@match", ftsQuery);
-                    cmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("@topK", topK);
-                    cmd.Parameters.AddWithValue("@candidates", candidateWindow);
+                    if (!documentScoped)
+                    {
+                        cmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
+                        cmd.Parameters.AddWithValue("@candidates", candidateWindow);
+                    }
                     foreach (var p in folderParams)
                     {
                         cmd.Parameters.AddWithValue(p.ParameterName, p.Value);
@@ -1682,7 +1710,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     }
                 }
 
-                if (collected.Count >= topK || candidateWindow >= maxCandidates || attempt >= 2) break;
+                if (documentScoped || collected.Count >= topK || candidateWindow >= maxCandidates || attempt >= 2) break;
                 candidateWindow = Math.Min(maxCandidates, candidateWindow * 4);
             }
 
@@ -1709,7 +1737,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             span.AddAttribute("raw", rawRows.ToString());
             if (isFloorTier) span.AddAttribute("floor", "1");
         }
-        catch (SqliteException ex)
+        catch (SqliteException ex) when (request.DocumentIds == null)
         {
             _logger?.LogDebug(ex, "[SqliteKnowledgeBaseStore] FTS 查询回退: {Query}", ftsQuery);
         }
@@ -1937,8 +1965,48 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         var (folderClause, folderParams) = BuildFolderFilter(effectiveFolders);
 
         var scopeClause = "";
+        var vectorScope = "";
         Func<string, string, string?, bool>? effectiveSimdAuth = null;
-        if (effectiveFolders != null && effectiveFolders.Count > 0)
+        if (request.DocumentIds is { } documentIds)
+        {
+            var ids = documentIds.Distinct(StringComparer.Ordinal).ToArray();
+            if (ids.Length == 0) throw new ArgumentException("documentIds 不能为空。");
+            var markers = ids.Select((_, i) => $"@scope_doc_{i}").ToArray();
+            var idParams = string.Join(",", markers);
+            scopeClause = $" AND c.document_id IN ({idParams})";
+            vectorScope = $" AND v.document_id IN ({idParams})";
+            if (!string.IsNullOrWhiteSpace(request.PathPrefix))
+            {
+                var (pathClause, pathParams) = BuildFolderFilter([request.PathPrefix], "prefix", allowConnectorMatch: false);
+                folderClause += pathClause;
+                folderParams.AddRange(pathParams);
+            }
+
+            using var cmd = conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.CommandText = $@"SELECT d.connector_id, d.source_key, d.locator FROM documents d
+                                 WHERE d.id IN ({idParams})
+                                   AND (@connector IS NULL OR d.connector_id = @connector) {folderClause}";
+            cmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
+            foreach (var p in folderParams) cmd.Parameters.AddWithValue(p.ParameterName, p.Value);
+            for (var i = 0; i < ids.Length; i++) cmd.Parameters.AddWithValue(markers[i], ids[i]);
+
+            using var reader = await cmd.ExecuteReaderAsync(ct);
+            var authorizedCount = 0;
+            while (await reader.ReadAsync(ct))
+            {
+                if (request.AuthorizeDocument?.Invoke(reader.GetString(0), reader.GetString(1),
+                        reader.IsDBNull(2) ? null : reader.GetString(2)) == false)
+                    break;
+                authorizedCount++;
+            }
+            if (authorizedCount != ids.Length) throw new UnauthorizedAccessException("指定的文档范围不可用。");
+
+            // The document IDs were resolved against folder and connector filters in this snapshot.
+            folderClause = "";
+            folderParams = markers.Select((marker, i) => new SqliteParameter(marker, ids[i])).ToList();
+        }
+        else if (effectiveFolders != null && effectiveFolders.Count > 0)
         {
             var validFolders = effectiveFolders.Where(f => !string.IsNullOrWhiteSpace(f))
                 .Select(f => f.Replace('\\', '/').TrimEnd('/')).ToList();
@@ -1963,7 +2031,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             }
         }
 
-        if (request.AuthorizeDocument != null)
+        if (request.DocumentIds == null && request.AuthorizeDocument != null)
         {
             var baseAuth = request.AuthorizeDocument;
             var prevFolderAuth = effectiveSimdAuth;
@@ -2038,22 +2106,23 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         var isLongQuery = request.Query != null && request.Query.Length > 15;
         var useLexicalTable = request.UseLexicalTokenizer || isDegraded || !hasVectorCoverage || request.QueryVector is not { Length: > 0 };
         var table = useLexicalTable ? "fts_chunks_lexical" : "fts_chunks";
+        var useLexicalRecall = !request.VectorOnly || !hasVectorCoverage || request.QueryVector is not { Length: > 0 };
 
         // 长句仍复用 LongQueryRefiner 的蒸馏词与 PRF 能力，但**表达式不再直接取它的 Tier1/2/3 字符串**：
         // 那三层里包含「的/她/他/手」这类 df 高达 70%~180% 的虚词，OR 之后 MATCH 命中全库，
         // FTS5 必须对全部命中行算 bm25 再排序（LIMIT 失效），冷缓存下单条查询 16.7s。
-        var longQueryPlan = isLongQuery && useLexicalTable
+        var longQueryPlan = useLexicalRecall && isLongQuery && useLexicalTable
             ? ReferenceRAG.Core.Features.Search.Lexical.LongQueryRefiner.Default.PlanQuery(request.Query)
             : null;
 
         var queriesToTry = new List<string>();
         LexicalQueryPlan? lexicalQueryPlan = null;
-        if (useLexicalTable)
+        if (useLexicalRecall && useLexicalTable)
         {
             lexicalQueryPlan = await BuildLexicalQueryPlanAsync(conn, tx, request.Query ?? string.Empty, readRevision, ct);
             queriesToTry.AddRange(lexicalQueryPlan.Queries);
         }
-        else
+        else if (useLexicalRecall)
         {
             var fallback = SanitizeFtsQuery(request.Query);
             if (!string.IsNullOrWhiteSpace(fallback))
@@ -2070,7 +2139,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
         var seenChunkIds = new HashSet<string>(StringComparer.Ordinal);
         var usedRecallFloorHit = false;
-        if (useLexicalTable && !lexicalReady)
+        if (useLexicalRecall && useLexicalTable && !lexicalReady)
         {
             // 降级通道：词法倒排索引尚未补齐时，用关键词 LIKE 扫描兜底（毫秒级，绝不阻塞在分词建索引上）
             using var fb = TimingScope.Begin("kb.lexical.like-fallback", SpanCategory.Io, "关键词扫描兜底");
@@ -2094,7 +2163,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         }
 
         // 1.1 级联早停状态机裁决 (Cascade Early-Pruning State Machine)
-        if (request.Query != null && bm25Items.Count > 0)
+        if (request.Query != null && bm25Items.Count > 0 && (request.DocumentIds == null || request.QueryVector is not { Length: > 0 }))
         {
             var (shouldEarlyExit, earlyExitReason) = CascadeEarlyPruningStateMachine.CheckEarlyExit(request.Query, bm25Items);
             if (shouldEarlyExit)
@@ -2154,9 +2223,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         {
             try
             {
-                await EnsureTensorProjectionPoolLoadedAsync(conn, tx, vectorGeneration, ct);
-                var pool = InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId);
-                if (pool.TryScanSimd(request.QueryVector.AsSpan(), request.ConnectorId, authorizeDocument: effectiveSimdAuth, request.TopK, out var simdItems) && simdItems.Count > 0)
+                var simdItems = new List<RecallItem>();
+                if (request.DocumentIds == null)
+                {
+                    await EnsureTensorProjectionPoolLoadedAsync(conn, tx, vectorGeneration, ct);
+                    var pool = InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId);
+                    pool.TryScanSimd(request.QueryVector.AsSpan(), request.ConnectorId, effectiveSimdAuth, request.TopK, out simdItems);
+                }
+                if (simdItems.Count > 0)
                 {
                     vectorItems = simdItems;
                 }
@@ -2171,7 +2245,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         FROM chunk_vectors v
                         JOIN chunks c ON c.id = v.chunk_id
                         JOIN documents d ON d.id = c.document_id
-                        WHERE c.enabled = 1 AND (@connector IS NULL OR d.connector_id=@connector)" + scopeClause + folderClause;
+                        WHERE c.enabled = 1 AND (@connector IS NULL OR d.connector_id=@connector)" + scopeClause + folderClause + vectorScope;
                     vecCmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
                     foreach (var p in folderParams)
                     {
@@ -3094,15 +3168,49 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         int pageSize = 50,
         string? search = null,
         string? connectorId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? name = null,
+        DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
+        Func<string, string, string?, bool>? authorizeDocument = null)
     {
         await InitializeAsync(ct);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 200);
-        var offset = (page - 1) * pageSize;
+        var offset = (page - 1L) * pageSize;
 
         using var conn = CreateConnection();
+        using var tx = conn.BeginTransaction(deferred: true);
         var whereClauses = new List<string>();
+        if (authorizeDocument != null)
+        {
+            conn.CreateFunction("document_allowed", authorizeDocument);
+            whereClauses.Add("document_allowed(d.connector_id, d.source_key, d.locator)");
+        }
+        var order = "d.updated_at DESC, d.id";
+        var matchedField = "NULL";
+        if (!string.IsNullOrWhiteSpace(name))
+        {
+            var needle = name.Trim().Normalize();
+            conn.CreateFunction<string, string?, int>("document_name_rank", (sourceKey, title) =>
+            {
+                var fileName = KnowledgeBaseDocumentRecord.GetFileName(sourceKey).Normalize();
+                var displayName = Path.GetFileNameWithoutExtension(fileName);
+                var titleKey = title?.Normalize();
+                const StringComparison comparison = StringComparison.OrdinalIgnoreCase;
+                if (fileName.Equals(needle, comparison) || displayName.Equals(needle, comparison)) return 0;
+                if (titleKey?.Equals(needle, comparison) == true) return 1;
+                if (nameMatch == DocumentNameMatch.Exact) return -1;
+                if (fileName.StartsWith(needle, comparison)) return 2;
+                if (titleKey?.StartsWith(needle, comparison) == true) return 3;
+                if (nameMatch != DocumentNameMatch.Contains) return -1;
+                if (fileName.Contains(needle, comparison)) return 4;
+                return titleKey?.Contains(needle, comparison) == true ? 5 : -1;
+            }, isDeterministic: true);
+            const string rank = "document_name_rank(d.source_key, d.title)";
+            whereClauses.Add($"{rank} >= 0");
+            order = $"{rank}, d.source_key, d.connector_id, d.id";
+            matchedField = $"CASE WHEN {rank} % 2 = 0 THEN 'fileName' ELSE 'title' END";
+        }
         if (!string.IsNullOrWhiteSpace(connectorId))
             whereClauses.Add("d.connector_id = @connectorId");
         if (!string.IsNullOrWhiteSpace(search))
@@ -3116,6 +3224,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         int totalCount = 0;
         using (var countCmd = conn.CreateCommand())
         {
+            countCmd.Transaction = tx;
             countCmd.CommandText = $"SELECT COUNT(*) FROM documents d {whereSql};";
             if (!string.IsNullOrWhiteSpace(connectorId)) countCmd.Parameters.AddWithValue("@connectorId", connectorId);
             if (searchPattern != null) countCmd.Parameters.AddWithValue("@search", searchPattern);
@@ -3125,15 +3234,16 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         var list = new List<KnowledgeBaseDocumentRecord>();
         using (var queryCmd = conn.CreateCommand())
         {
+            queryCmd.Transaction = tx;
             queryCmd.CommandText = $@"
                 SELECT d.id, d.connector_id, d.source_key, d.locator, d.source_revision,
                        d.content_hash, d.document_version,
                        (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
                        d.created_at, d.updated_at,
-                       d.parse_status, d.diagnostic_message
+                       d.parse_status, d.diagnostic_message, d.title, {matchedField}
                 FROM documents d
                 {whereSql}
-                ORDER BY d.updated_at DESC
+                ORDER BY {order}
                 LIMIT @limit OFFSET @offset;
             ";
             if (!string.IsNullOrWhiteSpace(connectorId)) queryCmd.Parameters.AddWithValue("@connectorId", connectorId);
@@ -3156,7 +3266,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     CreatedAt: DateTime.Parse(reader.GetString(8)),
                     UpdatedAt: DateTime.Parse(reader.GetString(9)),
                     ParseStatus: reader.IsDBNull(10) ? null : reader.GetString(10),
-                    DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11)
+                    DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11),
+                    Title: reader.IsDBNull(12) ? null : reader.GetString(12),
+                    NameMatchField: reader.IsDBNull(13) ? null : reader.GetString(13)
                 ));
             }
         }
@@ -3173,7 +3285,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                    d.content_hash, d.document_version,
                    (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
                    d.created_at, d.updated_at,
-                   d.parse_status, d.diagnostic_message
+                   d.parse_status, d.diagnostic_message, d.title
             FROM documents d
             WHERE d.id = @id;
         ";
@@ -3193,7 +3305,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 CreatedAt: DateTime.Parse(reader.GetString(8)),
                 UpdatedAt: DateTime.Parse(reader.GetString(9)),
                 ParseStatus: reader.IsDBNull(10) ? null : reader.GetString(10),
-                DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11)
+                DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11),
+                Title: reader.IsDBNull(12) ? null : reader.GetString(12)
             );
         }
         return null;
@@ -3455,10 +3568,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertDoc.Transaction = tx;
                 insertDoc.CommandText = @"
                     INSERT INTO documents (
-                        id, connector_id, source_key, locator, content_hash,
+                        id, connector_id, source_key, locator, content_hash, title,
                         document_version, created_at, updated_at
                     ) VALUES (
-                        @id, @c_id, @s_key, @locator, @hash,
+                        @id, @c_id, @s_key, @locator, @hash, @title,
                         1, @now, @now
                     );
                 ";
@@ -3468,6 +3581,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertDoc.Parameters.AddWithValue("@locator", $"manual://{connectorId}/{docId}");
                 insertDoc.Parameters.AddWithValue("@hash", Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(content))));
                 insertDoc.Parameters.AddWithValue("@now", now);
+                insertDoc.Parameters.AddWithValue("@title", (object?)title ?? DBNull.Value);
                 await insertDoc.ExecuteNonQueryAsync(ct);
             }
 
@@ -3605,7 +3719,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 CreatedAt: DateTime.UtcNow,
                 UpdatedAt: DateTime.UtcNow,
                 ParseStatus: "Success",
-                DiagnosticMessage: null
+                DiagnosticMessage: null,
+                Title: title
             );
         }
         finally
@@ -3621,19 +3736,26 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         int pageSize = 50,
         string? search = null,
         bool? enabledOnly = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        Func<string, string, string?, bool>? authorizeDocument = null)
     {
         await InitializeAsync(ct);
         page = Math.Max(1, page);
         pageSize = Math.Clamp(pageSize, 1, 200);
-        var offset = (page - 1) * pageSize;
+        var offset = (page - 1L) * pageSize;
 
         using var conn = CreateConnection();
+        using var tx = conn.BeginTransaction(deferred: true);
         var whereClauses = new List<string>();
+        if (authorizeDocument != null)
+        {
+            conn.CreateFunction("document_allowed", authorizeDocument);
+            whereClauses.Add("document_allowed(d.connector_id, d.source_key, d.locator)");
+        }
         if (!string.IsNullOrWhiteSpace(documentId))
             whereClauses.Add("c.document_id = @documentId");
         if (!string.IsNullOrWhiteSpace(search))
-            whereClauses.Add("c.text LIKE @search");
+            whereClauses.Add("c.text LIKE @search ESCAPE '\\'");
         if (enabledOnly == true)
             whereClauses.Add("c.enabled = 1");
 
@@ -3642,15 +3764,18 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         int totalCount = 0;
         using (var countCmd = conn.CreateCommand())
         {
-            countCmd.CommandText = $"SELECT COUNT(*) FROM chunks c {whereSql};";
+            countCmd.Transaction = tx;
+            var join = authorizeDocument == null ? "" : "JOIN documents d ON d.id = c.document_id";
+            countCmd.CommandText = $"SELECT COUNT(*) FROM chunks c {join} {whereSql};";
             if (!string.IsNullOrWhiteSpace(documentId)) countCmd.Parameters.AddWithValue("@documentId", documentId);
-            if (!string.IsNullOrWhiteSpace(search)) countCmd.Parameters.AddWithValue("@search", $"%{search}%");
+            if (!string.IsNullOrWhiteSpace(search)) countCmd.Parameters.AddWithValue("@search", $"%{EscapeLikePattern(search)}%");
             totalCount = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
         }
 
         var list = new List<KnowledgeBaseChunkRecord>();
         using (var queryCmd = conn.CreateCommand())
         {
+            queryCmd.Transaction = tx;
             queryCmd.CommandText = $@"
                 SELECT c.id, c.document_id, c.document_version, c.ordinal, c.text,
                        c.token_count, c.embedding_text,
@@ -3665,7 +3790,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 LIMIT @limit OFFSET @offset;
             ";
             if (!string.IsNullOrWhiteSpace(documentId)) queryCmd.Parameters.AddWithValue("@documentId", documentId);
-            if (!string.IsNullOrWhiteSpace(search)) queryCmd.Parameters.AddWithValue("@search", $"%{search}%");
+            if (!string.IsNullOrWhiteSpace(search)) queryCmd.Parameters.AddWithValue("@search", $"%{EscapeLikePattern(search)}%");
             queryCmd.Parameters.AddWithValue("@limit", pageSize);
             queryCmd.Parameters.AddWithValue("@offset", offset);
 

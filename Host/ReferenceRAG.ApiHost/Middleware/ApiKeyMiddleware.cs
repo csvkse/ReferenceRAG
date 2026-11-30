@@ -229,13 +229,39 @@ public class ApiKeyMiddleware
             return;
         }
 
-        // 4.4 业务模块权限校验 (Scopes)
-        var targetModule = ResolveTargetModule(pathStr);
-        if (!string.IsNullOrEmpty(targetModule) && !ApiKeyPermissionMatrix.HasScope(matchedKey, targetModule))
+        // 4.4 声明式端点权限作用域校验 (Metadata-Driven Scopes)
+        // 对于非 MCP 请求：优先读取已匹配 Endpoint 的 [RequireScope] 元数据（支持多作用域 AND 要求）；
+        // Swagger 文档走 system:read；其余未标记受保护路径默认要求全通配 "*"（Fail-Closed，绝不静默跳过）。
+        if (!isMcpRequest)
         {
-            context.Response.StatusCode = StatusCodes.Status403Forbidden;
-            await context.Response.WriteAsJsonAsync(new { error = $"此 API Key 无权访问业务模块: {targetModule}" });
-            return;
+            var requiredScopes = EndpointScopeResolver.ResolveRequiredScopes(context.GetEndpoint());
+            if (requiredScopes.Count > 0)
+            {
+                foreach (var req in requiredScopes)
+                {
+                    if (!ApiKeyPermissionMatrix.HasScope(matchedKey, req.Scope))
+                    {
+                        context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                        await context.Response.WriteAsJsonAsync(new { error = $"此 API Key 缺少所需权限作用域: {req.Scope}" });
+                        return;
+                    }
+                }
+            }
+            else if (pathStr.StartsWith("/swagger", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!ApiKeyPermissionMatrix.HasScope(matchedKey, "system:read"))
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    await context.Response.WriteAsJsonAsync(new { error = "此 API Key 缺少访问 OpenAPI 文档所需权限作用域: system:read" });
+                    return;
+                }
+            }
+            else if (!ApiKeyPermissionMatrix.HasScope(matchedKey, "*"))
+            {
+                context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                await context.Response.WriteAsJsonAsync(new { error = $"未配置显式权限作用域的受保护路径拒绝受限密钥访问: {pathStr}" });
+                return;
+            }
         }
 
         // 注入当前上下文
@@ -258,41 +284,6 @@ public class ApiKeyMiddleware
         }
 
         await _next(context);
-    }
-
-    private static string? ResolveTargetModule(string path)
-    {
-        if (path.StartsWith("/api/chat", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/mafchat", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/v1/chat", StringComparison.OrdinalIgnoreCase))
-            return "chat";
-
-        if (path.StartsWith("/api/aiquery", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/search", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/v1/embeddings", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/bm25index/search", StringComparison.OrdinalIgnoreCase))
-            return "search";
-
-        if (path.StartsWith("/api/sources", StringComparison.OrdinalIgnoreCase))
-            return "sources";
-
-        if (path.StartsWith("/api/filesystem", StringComparison.OrdinalIgnoreCase))
-            return "files";
-
-        if (path.StartsWith("/api/index", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/bm25index", StringComparison.OrdinalIgnoreCase))
-            return "index";
-
-        if (path.StartsWith("/api/models", StringComparison.OrdinalIgnoreCase))
-            return "models";
-
-        if (path.StartsWith("/api/system", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/settings", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/logs", StringComparison.OrdinalIgnoreCase) ||
-            path.StartsWith("/api/apikeys", StringComparison.OrdinalIgnoreCase))
-            return "system";
-
-        return null;
     }
 
     /// <summary>

@@ -112,6 +112,7 @@ builder.Services.AddSwaggerGen(c =>
         Version = "v1",
         Description = "Obsidian 笔记库向量检索 API"
     });
+    c.OperationFilter<ReferenceRAG.ApiHost.Authentication.RequireScopeOperationFilter>();
 });
 
 // 核心领域服务（与 Desktop/HostBootstrapper 共用）

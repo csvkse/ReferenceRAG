@@ -47,6 +47,7 @@
   - `mode` (`string`，可选，默认 `"auto"`)：检索模式，可选 `"auto"`（智能决策）、`"hybrid"`（混合融合）、`"semantic"`（纯语义）、`"lexical"`（纯词法）。
   - `topK` (`integer`，可选，默认 5，范围 1–50)：返回切片数量。
   - `knowledgeBaseIds` (`string`，可选)：限定知识库 ID 列表，传 JSON 数组串如 `'["40745ffb28444648"]'`；留空为全局。
+  - `documentIds` (`string`，可选)：JSON 数组字符串，如 `'["doc_123"]'`，允许 1–32 个文档 ID。须同时给一个知识库。指定文档不可见、未知或超出范围时返回错误。
 - **关键响应 (`structuredContent`)**：
   - `items[*].chunkId` (`string`)：切片全局唯一 Hex ID。
   - `items[*].text` (`string`)：切片 Markdown 正文。
@@ -81,11 +82,18 @@
   - `contextLines` (`int`，可选，默认 1)：上下文展示行数。
   - `sourceName` (`string`，可选)：限定数据源名称。
   - `subPath` (`string`，可选)：限定子路径。
+  - `filePattern` (`string`，可选)：匹配文件名的通配符。
+  - `filePath` (`string`，可选)：相对于指定 `sourceName` 的精确文件路径。此模式只打开该文件，须省略 `subPath` 和 `filePattern`。
+  - `isRegex` (`boolean`，默认 false)：将 `pattern` 解释为正则表达式。
 - **返回**：`totalMatches`, `matchedFilesCount`, `files[*].{relativePath, matchCount, hunks[*].lines[*].{lineNumber, text, isMatch}}`。
 
 ### 3.3 `get_note_outline` 与 `read_note_content`
 - `get_note_outline`: 入参 `{filePath, sourceName?}`，返回 Markdown 标题树 `{headings[*].{level, title, lineNumber}, totalLines}`。
 - `read_note_content`: 入参 `{filePath, startLine, endLine, sourceName?}`，流式返回指定行区间内容。
+
+### 3.4 `list_files`（查找已入库书籍）
+
+`name` 可匹配文件名、去扩展名的名称及已采集的文档书名。`nameMatch` 可取 `exact`、`prefix`、`contains`，默认 `contains`。可叠加 `pathKeyword`、`knowledgeBaseIds` 和 `connectorId`。返回 `totalMatched`、`truncated`、`files`，条目包括 `nameMatchField`、`title`、`documentId` 和 `documentVersion`。文件尚无可用切片时，仍可出现在目录中。
 
 ---
 

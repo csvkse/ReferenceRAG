@@ -133,6 +133,7 @@ public sealed record RerankStatusSnapshot(bool Enabled, bool Loaded, string Mode
 /// </summary>
 [ApiController]
 [Route("api/ai")]
+[RequireScope("search:read")]
 public class AIQueryController : ControllerBase
 {
     private readonly ISearchService _searchService;

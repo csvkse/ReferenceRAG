@@ -61,6 +61,8 @@ public class PdfParsingAndScannedDocumentGateTests : IDisposable
     private static byte[] CreateDigitalPdfBytes(string text)
     {
         var builder = new PdfDocumentBuilder();
+        builder.IncludeDocumentInformation = true;
+        builder.DocumentInformation.Title = "Orbital Design Handbook";
         var page = builder.AddPage(PageSize.A4);
         var font = builder.AddStandard14Font(Standard14Font.Helvetica);
         page.AddText(text, 12, new PdfPoint(50, 700), font);
@@ -345,6 +347,11 @@ public class PdfParsingAndScannedDocumentGateTests : IDisposable
         var digitalDoc = docs.FirstOrDefault(d => d.SourceKey.EndsWith("guide.pdf"));
         Assert.NotNull(digitalDoc);
         Assert.True(digitalDoc.ChunkCount > 0);
+        var (titleMatches, titleCount) = await lease.Store.GetDocumentsAsync(name: "Orbital Design Handbook",
+            nameMatch: DocumentNameMatch.Exact);
+        Assert.Equal(1, titleCount);
+        Assert.Equal(digitalDoc.Id, Assert.Single(titleMatches).Id);
+        Assert.Equal("title", titleMatches[0].NameMatchField);
 
         var (digitalChunks, digitalTotal) = await lease.Store.GetChunksAsync(documentId: digitalDoc.Id, page: 1, pageSize: 10);
         Assert.True(digitalTotal > 0);

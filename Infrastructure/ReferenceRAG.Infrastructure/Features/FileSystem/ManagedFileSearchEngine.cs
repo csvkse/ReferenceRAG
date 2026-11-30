@@ -155,7 +155,7 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
 
         // 筛选目标数据源
         List<SourceFolder> targetSources;
-        if (query.Sources != null && query.Sources.Count > 0)
+        if (query.Sources != null)
         {
             var allowedNames = new HashSet<string>(query.Sources, StringComparer.OrdinalIgnoreCase);
             targetSources = allSources.Where(s => allowedNames.Contains(s.Name) || allowedNames.Contains(s.Path)).ToList();
@@ -163,6 +163,15 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
         else
         {
             targetSources = allSources;
+        }
+
+        string? exactFile = null;
+        if (query.FilePath != null)
+        {
+            if (query.Sources?.Count != 1 || targetSources.Count != 1 || query.SubPath != null || query.FilePattern != null)
+                return FailedSearch("指定 filePath 时必须提供一个数据源，且不能同时设置 subPath 或 filePattern。");
+            exactFile = ResolveExactFile(targetSources[0].Path, query.FilePath);
+            if (exactFile == null) return FailedSearch("指定的源内文件不存在或不可访问。");
         }
 
         if (targetSources.Count == 0)
@@ -197,17 +206,15 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
             if (!string.IsNullOrWhiteSpace(query.SubPath))
             {
                 var candidate = Path.GetFullPath(Path.Combine(rootPath, query.SubPath.TrimStart('/', '\\')));
-                if (IsWithin(candidate, rootPath) && Directory.Exists(candidate))
-                {
-                    searchDir = candidate;
-                }
+                if (!IsWithin(candidate, rootPath) || !Directory.Exists(candidate)) continue;
+                searchDir = candidate;
             }
 
             var patternToUse = string.IsNullOrWhiteSpace(query.FilePattern)
                 ? (source.FilePatterns != null && source.FilePatterns.Count > 0 ? string.Join(';', source.FilePatterns) : "*")
                 : query.FilePattern;
 
-            var fileCandidates = EnumerateFilesSafe(searchDir, patternToUse, ct);
+            var fileCandidates = exactFile == null ? EnumerateFilesSafe(searchDir, patternToUse, ct) : [exactFile];
 
             foreach (var filePath in fileCandidates)
             {
@@ -224,12 +231,15 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
                 var fi = new FileInfo(filePath);
                 if (!fi.Exists || fi.Length == 0 || fi.Length > MaxScanFileSizeBytes)
                 {
+                    if (exactFile != null && (!fi.Exists || fi.Length > MaxScanFileSizeBytes))
+                        return FailedSearch("指定文件不可读或超过文本扫描大小上限。");
                     continue;
                 }
 
                 // 2. 探针嗅探是否为二进制文件
                 if (await IsBinaryFileAsync(filePath, ct))
                 {
+                    if (exactFile != null) return FailedSearch("指定文件为二进制文件。已入库文档可按 documentIds 检索。");
                     continue;
                 }
 
@@ -302,12 +312,36 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
             Truncated: truncated,
             Files: matchedGroups
         );
+        FileSearchResult FailedSearch(string error) => new(false, query.Pattern, query.IsRegex, 0, 0, 0,
+            sw.ElapsedMilliseconds, false, [], error);
+    }
+
+    private static string? ResolveExactFile(string root, string relativePath)
+    {
+        try
+        {
+            var segments = relativePath.Split(['/', '\\']);
+            if (segments.Any(segment => string.IsNullOrWhiteSpace(segment) || segment is "." or ".." || segment.Contains(':')))
+                return null;
+            var current = Path.GetFullPath(root);
+            foreach (var segment in segments)
+            {
+                current = Path.Combine(current, segment);
+                if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint)) return null;
+            }
+            return File.Exists(current) ? current : null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return null;
+        }
     }
 
     /// <summary>
     /// 仅按文件名通配模式快速查找定位文件路径（对标 fd-find）
     /// </summary>
-    public async Task<List<string>> FindFilesAsync(string? sourceName, string globPattern, int maxResults = 100, CancellationToken ct = default)
+    public async Task<List<string>> FindFilesAsync(string? sourceName, string globPattern, int maxResults = 100, CancellationToken ct = default,
+        IReadOnlyCollection<string>? allowedSources = null)
     {
         var allSources = await GetAllEffectiveSourcesAsync(ct);
 
@@ -330,6 +364,8 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
         foreach (var source in targetSources)
         {
             if (results.Count >= limit || ct.IsCancellationRequested) break;
+            if (allowedSources != null && !allowedSources.Contains(source.Name, StringComparer.OrdinalIgnoreCase) &&
+                !allowedSources.Contains(source.Path, StringComparer.OrdinalIgnoreCase)) continue;
 
             var root = NormalizePath(source.Path);
             if (!Directory.Exists(root)) continue;

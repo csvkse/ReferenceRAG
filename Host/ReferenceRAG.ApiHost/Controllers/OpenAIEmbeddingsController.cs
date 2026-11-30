@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Service.Controllers;
 
@@ -12,6 +13,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// 输出严格遵循 OpenAI camelCase 格式（绕过全局 PascalCase 策略）
 /// </summary>
 [ApiController]
+[RequireScope("search:read")]
 public class OpenAIEmbeddingsController : ControllerBase
 {
     private readonly IEmbeddingService _embeddingService;

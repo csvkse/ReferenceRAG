@@ -30,6 +30,7 @@ const component = /*@__PURE__*/ _defineComponent({
         const selectedSources = ref([]);
         const subPath = ref('');
         const filePattern = ref('');
+        const filePath = ref('');
         const contextLines = ref(1);
         const maxMatches = ref(100);
 
@@ -83,6 +84,7 @@ const component = /*@__PURE__*/ _defineComponent({
             selectedSources.value = [];
             subPath.value = '';
             filePattern.value = '';
+            filePath.value = '';
             contextLines.value = 1;
             maxMatches.value = 100;
         };
@@ -92,8 +94,11 @@ const component = /*@__PURE__*/ _defineComponent({
             if (searchQuery.value.trim()) query.q = searchQuery.value.trim();
             if (selectedSources.value.length === 1) query.source = selectedSources.value[0];
             else if (selectedSources.value.length > 1) query.sources = selectedSources.value.join(',');
-            if (subPath.value.trim()) query.subPath = subPath.value.trim();
-            if (filePattern.value.trim()) query.filePattern = filePattern.value.trim();
+            if (filePath.value.trim()) query.filePath = filePath.value.trim();
+            else {
+                if (subPath.value.trim()) query.subPath = subPath.value.trim();
+                if (filePattern.value.trim()) query.filePattern = filePattern.value.trim();
+            }
             if (isRegex.value) query.isRegex = 'true';
             if (caseSensitive.value) query.caseSensitive = 'true';
 
@@ -109,6 +114,11 @@ const component = /*@__PURE__*/ _defineComponent({
             const query = searchQuery.value.trim();
             if (!query) {
                 message.warning('请输入搜索关键词或正则表达式');
+                return;
+            }
+            const exactPath = filePath.value.trim();
+            if (exactPath && selectedSources.value.length !== 1) {
+                message.warning('按精确文件路径检索时，请选择一个数据源');
                 return;
             }
 
@@ -127,8 +137,9 @@ const component = /*@__PURE__*/ _defineComponent({
                     isRegex: isRegex.value,
                     caseSensitive: caseSensitive.value,
                     sources: selectedSources.value.length > 0 ? selectedSources.value : null,
-                    subPath: subPath.value.trim() || null,
-                    filePattern: filePattern.value.trim() || null,
+                    filePath: exactPath || null,
+                    subPath: exactPath ? null : subPath.value.trim() || null,
+                    filePattern: exactPath ? null : filePattern.value.trim() || null,
                     contextLines: contextLines.value,
                     maxMatches: maxMatches.value
                 };
@@ -144,7 +155,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 }
             } catch (err) {
                 console.error('文件搜索失败:', err);
-                const msg = err.response?.data?.error || err.message || '文件搜索执行异常';
+                const msg = err.response?.data?.error || err.response?.data?.Error || err.message || '文件搜索执行异常';
                 searchError.value = msg;
                 message.error(`搜索失败: ${msg}`);
             } finally {
@@ -201,6 +212,11 @@ const component = /*@__PURE__*/ _defineComponent({
                 filePattern.value = String(q.filePattern);
                 hasNewParams = true;
             }
+            if (q.filePath !== undefined) {
+                filePath.value = String(q.filePath);
+                showAdvanced.value = true;
+                hasNewParams = true;
+            }
 
             if (q.isRegex !== undefined) {
                 isRegex.value = q.isRegex === 'true' || q.isRegex === '1';
@@ -237,12 +253,47 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         });
 
+        const showFindFiles = ref(false);
+        const findFilesGlob = ref('*.md');
+        const findFilesLoading = ref(false);
+        const findFilesList = ref([]);
+
+        const handleFindFiles = async () => {
+            findFilesLoading.value = true;
+            try {
+                const res = await fileSystemApi.findFiles(
+                    selectedSources.value.length === 1 ? selectedSources.value[0] : null,
+                    findFilesGlob.value?.trim() || '*',
+                    100
+                );
+                findFilesList.value = res.data?.files || [];
+            } catch (err) {
+                message.error('按通配符查找文件失败: ' + (err.response?.data?.error || err.message));
+            } finally {
+                findFilesLoading.value = false;
+            }
+        };
+
+        const openFoundFile = (fullPath) => {
+            if (!fullPath) return;
+            const navTarget = {
+                sourceName: selectedSources.value[0] || '',
+                filePath: fullPath,
+                fileName: fullPath.split(/[\\/]/).pop() || fullPath,
+                targetLine: 1,
+                highlightPattern: '',
+                isRegex: false
+            };
+            router.push(SearchHitAdapter.toRouteLocation(navTarget));
+        };
+
         const __returned__ = {
             isMobile,
-            searchQuery, isRegex, caseSensitive, selectedSources, subPath, filePattern,
+            searchQuery, isRegex, caseSensitive, selectedSources, subPath, filePattern, filePath,
             contextLines, maxMatches, showAdvanced, wrapLines, lineTextStyle, rowStyle, gutterStyle,
             searching, searched, searchError,
             searchResult, sources, sourceLoading, expandedFiles, sourceOptions,
+            showFindFiles, findFilesGlob, findFilesLoading, findFilesList, handleFindFiles, openFoundFile,
             loadSources, handleClearQuery, handleResetOptions, handleSearch, handleKeyDown,
             jumpToReader, jumpToFileTop,
             get SearchOutline() { return SearchOutline; },
@@ -322,13 +373,37 @@ component.template = `
             </n-tooltip>
           </n-space>
 
-          <n-button text size="small" @click="showAdvanced = !showAdvanced">
-            <template #icon>
-              <n-icon :component="OptionsOutline" />
-            </template>
-            {{ showAdvanced ? '收起高级筛选' : '高级检索与范围过滤' }}
-          </n-button>
+          <n-space align="center" :size="12">
+            <n-button text size="small" @click="showFindFiles = !showFindFiles">
+              <template #icon><n-icon :component="FolderOutline" /></template>
+              {{ showFindFiles ? '收起文件名查找' : '按文件名查找 (Glob)' }}
+            </n-button>
+            <n-button text size="small" @click="showAdvanced = !showAdvanced">
+              <template #icon>
+                <n-icon :component="OptionsOutline" />
+              </template>
+              {{ showAdvanced ? '收起高级筛选' : '高级检索与范围过滤' }}
+            </n-button>
+          </n-space>
         </div>
+
+        <!-- 文件名通配符快速查找 (FindFiles) -->
+        <n-collapse-transition :show="showFindFiles">
+          <n-divider style="margin: 8px 0 12px" />
+          <n-space vertical :size="10">
+            <n-space align="center" style="flex-wrap: wrap;">
+              <n-input v-model:value="findFilesGlob" placeholder="文件名或通配符，例如 *.md 或 *ocr*" style="width: 320px" @keydown.enter.prevent="handleFindFiles" />
+              <n-button size="small" type="info" secondary :loading="findFilesLoading" @click="handleFindFiles">查找匹配路径</n-button>
+              <n-text v-if="findFilesList.length" depth="3" style="font-size: 12px">找到 {{ findFilesList.length }} 个文件</n-text>
+            </n-space>
+            <div v-if="findFilesList.length" style="max-height: 220px; overflow-y: auto; border: 1px solid rgba(128,128,128,0.18); border-radius: 6px; padding: 6px 10px;">
+              <div v-for="fp in findFilesList" :key="fp" style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 4px 0; border-bottom: 1px dashed rgba(128,128,128,0.12);">
+                <n-text code style="font-size: 12px; word-break: break-all;">{{ fp }}</n-text>
+                <n-button size="tiny" text type="primary" @click="openFoundFile(fp)">打开阅读</n-button>
+              </div>
+            </div>
+          </n-space>
+        </n-collapse-transition>
 
         <!-- 高级折叠面板 -->
         <n-collapse-transition :show="showAdvanced">
@@ -349,6 +424,7 @@ component.template = `
               <n-form-item label="相对子目录">
                 <n-input
                   v-model:value="subPath"
+                  :disabled="!!filePath.trim()"
                   placeholder="如 docs 或 src/core"
                   clearable
                 />
@@ -358,9 +434,15 @@ component.template = `
               <n-form-item label="文件通配符">
                 <n-input
                   v-model:value="filePattern"
+                  :disabled="!!filePath.trim()"
                   placeholder="如 *.md, *.cs, *.json"
                   clearable
                 />
+              </n-form-item>
+            </n-gi>
+            <n-gi>
+              <n-form-item label="精确文件路径">
+                <n-input v-model:value="filePath" placeholder="选择一个数据源后，输入如 docs/book.md" clearable />
               </n-form-item>
             </n-gi>
             <n-gi>

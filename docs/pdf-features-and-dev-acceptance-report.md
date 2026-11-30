@@ -276,3 +276,19 @@ flowchart TD
 2. **生产与开发双环境验证完备**：
    - 自动化门禁 100% 通过（19/19 PDF 策略测试，5/5 任务测试，76/76 Host 测试，133/133 前端测试）；
    - 正式生产容器 `reference-rag`（5123）与开发容器 `referencerag-dev`（5124）部署并健康运行，全功能上线闭环。
+
+## 9. 真实 OCR 权重下载与扫描件入库复验
+
+2026-11-29 在本机 WSLC Linux 开发环境复验，入口为 `http://127.0.0.1:5124`。常规开发镜像构建遇到 NuGet 包传输中断。使用同一开发镜像的运行层和重新发布的 `linux-x64` 构建产物完成本地部署，隔离容器健康检查返回 HTTP 200。运行时补装 `libfontconfig1`，仓库的 Linux Dockerfile 已写入相同依赖。
+
+| 步骤 | 实测结果 |
+| --- | --- |
+| 模型管理 → OCR → 下载 Mobile | 内置浏览器从“未下载”进入“正在下载”，最终显示“已就绪 (Installed)”。容器内检测、方向分类、识别三份 ONNX 权重与字符字典共 16,215,256 字节，四项 SHA-256 均与固定清单一致。ModelScope 对缺少 User-Agent 的请求返回 HTTP 403，带项目标识的应用下载成功。点击“重新下载更新”再次显示进度，并提示下载和校验完成。 |
+| 知识库管理 → 文档切片 → OCR 识别 | 两页无文本层的合成 `orbital-scan.pdf` 起始为“扫描件 (需OCR)” v1、0 个切片。补齐容器依赖前推理失败时保留 v1。从同一页面重试后显示 v2、1 个切片，查看切片能读到页 1 和页 2 的 OCR 标记和内容。 |
+| 入库与检索 | 文档和切片 API 复读返回 `Success`、v2、1 个切片，含两页的样本文字。在浏览器切换词法模式，搜索第二页的 `indexed`，命中同一 PDF 的 1 个切片。 |
+| MCP 图片识别 | Linux 实例的 `tools/list` 包含 `ocr_recognize_image`，用已授权数据源内的 PNG 调用返回 3 行，平均置信度约 0.982，每行带四角坐标。 |
+| 自动化验证 | 本轮相关 Host 测试 67 项、核心 PDF/OCR 测试 33 项、前端测试 137 项均通过。模型包回归覆盖占位权重、校验失败后重试和同大小损坏权重重新下载。前端门禁覆盖 61 个 JS 模块和 14 个 Vue 模板。完整 Host 套件 581 项通过，5 项本地 Llama/Qwen/Phi 真实模型测试失败。 |
+
+此次端到端覆盖本地 CPU、Mobile 模型包、合成英文扫描件和纯词法知识库。Server 模型包、GPU、向量索引、生产环境及 OCR 准确率基准未纳入此次实测。样件中的部分全大写词组原有空格被模型省略。
+
+模型来源与适配器版本见 [RapidOCR 固定版本模型清单](https://raw.githubusercontent.com/RapidAI/RapidOCR/v3.10.0/python/rapidocr/default_models.yaml) 和 [RapidOcrNet 2.0.0](https://www.nuget.org/packages/RapidOcrNet/2.0.0)。

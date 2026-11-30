@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using ReferenceRAG.Core.Features.Ocr.Domain;
 
 namespace ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 
@@ -10,7 +11,8 @@ namespace ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 public sealed record OcrRecognitionResult(
     string Text,
     float Confidence = 1.0f,
-    string? ModelName = null);
+    string? ModelName = null,
+    IReadOnlyList<OcrLine>? Lines = null);
 
 /// <summary>
 /// OCR 识别细粒度进度报告

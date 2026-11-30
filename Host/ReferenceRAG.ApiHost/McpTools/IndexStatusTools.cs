@@ -4,11 +4,14 @@ using System.ComponentModel;
 using System.Linq;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Models;
+using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Service.McpTools;
 
@@ -227,12 +230,14 @@ public class IndexStatusTools
     /// <param name="pathKeyword">路径关键词（sourceKey / locator 子串，LIKE 已 ESCAPE）</param>
     /// <param name="limit">返回数量限制，默认20</param>
     [McpServerTool(Title = "已索引文件清单", UseStructuredContent = true, OutputSchemaType = typeof(ListFilesResult))]
-    [Description("列出知识库中已索引的文件（文档 ID、路径、切片数）。支持按 connectorId 精确过滤，或按 pathKeyword 做路径子串过滤（可叠加）。")]
+    [Description("查找已入库的文件（文档 ID、文件名、路径、切片数）。按 name 查文件名，按 pathKeyword 查路径，按 connectorId 查连接器，多个条件取交集。")]
     public async Task<string> ListFiles(
         [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\"]（可选）。留空表示全部已启用知识库")] string? knowledgeBaseIds = null,
         [Description("连接器 ID（可选，精确匹配）。可由 list_sources 的 connectorId 字段获得")] string? connectorId = null,
         [Description("路径关键词（可选，sourceKey / locator 的子串匹配，% 与 _ 按字面处理）")] string? pathKeyword = null,
-        [Description("返回文件数量限制，默认 20，上限 200（多库时按库合计截断，超出按 200 处理）")] int limit = 20)
+        [Description("返回文件数量限制，默认 20，上限 200（多库时按库合计截断，超出按 200 处理）")] int limit = 20,
+        [Description("文件名或去除扩展名的名称，可填书名查找")] string? name = null,
+        [Description("文件名匹配方式：exact、prefix、contains，默认 contains")] string nameMatch = "contains")
     {
         using var scope = _serviceProvider.CreateScope();
         if (!McpPermissionGuard.CheckPermission(scope.ServiceProvider, nameof(ListFiles), out var permErr))
@@ -251,6 +256,8 @@ public class IndexStatusTools
         try
         {
             (_, var effectiveLimit) = McpInputAdapters.ClampInt(nameof(limit), limit, 1, 200);
+            if (!Enum.TryParse<DocumentNameMatch>(nameMatch, ignoreCase: true, out var match) || !Enum.IsDefined(match) || name is { Length: > 256 })
+                return McpResult.Fail("name 最长 256 字符，nameMatch 可为 exact、prefix 或 contains。", McpErrorCodes.InvalidArgument);
 
             List<string> requested;
             try
@@ -262,16 +269,21 @@ public class IndexStatusTools
                 return McpResult.Fail(ex.Message, McpErrorCodes.InvalidArgument);
             }
             var kbs = await kbService.ListKnowledgeBasesAsync();
+            var key = scope.ServiceProvider.GetService<IHttpContextAccessor>()?.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
+            var allowedKbs = ApiKeyPermissionMatrix.GetEffectiveAllowedKnowledgeBases(key);
+            var allowedSources = ApiKeyPermissionMatrix.GetEffectiveAllowedSources(key);
+            if (allowedKbs != null && requested.Any(id => !allowedKbs.Contains(id, StringComparer.OrdinalIgnoreCase)))
+                return McpResult.Fail("指定的知识库范围不可用。", McpErrorCodes.Forbidden);
             var targetKbs = requested.Count > 0
                 ? kbs.Where(k => requested.Contains(k.Id, StringComparer.OrdinalIgnoreCase)).ToList()
-                : kbs.Where(k => k.Enabled).ToList();
+                : kbs.Where(k => k.Enabled && (allowedKbs == null || allowedKbs.Contains(k.Id, StringComparer.OrdinalIgnoreCase))).ToList();
 
             if (requested.Count > 0 && targetKbs.Count == 0)
                 return McpResult.Fail($"未找到指定知识库: {knowledgeBaseIds}", McpErrorCodes.KnowledgeBaseNotFound);
 
             // connectorId 必须能解析到具体连接器，否则过滤条件等同失效；
             // 直接报错而不是返回 0 条，调用方才能区分"没命中"与"参数错"。
-            if (!string.IsNullOrWhiteSpace(connectorId))
+            if (!string.IsNullOrWhiteSpace(connectorId) && allowedSources == null)
             {
                 var matched = false;
                 foreach (var kb in targetKbs)
@@ -295,7 +307,8 @@ public class IndexStatusTools
             foreach (var kb in targetKbs)
             {
                 var (docs, total) = await kbService.GetDocumentsAsync(
-                    kb.Id, page: 1, pageSize: effectiveLimit, search: pathKeyword, connectorId: connectorId);
+                    kb.Id, page: 1, pageSize: effectiveLimit, search: pathKeyword, connectorId: connectorId,
+                    name: name, nameMatch: match, allowedSources: allowedSources);
                 totalMatched += total;
                 if (rows.Count >= effectiveLimit) continue;
                 foreach (var d in docs)
@@ -307,6 +320,11 @@ public class IndexStatusTools
                         connectorId = d.ConnectorId,
                         documentId = d.Id,
                         sourceKey = d.SourceKey,
+                        fileName = d.FileName,
+                        title = d.Title,
+                        nameMatchField = d.NameMatchField,
+                        documentVersion = d.DocumentVersion,
+                        parseStatus = d.ParseStatus,
                         locator = d.Locator,
                         chunkCount = d.ChunkCount,
                         updatedAt = d.UpdatedAt
@@ -322,7 +340,9 @@ public class IndexStatusTools
                 appliedFilters = new
                 {
                     connectorId = string.IsNullOrWhiteSpace(connectorId) ? null : connectorId,
-                    pathKeyword = string.IsNullOrWhiteSpace(pathKeyword) ? null : pathKeyword
+                    pathKeyword = string.IsNullOrWhiteSpace(pathKeyword) ? null : pathKeyword,
+                    name = string.IsNullOrWhiteSpace(name) ? null : name,
+                    nameMatch = string.IsNullOrWhiteSpace(name) ? null : match.ToString().ToLowerInvariant()
                 },
                 requestedLimit = limit,
                 effectiveLimit,

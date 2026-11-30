@@ -25,7 +25,7 @@ axios.defaults.adapter=async config=>{
   if(config.signal?.aborted) abort.abort();
   const timer=config.timeout?setTimeout(cancel,config.timeout):null;
   try {
-    const headers=Object.fromEntries(Object.entries(config.headers.toJSON()).filter(([,v])=>v!=null));
+    const headers=Object.fromEntries(Object.entries(config.headers.toJSON()).filter(([k,v])=>v!=null && !(typeof FormData!=='undefined' && config.data instanceof FormData && k.toLowerCase()==='content-type')));
     const key=localStorage.getItem('reference_rag_api_key');
     const url=axios.getUri(config), target=new URL(url,location.href);
     if(key && target.host===location.host) headers['X-API-Key']=key;

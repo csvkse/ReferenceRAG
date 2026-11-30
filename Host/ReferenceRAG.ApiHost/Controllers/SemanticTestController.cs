@@ -14,6 +14,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [ApiExplorerSettings(IgnoreApi = true)]
 [Route("api/[controller]")]
+[RequireScope("search:benchmark", "Execute")]
 public class SemanticTestController : ControllerBase
 {
     private readonly IEmbeddingService _embeddingService;
@@ -38,6 +39,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 模型健康诊断探针 —— 用 3 个固定文本对验证向量质量
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("model-probe")]
     public async Task<ActionResult<ModelProbeResult>> ProbeModel()
     {
@@ -359,6 +361,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 获取可用测试套件
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("presets")]
     public ActionResult<List<PresetSuiteInfo>> GetPresetSuites()
     {
@@ -375,6 +378,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 获取长文本检索预设套件列表
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("retrieval-presets")]
     public ActionResult<List<RetrievalPresetSuiteInfo>> GetRetrievalPresetSuites()
     {
@@ -421,6 +425,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 获取长文本检索预设套件原始数据（用于前端加载并自定义编辑）
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("retrieval-preset/{suiteName}")]
     public ActionResult<LongTextTestRequest> GetRetrievalPresetData(string suiteName)
     {
@@ -451,6 +456,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 获取测试记录
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("records")]
     public async Task<ActionResult<List<TestRecord>>> GetRecords(
         [FromQuery] string? modelName = null,
@@ -464,6 +470,7 @@ public class SemanticTestController : ControllerBase
     /// <summary>
     /// 获取测试统计汇总
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("statistics")]
     public async Task<ActionResult<TestStatistics>> GetStatistics([FromQuery] string? modelName = null)
     {

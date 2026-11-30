@@ -34,6 +34,8 @@ param(
 
     [switch]$FrontendOnly,
 
+    [switch]$Force,
+
     [ValidateSet("", "cpu", "cuda", "intel", "rocm")]
     [string]$Hardware = "",
 
@@ -350,6 +352,18 @@ try {
     # Strategy 1: Instant Frontend Hot Sync (-FrontendOnly, 3-5 seconds)
     # ==========================================================================
     if ($FrontendOnly) {
+        if (-not $Force -and (Test-Path ".git")) {
+            $changedBackend = @(& git status --porcelain 2>$null | Where-Object {
+                $line = $_.Trim()
+                if (-not $line) { return $false }
+                $filePart = $line.Substring(2).Trim()
+                if ($filePart -match ' -> ') { $filePart = ($filePart -split ' -> ')[-1].Trim() }
+                return ($filePart -match '\.(cs|csproj|sln)$' -and $filePart -notmatch '^Business/ReferenceRAG\.Business/wwwroot/')
+            })
+            if ($changedBackend.Count -gt 0) {
+                throw "G-REL-1 Guard: -FrontendOnly refused because backend source files have uncommitted changes ($($changedBackend.Count) files, e.g. $($changedBackend[0])). Run full Dev deploy (-Mode Dev) or pass -Force if intentional."
+            }
+        }
         Write-Step "[HotSync] Packaging native ESM frontend (Business/wwwroot)..."
         $feBundle = "fe-bundle-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).tar.gz"
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -604,6 +618,23 @@ docker run -d \
 
             if ($isHealthy) {
                 Write-Success "ReferenceRAG is healthy and responding!"
+                # G-REL-1 Post-Deploy Contract Parity Smoke Check (never logs credentials)
+                try {
+                    $probeApiKey = if ($masterKey) { $masterKey } elseif ($envMap["REFERENCERAG_API_KEY"]) { $envMap["REFERENCERAG_API_KEY"] } elseif ($envMap["API_KEY"]) { $envMap["API_KEY"] } else { "" }
+                    $headerArg = if ($probeApiKey) { "-H `"X-API-Key: $probeApiKey`"" } else { "" }
+                    $metaProbe = Invoke-RemoteSsh "curl -sf --max-time 8 $headerArg http://127.0.0.1:${devPort}/api/apikeys/meta-catalog 2>/dev/null || true"
+                    if ($metaProbe -and $metaProbe -match '"code"\s*:\s*"ocr"') {
+                        Write-Success "G-REL-1 Parity Check: /api/apikeys/meta-catalog exposes 'ocr' module & catalogDigest."
+                    } elseif ($metaProbe) {
+                        Write-Warn "G-REL-1 Warning: /api/apikeys/meta-catalog responded without 'ocr' module."
+                    } else {
+                        Write-Warn "G-REL-1 Info: /api/apikeys/meta-catalog probe skipped or requires authenticated key."
+                    }
+                    $ocrCapCode = (Invoke-RemoteSsh "curl -s --max-time 8 -o /dev/null -w '%{http_code}' $headerArg http://127.0.0.1:${devPort}/api/ocr/capabilities 2>/dev/null || true").Trim()
+                    Write-Success "OCR Capabilities endpoint HTTP status: $ocrCapCode"
+                } catch {
+                    Write-Warn "G-REL-1 Post-deploy contract probe encountered non-fatal error: $($_.Exception.Message)"
+                }
             } else {
                 Write-Warn "Container did not report healthy within $maxWaitSec seconds. Logs:"
                 Invoke-RemoteSsh "docker logs --tail 25 $effectiveContainer"

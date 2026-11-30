@@ -27,6 +27,7 @@ public class ChatConfig
 
 [ApiController]
 [Route("api/chat")]
+[RequireScope("chat:read")]
 public class MafChatController : ControllerBase
 {
     private readonly MafChatService _chatService;
@@ -72,6 +73,7 @@ public class MafChatController : ControllerBase
     {
     }
 
+    [RequireScope("chat:completions", "Execute")]
     [HttpPost("sessions")]
     public ActionResult<CreateSessionResponse> CreateSession()
     {
@@ -85,6 +87,7 @@ public class MafChatController : ControllerBase
         return Ok(_chatService.GetSessionContextUsage(sessionId));
     }
 
+    [RequireScope("chat:completions", "Execute")]
     [HttpDelete("sessions/{sessionId}")]
     public ActionResult DeleteSession(string sessionId)
     {
@@ -104,6 +107,7 @@ public class MafChatController : ControllerBase
         return Ok(_chatService.GetToolDescriptions());
     }
 
+    [RequireScope("chat:completions", "Execute")]
     [HttpPost("stream")]
     public async Task StreamChat([FromBody] ChatStreamRequest request, CancellationToken ct)
     {
@@ -147,6 +151,7 @@ public class MafChatController : ControllerBase
         });
     }
 
+    [RequireScope("chat:completions", "Execute")]
     [HttpPost("config")]
     public ActionResult SaveConfig([FromBody] ChatConfig config)
     {

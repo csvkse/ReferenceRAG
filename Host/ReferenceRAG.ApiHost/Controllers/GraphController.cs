@@ -17,6 +17,7 @@ namespace ReferenceRAG.Service.Controllers;
 
 [ApiController]
 [Route("api/graph")]
+[RequireScope("search:read")]
 public class GraphController : ControllerBase
 {
     private readonly IGraphStore _graphStore;
@@ -66,6 +67,7 @@ public class GraphController : ControllerBase
     /// <summary>
     /// 独立重建知识图谱（支持指定知识库或全局）
     /// </summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("rebuild")]
     public async Task<IActionResult> StartRebuild([FromQuery] string? kbId = null)
     {
@@ -377,6 +379,7 @@ public class GraphController : ControllerBase
     }
 
     /// <summary>获取图谱重建状态（逐库）</summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("rebuild/status")]
     public ActionResult<object> GetRebuildStatus()
         => Ok(new
@@ -687,6 +690,7 @@ public class GraphController : ControllerBase
     }
 
     // ==================== 实体与关系人工干预 CRUD ====================
+    [RequireScope("index:write", "Execute")]
     [HttpPost("nodes")]
     public async Task<IActionResult> CreateOrUpdateNode(
         [FromBody] CreateOrUpdateGraphNodeDto request,
@@ -718,6 +722,7 @@ public class GraphController : ControllerBase
         return Ok(node);
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPut("nodes/{nodeId}")]
     public async Task<IActionResult> UpdateNode(
         string nodeId,
@@ -728,6 +733,7 @@ public class GraphController : ControllerBase
         return await CreateOrUpdateNode(request with { Id = nodeId }, kbId, ct);
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("nodes/{nodeId}")]
     public async Task<IActionResult> DeleteNode(
         string nodeId,
@@ -748,6 +754,7 @@ public class GraphController : ControllerBase
         return NoContent();
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("edges")]
     public async Task<IActionResult> CreateEdge(
         [FromBody] CreateOrDeleteGraphEdgeDto request,
@@ -779,6 +786,7 @@ public class GraphController : ControllerBase
         return Ok(edge);
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("edges")]
     public async Task<IActionResult> DeleteEdge(
         [FromQuery] string fromId,

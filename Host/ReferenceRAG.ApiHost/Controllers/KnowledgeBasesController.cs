@@ -17,6 +17,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [Route("api/knowledge-bases")]
 [RestrictKnowledgeBaseToFullSourceScope]
+[RequireScope("sources:read")]
 public class KnowledgeBasesController : ControllerBase
 {
     private readonly IKnowledgeBaseService _kbService;
@@ -93,6 +94,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(list);
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPost]
     public async Task<ActionResult<KnowledgeBaseDefinition>> CreateKnowledgeBase(
         [FromBody] CreateKnowledgeBaseRequest request,
@@ -161,6 +163,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(kb);
     }
 
+    [RequireScope("sources:write", "Dangerous")]
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeleteKnowledgeBase(string id, CancellationToken ct)
     {
@@ -192,6 +195,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(connectors);
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPost("{id}/connectors")]
     public async Task<ActionResult<ConnectorDefinition>> AddConnector(
         string id,
@@ -220,6 +224,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("sources:write", "Dangerous")]
     [HttpDelete("{id}/connectors/{connectorId}")]
     public async Task<IActionResult> DeleteConnector(
         string id,
@@ -235,6 +240,7 @@ public class KnowledgeBasesController : ControllerBase
         return NoContent();
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPut("{id}")]
     public async Task<ActionResult<KnowledgeBaseDefinition>> UpdateKnowledgeBase(
         string id,
@@ -261,6 +267,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPatch("{id}/toggle")]
     public async Task<IActionResult> ToggleKnowledgeBase(
         string id,
@@ -272,6 +279,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(new { success = true, id, enabled = request.Enabled });
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPut("{id}/connectors/{connectorId}")]
     public async Task<ActionResult<ConnectorDefinition>> UpdateConnector(
         string id,
@@ -299,6 +307,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPost("embedding-specs")]
     public async Task<ActionResult<EmbeddingSpec>> CreateEmbeddingSpec(
         [FromBody] EmbeddingSpec spec,
@@ -312,6 +321,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(target);
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPut("embedding-specs/{specId}")]
     public async Task<ActionResult<EmbeddingSpec>> UpdateEmbeddingSpec(
         string specId,
@@ -323,6 +333,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(target);
     }
 
+    [RequireScope("sources:write", "Dangerous")]
     [HttpDelete("embedding-specs/{specId}")]
     public async Task<IActionResult> DeleteEmbeddingSpec(
         string specId,
@@ -349,6 +360,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(spec);
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPost("chunking-specs")]
     public async Task<ActionResult<ChunkingSpec>> CreateChunkingSpec(
         [FromBody] ChunkingSpec spec,
@@ -362,6 +374,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(target);
     }
 
+    [RequireScope("sources:write", "Execute")]
     [HttpPut("chunking-specs/{specId}")]
     public async Task<ActionResult<ChunkingSpec>> UpdateChunkingSpec(
         string specId,
@@ -373,6 +386,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(target);
     }
 
+    [RequireScope("sources:write", "Dangerous")]
     [HttpDelete("chunking-specs/{specId}")]
     public async Task<IActionResult> DeleteChunkingSpec(
         string specId,
@@ -389,6 +403,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 查询词法倒排索引状态（O(1) 裁决，不触发任何构建）。
     /// 返回 Absent/Stale 表示当前读路径已降级为关键词扫描，后台 Worker 正在补齐。
     /// </summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/lexical-index")]
     public async Task<ActionResult<LexicalIndexStatusInfo>> GetLexicalIndexStatus(string id, CancellationToken ct)
     {
@@ -409,6 +424,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 手动触发词法索引补齐（运维/验收用）。分批构建 + 检查点续传，可重复调用（幂等）。
     /// <paramref name="rebuild"/>=true 时先清空词法表再全量重建，用于清理历史重复行或强制重分词。
     /// </summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/lexical-index/backfill")]
     public async Task<ActionResult<LexicalIndexBackfillResult>> BackfillLexicalIndex(
         string id,
@@ -440,6 +456,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 清理词法索引中的重复行/孤儿行（运维用）。FTS5 无唯一约束，历史并发补齐会留下重复行，
     /// 重复行会让倒排表与 df 虚高、bm25 打分失真、查询耗时成倍放大。
     /// </summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/lexical-index/repair")]
     public async Task<ActionResult<object>> RepairLexicalIndex(string id, CancellationToken ct)
     {
@@ -466,6 +483,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     // ==================== 配置偏离诊断与蓝绿影子重构索引 ====================
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/drift")]
     public async Task<ActionResult<ConfigDriftResult>> CheckConfigDrift(string id, CancellationToken ct)
     {
@@ -484,6 +502,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 蓝绿影子重构索引（作业化）：校验 + 单飞占位后立即 202 返回 Queued 作业，
     /// 实际编码在独立后台任务执行，与 HTTP 请求生命周期解耦（根治 60s 超时 + RequestAborted 取消）。
     /// </summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/reindex")]
     public async Task<ActionResult<JobDefinition>> TriggerModelReindex(
         string id,
@@ -515,6 +534,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     /// <summary>重构作业面板状态：活跃作业 + 向量代次/影子/旧代表信息（前端进度抽屉轮询）。</summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/reindex/status")]
     public async Task<ActionResult<ReindexJobStatus>> GetReindexStatus(string id, CancellationToken ct)
     {
@@ -530,6 +550,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     /// <summary>回滚到上一代向量索引（保留的 chunk_vectors_old 存在时可用）。</summary>
+    [RequireScope("index:write", "Dangerous")]
     [HttpPost("{id}/reindex/rollback")]
     public async Task<ActionResult<KnowledgeBaseDefinition>> RollbackModelReindex(string id, CancellationToken ct)
     {
@@ -557,6 +578,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/rechunk")]
     public async Task<ActionResult<RechunkResult>> TriggerRechunk(
         string id,
@@ -587,6 +609,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpPost("{id}/unbind-model")]
     public async Task<ActionResult<KnowledgeBaseDefinition>> UnbindModel(
         string id,
@@ -609,6 +632,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     // ==================== 文档增删改查 ====================
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/documents")]
     public async Task<IActionResult> GetDocuments(
         string id,
@@ -616,17 +640,24 @@ public class KnowledgeBasesController : ControllerBase
         [FromQuery] int pageSize = 50,
         [FromQuery] string? search = null,
         [FromQuery] string? connectorId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        [FromQuery] string? name = null,
+        [FromQuery] DocumentNameMatch nameMatch = DocumentNameMatch.Contains)
     {
         var key = ControllerContext.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
         if (key != null && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, id))
         {
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "无权访问指定的知识库" });
         }
-        var (docs, total) = await _kbService.GetDocumentsAsync(id, page, pageSize, search, connectorId, ct);
+        if (!Enum.IsDefined(nameMatch) || name is { Length: > 256 })
+            return BadRequest(new { message = "name 最长 256 字符，nameMatch 可为 exact、prefix 或 contains。" });
+        var allowedSources = ApiKeyPermissionMatrix.GetEffectiveAllowedSources(key);
+        var (docs, total) = await _kbService.GetDocumentsAsync(id, page, pageSize, search, connectorId, ct,
+            name, nameMatch, allowedSources);
         return Ok(new { items = docs, total, page, pageSize });
     }
 
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/documents/{docId}")]
     public async Task<ActionResult<KnowledgeBaseDocumentRecord>> GetDocument(
         string id,
@@ -638,6 +669,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(doc);
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("{id}/documents/{docId}")]
     public async Task<IActionResult> DeleteDocument(
         string id,
@@ -649,6 +681,7 @@ public class KnowledgeBasesController : ControllerBase
         return NoContent();
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/documents/{docId}/rechunk")]
     public async Task<ActionResult<RechunkDocumentResult>> RechunkDocument(
         string id,
@@ -658,6 +691,15 @@ public class KnowledgeBasesController : ControllerBase
         [FromQuery] int? maxPages = null,
         CancellationToken ct = default)
     {
+        if (enableOcr && HttpContext?.Items["CurrentApiKey"] is ApiKeyEntity callerKey &&
+            !ApiKeyPermissionMatrix.HasScope(callerKey, "ocr:recognize"))
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new
+            {
+                error = "启用文档 OCR 重切片需要额外权限作用域: ocr:recognize"
+            });
+        }
+
         try
         {
             var result = await _kbService.RechunkDocumentAsync(id, docId, enableOcr, startPage, maxPages, ct);
@@ -673,6 +715,8 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("ocr:recognize", "Execute")]
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/documents/{docId}/ocr")]
     public async Task<ActionResult<RechunkDocumentResult>> OcrDocument(
         string id,
@@ -696,6 +740,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/documents")]
     public async Task<ActionResult<KnowledgeBaseDocumentRecord>> CreateDocument(
         string id,
@@ -719,6 +764,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     // ==================== 切片增删改查 (HITL) ====================
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/chunks")]
     public async Task<IActionResult> GetChunks(
         string id,
@@ -734,10 +780,12 @@ public class KnowledgeBasesController : ControllerBase
         {
             return StatusCode(StatusCodes.Status403Forbidden, new { message = "无权访问指定的知识库" });
         }
-        var (chunks, total) = await _kbService.GetChunksAsync(id, documentId, page, pageSize, search, enabledOnly, ct);
+        var (chunks, total) = await _kbService.GetChunksAsync(id, documentId, page, pageSize, search, enabledOnly, ct,
+            ApiKeyPermissionMatrix.GetEffectiveAllowedSources(key));
         return Ok(new { items = chunks, total, page, pageSize });
     }
 
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/chunks/{chunkId}")]
     public async Task<ActionResult<KnowledgeBaseChunkRecord>> GetChunk(
         string id,
@@ -749,6 +797,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(chunk);
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/chunks")]
     public async Task<ActionResult<KnowledgeBaseChunkRecord>> CreateChunk(
         string id,
@@ -761,6 +810,7 @@ public class KnowledgeBasesController : ControllerBase
         return CreatedAtAction(nameof(GetChunk), new { id, chunkId = created.Id }, created);
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPut("{id}/chunks/{chunkId}")]
     public async Task<ActionResult<KnowledgeBaseChunkRecord>> UpdateChunk(
         string id,
@@ -775,6 +825,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(updated);
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPatch("{id}/chunks/{chunkId}/toggle")]
     public async Task<IActionResult> ToggleChunk(
         string id,
@@ -787,6 +838,7 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(new { success = true, chunkId, enabled = request.Enabled });
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("{id}/chunks/{chunkId}")]
     public async Task<IActionResult> DeleteChunk(
         string id,
@@ -798,6 +850,7 @@ public class KnowledgeBasesController : ControllerBase
         return NoContent();
     }
 
+    [RequireScope("index:read", "Read")]
     [HttpGet("{id}/connectors/{connectorId}/reconciliation")]
     public async Task<ActionResult<FolderReconciliationPreview>> PreviewFolderReconciliation(
         string id, string connectorId, [FromQuery] bool includeExcluded, CancellationToken ct,
@@ -822,6 +875,7 @@ public class KnowledgeBasesController : ControllerBase
         }
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/jobs")]
     public async Task<ActionResult<JobDefinition>> TriggerSyncJob(
         string id,
@@ -862,6 +916,7 @@ public class KnowledgeBasesController : ControllerBase
     // ==================== P2：挂载漂移对账（remaining-plan §1.2 / §1.3） ====================
 
     /// <summary>手动触发一次对账（首版只读，只产出报告，不修改任何数据）。</summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("reconcile")]
     public async Task<ActionResult<SourceLinkReconcileReport>> Reconcile(CancellationToken ct)
     {
@@ -871,6 +926,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     /// <summary>读取定时作业最近一次对账结果；尚未运行时返回 null。</summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("reconcile/latest")]
     public ActionResult<SourceLinkReconcileReport?> GetLatestReconcile()
         => Ok(_reconciliationState?.Latest);
@@ -879,6 +935,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 确认重绑：把漂移连接器指向用户选定的新目录，保留 connectorId 与已索引语料。
     /// 仅更新 target_path / path_key；目标被占用时返回 409，不自动 detach/attach。
     /// </summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("reconcile/rebind")]
     public async Task<ActionResult> RebindConnector(
         [FromBody] RebindConnectorRequest request,
@@ -941,6 +998,7 @@ public class KnowledgeBasesController : ControllerBase
     /// 一键清理孤儿连接器。默认 purgeData=false 只删 catalog 记录（保守），
     /// 显式传 true 才调用 PurgeConnectorDataAsync 级联清空该连接器的文档/切片/索引。
     /// </summary>
+    [RequireScope("index:write", "Dangerous")]
     [HttpPost("reconcile/cleanup")]
     public async Task<ActionResult> CleanupOrphanConnector(
         [FromBody] CleanupOrphanRequest request,
@@ -999,6 +1057,7 @@ public class KnowledgeBasesController : ControllerBase
     }
 
     /// <summary>最近关联事件（可观测性：SourceLinked / ConnectorDetached / SourceRemoved）。</summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("link-events")]
     public ActionResult<IReadOnlyList<SourceLinkEvent>> GetLinkEvents([FromQuery] int take = 50)
         => Ok(_eventPublisher?.Recent(take) ?? (IReadOnlyList<SourceLinkEvent>)Array.Empty<SourceLinkEvent>());
@@ -1036,6 +1095,7 @@ public sealed class RestrictKnowledgeBaseToFullSourceScopeAttribute : Attribute,
 [ApiController]
 [Route("api/jobs")]
 [RestrictKnowledgeBaseToFullSourceScope]
+[RequireScope("index:read", "Read")]
 public class JobsController : ControllerBase
 {
     private readonly IKnowledgeBaseService _kbService;
@@ -1085,6 +1145,7 @@ public class JobsController : ControllerBase
         return Ok(history);
     }
 
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{id}/cancel")]
     public async Task<IActionResult> CancelJob(string id, CancellationToken ct)
     {
@@ -1093,6 +1154,7 @@ public class JobsController : ControllerBase
         return Ok(new { message = "已发送取消请求", jobId = id });
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("{id}")]
     public async Task<IActionResult> DeleteJob(string id, CancellationToken ct)
     {
@@ -1101,6 +1163,7 @@ public class JobsController : ControllerBase
         return NoContent();
     }
 
+    [RequireScope("index:write", "Dangerous")]
     [HttpPost("prune")]
     public async Task<ActionResult> PruneJobs(
         [FromQuery] string? knowledgeBaseId,
@@ -1118,6 +1181,7 @@ public class JobsController : ControllerBase
 /// </summary>
 [ApiController]
 [Route("api/knowledge-base-search")]
+[RequireScope("search:read", "Read")]
 public class KnowledgeBaseSearchController : ControllerBase
 {
     private readonly IKnowledgeBaseSearchService _searchService;
@@ -1229,6 +1293,7 @@ public class KnowledgeBaseSearchController : ControllerBase
 /// </summary>
 [ApiController]
 [Route("api/knowledge-evidence")]
+[RequireScope("search:read", "Read")]
 public class KnowledgeEvidenceController : ControllerBase
 {
     private readonly IKnowledgeBaseSearchService _searchService;

@@ -1089,8 +1089,9 @@ const component = /*@__PURE__*/ _defineComponent({
             chunkPage.value = 1;
             docPage.value = 1;
             docSearch.value = '';
+            lexicalStatus.value = null;
             showExplorerDrawer.value = true;
-            await Promise.all([loadExplorerDocuments(), loadExplorerChunks()]);
+            await Promise.all([loadExplorerDocuments(), loadExplorerChunks(), loadLexicalStatus(kb.id)]);
         };
 
         const loadExplorerDocuments = async () => {
@@ -1333,6 +1334,343 @@ const component = /*@__PURE__*/ _defineComponent({
             });
         };
 
+        // ==================== 规格库治理 (EmbeddingSpec / ChunkingSpec CRUD) ====================
+        const showSpecsModal = ref(false);
+        const specsTab = ref('embedding');
+        const savingSpec = ref(false);
+        const createEmptyEmbeddingSpecForm = () => ({
+            id: '',
+            modelName: '',
+            dimension: 1024,
+            metric: 'cosine',
+            maxTokens: 512,
+            queryPrefix: '',
+            documentPrefix: '',
+            enableDualChannel: false,
+            ingestionBackend: '',
+            ingestionBaseUrl: '',
+            ingestionApiKey: '',
+            searchBackend: '',
+            isEdit: false
+        });
+        const createEmptyChunkingSpecForm = () => ({
+            id: '',
+            mode: 'Adaptive',
+            strategyType: 'Balanced',
+            adaptiveLevel: 'Level2',
+            maxTokens: 512,
+            minTokens: 50,
+            overlapTokens: 50,
+            targetWindowUtilizationPercent: 70,
+            preserveCodeBlocks: true,
+            preserveTables: true,
+            preserveHeadings: true,
+            isEdit: false
+        });
+        const embeddingSpecForm = ref(createEmptyEmbeddingSpecForm());
+        const chunkingSpecForm = ref(createEmptyChunkingSpecForm());
+
+        const openSpecsModal = async () => {
+            showSpecsModal.value = true;
+            await Promise.all([loadEmbeddingSpecs(), loadChunkingSpecs()]);
+        };
+        const resetEmbeddingSpecForm = () => { embeddingSpecForm.value = createEmptyEmbeddingSpecForm(); };
+        const editEmbeddingSpec = (spec) => {
+            embeddingSpecForm.value = {
+                id: spec.id || '',
+                modelName: spec.modelName || '',
+                dimension: spec.dimension || 1024,
+                metric: spec.metric || 'cosine',
+                maxTokens: spec.maxTokens || 512,
+                queryPrefix: spec.queryPrefix || '',
+                documentPrefix: spec.documentPrefix || '',
+                enableDualChannel: Boolean(spec.enableDualChannel),
+                ingestionBackend: spec.ingestionBackend || '',
+                ingestionBaseUrl: spec.ingestionBaseUrl || '',
+                ingestionApiKey: spec.ingestionApiKey || '',
+                searchBackend: spec.searchBackend || '',
+                isEdit: true
+            };
+        };
+        const handleSaveEmbeddingSpec = async () => {
+            if (!embeddingSpecForm.value.modelName?.trim()) {
+                message.warning('请填写模型标识 (ModelName)');
+                return;
+            }
+            savingSpec.value = true;
+            try {
+                const f = embeddingSpecForm.value;
+                const payload = {
+                    id: f.id?.trim() || '',
+                    modelName: f.modelName.trim(),
+                    dimension: Number(f.dimension || 1024),
+                    metric: f.metric || 'cosine',
+                    queryPrefix: f.queryPrefix?.trim() || null,
+                    documentPrefix: f.documentPrefix?.trim() || null,
+                    maxTokens: Number(f.maxTokens || 512),
+                    enableDualChannel: Boolean(f.enableDualChannel),
+                    ingestionBackend: f.ingestionBackend?.trim() || null,
+                    ingestionBaseUrl: f.ingestionBaseUrl?.trim() || null,
+                    ingestionApiKey: f.ingestionApiKey?.trim() || null,
+                    searchBackend: f.searchBackend?.trim() || null
+                };
+                if (f.isEdit && f.id) {
+                    await knowledgeBasesApi.updateEmbeddingSpec(f.id, payload);
+                    message.success(`嵌入规格 "${f.id}" 已更新`);
+                } else {
+                    await knowledgeBasesApi.createEmbeddingSpec(payload);
+                    message.success('嵌入规格已创建');
+                }
+                resetEmbeddingSpecForm();
+                await loadEmbeddingSpecs();
+            } catch (err) {
+                message.error('保存嵌入规格失败: ' + (err.response?.data?.message || err.message));
+            } finally {
+                savingSpec.value = false;
+            }
+        };
+        const handleDeleteEmbeddingSpec = async (specId) => {
+            try {
+                await knowledgeBasesApi.deleteEmbeddingSpec(specId);
+                message.success(`已删除嵌入规格 "${specId}"`);
+                await loadEmbeddingSpecs();
+            } catch (err) {
+                message.error('删除嵌入规格失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+
+        const resetChunkingSpecForm = () => { chunkingSpecForm.value = createEmptyChunkingSpecForm(); };
+        const editChunkingSpec = (spec) => {
+            chunkingSpecForm.value = {
+                id: spec.id || '',
+                mode: spec.mode || 'Adaptive',
+                strategyType: spec.strategyType || 'Balanced',
+                adaptiveLevel: spec.adaptiveLevel || 'Level2',
+                maxTokens: spec.maxTokens ?? 512,
+                minTokens: spec.minTokens ?? 50,
+                overlapTokens: spec.overlapTokens ?? 50,
+                targetWindowUtilizationPercent: spec.targetWindowUtilizationPercent ?? 70,
+                preserveCodeBlocks: spec.preserveCodeBlocks !== false,
+                preserveTables: spec.preserveTables !== false,
+                preserveHeadings: spec.preserveHeadings !== false,
+                isEdit: true
+            };
+        };
+        const handleSaveChunkingSpec = async () => {
+            if (!chunkingSpecForm.value.strategyType?.trim()) {
+                message.warning('请填写策略类型 (StrategyType)');
+                return;
+            }
+            savingSpec.value = true;
+            try {
+                const f = chunkingSpecForm.value;
+                const payload = {
+                    id: f.id?.trim() || '',
+                    mode: f.mode || 'Adaptive',
+                    strategyType: f.strategyType.trim(),
+                    adaptiveLevel: f.adaptiveLevel || 'Level2',
+                    maxTokens: Number(f.maxTokens || 512),
+                    minTokens: Number(f.minTokens || 50),
+                    overlapTokens: Number(f.overlapTokens ?? 50),
+                    targetWindowUtilizationPercent: Number(f.targetWindowUtilizationPercent || 70),
+                    preserveCodeBlocks: Boolean(f.preserveCodeBlocks),
+                    preserveTables: Boolean(f.preserveTables),
+                    preserveHeadings: Boolean(f.preserveHeadings)
+                };
+                if (f.isEdit && f.id) {
+                    await knowledgeBasesApi.updateChunkingSpec(f.id, payload);
+                    message.success(`分段规格 "${f.id}" 已更新`);
+                } else {
+                    await knowledgeBasesApi.createChunkingSpec(payload);
+                    message.success('分段规格已创建');
+                }
+                resetChunkingSpecForm();
+                await loadChunkingSpecs();
+            } catch (err) {
+                message.error('保存分段规格失败: ' + (err.response?.data?.message || err.message));
+            } finally {
+                savingSpec.value = false;
+            }
+        };
+        const handleDeleteChunkingSpec = async (specId) => {
+            try {
+                await knowledgeBasesApi.deleteChunkingSpec(specId);
+                message.success(`已删除分段规格 "${specId}"`);
+                await loadChunkingSpecs();
+            } catch (err) {
+                message.error('删除分段规格失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+
+        // ==================== 挂载漂移对账与关联事件审计 ====================
+        const showAuditModal = ref(false);
+        const auditLoading = ref(false);
+        const reconciling = ref(false);
+        const reconcileReport = ref(null);
+        const linkEvents = ref([]);
+        const rebindDrafts = ref({});
+
+        const loadAuditData = async () => {
+            auditLoading.value = true;
+            try {
+                const [repRes, evtRes] = await Promise.allSettled([
+                    knowledgeBasesApi.getLatestReconcile(),
+                    knowledgeBasesApi.getLinkEvents(50)
+                ]);
+                if (repRes.status === 'fulfilled') reconcileReport.value = repRes.value?.data || null;
+                if (evtRes.status === 'fulfilled') linkEvents.value = evtRes.value?.data || [];
+            } catch (err) {
+                console.warn('获取对账与事件失败:', err);
+            } finally {
+                auditLoading.value = false;
+            }
+        };
+        const openAuditModal = async () => {
+            showAuditModal.value = true;
+            await loadAuditData();
+        };
+        const runReconcileNow = async () => {
+            reconciling.value = true;
+            try {
+                const res = await knowledgeBasesApi.reconcile();
+                reconcileReport.value = res.data || null;
+                const evtRes = await knowledgeBasesApi.getLinkEvents(50);
+                linkEvents.value = evtRes.data || [];
+                message.success('已完成挂载对账扫描');
+            } catch (err) {
+                message.error('执行对账失败: ' + (err.response?.data?.message || err.message));
+            } finally {
+                reconciling.value = false;
+            }
+        };
+        const handleRebindIssue = async (issue, candidatePath = null) => {
+            const targetPath = (candidatePath || rebindDrafts.value[issue.connectorId] || '').trim();
+            if (!targetPath) {
+                message.warning('请输入或选择要重绑的新目录路径');
+                return;
+            }
+            try {
+                await knowledgeBasesApi.rebindConnector({
+                    knowledgeBaseId: issue.knowledgeBaseId,
+                    connectorId: issue.connectorId,
+                    targetPath
+                });
+                message.success('连接器重绑成功');
+                await Promise.all([runReconcileNow(), loadKnowledgeBases()]);
+            } catch (err) {
+                message.error('重绑失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+        const handleCleanupOrphanIssue = async (issue, purgeData = false) => {
+            try {
+                await knowledgeBasesApi.cleanupOrphan({
+                    knowledgeBaseId: issue.knowledgeBaseId,
+                    connectorId: issue.connectorId,
+                    purgeData
+                });
+                message.success('已清理失效连接器');
+                await Promise.all([runReconcileNow(), loadKnowledgeBases()]);
+            } catch (err) {
+                message.error('清理失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+
+        // ==================== 知识库作业中心 & 历史清理 ====================
+        const showKbJobsModal = ref(false);
+        const kbJobsLoading = ref(false);
+        const kbActiveJobs = ref([]);
+        const kbHistoryJobs = ref([]);
+
+        const loadKbJobsModal = async () => {
+            kbJobsLoading.value = true;
+            try {
+                const [actRes, histRes] = await Promise.allSettled([
+                    knowledgeBasesApi.getActiveJobs(),
+                    knowledgeBasesApi.getJobHistory()
+                ]);
+                if (actRes.status === 'fulfilled') kbActiveJobs.value = actRes.value?.data || [];
+                if (histRes.status === 'fulfilled') kbHistoryJobs.value = histRes.value?.data || [];
+            } finally {
+                kbJobsLoading.value = false;
+            }
+        };
+        const openKbJobsModal = async () => {
+            showKbJobsModal.value = true;
+            await loadKbJobsModal();
+        };
+        const handleCancelKbJob = async (jobId) => {
+            try {
+                await knowledgeBasesApi.cancelJob(jobId);
+                message.success('已发送取消指令');
+                await loadKbJobsModal();
+            } catch (err) {
+                message.error('取消失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+        const handleDeleteKbJob = async (jobId) => {
+            try {
+                await knowledgeBasesApi.deleteJob(jobId);
+                message.success('作业记录已删除');
+                await loadKbJobsModal();
+            } catch (err) {
+                message.error('删除失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+        const handlePruneKbJobs = async (daysOlderThan = null) => {
+            try {
+                const params = daysOlderThan != null ? { daysOlderThan } : {};
+                const res = await knowledgeBasesApi.pruneJobs(params);
+                message.success(`已清理 ${res.data?.prunedCount ?? 0} 条历史作业记录`);
+                await loadKbJobsModal();
+            } catch (err) {
+                message.error('清理作业历史失败: ' + (err.response?.data?.message || err.message));
+            }
+        };
+
+        // ==================== Explorer 词法倒排索引诊断与修复 ====================
+        const lexicalStatus = ref(null);
+        const lexicalLoading = ref(false);
+        const lexicalMutating = ref(false);
+
+        const loadLexicalStatus = async (kbId = explorerKb.value?.id) => {
+            if (!kbId) return;
+            lexicalLoading.value = true;
+            try {
+                const res = await knowledgeBasesApi.getLexicalIndexStatus(kbId);
+                lexicalStatus.value = res.data || null;
+            } catch (err) {
+                console.warn('获取词法倒排状态失败:', err);
+            } finally {
+                lexicalLoading.value = false;
+            }
+        };
+        const handleBackfillLexical = async (rebuild = false) => {
+            if (!explorerKb.value) return;
+            lexicalMutating.value = true;
+            try {
+                await knowledgeBasesApi.backfillLexicalIndex(explorerKb.value.id, { batchSize: 500, rebuild });
+                message.success(rebuild ? '词法索引已全量重建' : '词法索引增量补齐完成');
+                await loadLexicalStatus(explorerKb.value.id);
+            } catch (err) {
+                message.error('词法索引补齐失败: ' + (err.response?.data?.message || err.message));
+            } finally {
+                lexicalMutating.value = false;
+            }
+        };
+        const handleRepairLexical = async () => {
+            if (!explorerKb.value) return;
+            lexicalMutating.value = true;
+            try {
+                const res = await knowledgeBasesApi.repairLexicalIndex(explorerKb.value.id);
+                message.success(`修复完成：清理重复行 ${res.data?.removedRows ?? 0} 条`);
+                await loadLexicalStatus(explorerKb.value.id);
+            } catch (err) {
+                message.error('词法索引修复失败: ' + (err.response?.data?.message || err.message));
+            } finally {
+                lexicalMutating.value = false;
+            }
+        };
+
         onMounted(async () => {
             await JobCenter.initialize();
             unbindKbRefresh = JobCenter.registerRefresher('knowledge_bases', () => loadKnowledgeBases());
@@ -1372,6 +1710,10 @@ const component = /*@__PURE__*/ _defineComponent({
             chunks, loadingChunks, chunkSearch, chunkDocFilter, chunkEnabledOnly, chunkPage, chunkPageSize, chunkTotal, loadExplorerChunks,
             editingChunkId, editingChunkText, recomputeEmbeddingImmediately, savingChunk, startEditChunk, cancelEditChunk, saveEditChunk,
             handleToggleChunk, handleDeleteChunk, showAddChunkModal, addingChunk, newChunkForm, handleAddChunk, showAddDocModal, addingDoc, newDocForm, handleAddDoc,
+            showSpecsModal, specsTab, savingSpec, embeddingSpecForm, chunkingSpecForm, openSpecsModal, resetEmbeddingSpecForm, editEmbeddingSpec, handleSaveEmbeddingSpec, handleDeleteEmbeddingSpec, resetChunkingSpecForm, editChunkingSpec, handleSaveChunkingSpec, handleDeleteChunkingSpec,
+            showAuditModal, auditLoading, reconciling, reconcileReport, linkEvents, rebindDrafts, openAuditModal, runReconcileNow, handleRebindIssue, handleCleanupOrphanIssue,
+            showKbJobsModal, kbJobsLoading, kbActiveJobs, kbHistoryJobs, openKbJobsModal, loadKbJobsModal, handleCancelKbJob, handleDeleteKbJob, handlePruneKbJobs,
+            lexicalStatus, lexicalLoading, lexicalMutating, loadLexicalStatus, handleBackfillLexical, handleRepairLexical,
             get CreateOutline() { return CreateOutline; },
             get DocumentTextOutline() { return DocumentTextOutline; },
             get CheckmarkCircleOutline() { return CheckmarkCircleOutline; },
@@ -1414,7 +1756,19 @@ component.template = `
     <n-card>
       <n-page-header title="知识库管理 (Physical Knowledge Bases)" subtitle="物理单库隔离 (kb.db) 架构，支持按库独立绑定本地/线上模型，彻底告别单库维度混杂">
         <template #extra>
-          <n-space>
+          <n-space style="flex-wrap: wrap;">
+            <n-button secondary @click="openSpecsModal">
+              <template #icon><n-icon :component="SettingsOutline" /></template>
+              规格管理
+            </n-button>
+            <n-button secondary @click="openAuditModal">
+              <template #icon><n-icon :component="GridOutline" /></template>
+              挂载审计
+            </n-button>
+            <n-button secondary @click="openKbJobsModal">
+              <template #icon><n-icon :component="LayersOutline" /></template>
+              作业与清理
+            </n-button>
             <n-button @click="loadKnowledgeBases" :loading="loading">
               <template #icon><n-icon :component="RefreshOutline" /></template>
               刷新
@@ -2204,6 +2558,36 @@ component.template = `
               />
             </n-space>
           </n-tab-pane>
+
+          <!-- 词法倒排索引诊断与修复 -->
+          <n-tab-pane name="lexical" tab="词法倒排自检">
+            <n-space vertical :size="14">
+              <n-space justify="space-between" align="center" style="flex-wrap: wrap;">
+                <n-space align="center">
+                  <n-button size="small" secondary :loading="lexicalLoading" @click="loadLexicalStatus()">刷新索引状态</n-button>
+                  <n-button size="small" type="primary" secondary :loading="lexicalMutating" @click="handleBackfillLexical(false)">增量补齐 Backfill</n-button>
+                  <n-popconfirm @positive-click="handleBackfillLexical(true)">
+                    <template #trigger>
+                      <n-button size="small" type="warning" secondary :loading="lexicalMutating">全量重建索引</n-button>
+                    </template>
+                    确定清空并全量重建当前知识库的 FTS5 词法倒排索引吗？
+                  </n-popconfirm>
+                  <n-button size="small" type="info" secondary :loading="lexicalMutating" @click="handleRepairLexical">去重与段合并 (Repair)</n-button>
+                </n-space>
+              </n-space>
+              <n-spin :show="lexicalLoading">
+                <n-empty v-if="!lexicalStatus" description="暂未读取到词法倒排状态" />
+                <n-descriptions v-else :column="2" size="small" label-placement="left" bordered>
+                  <n-descriptions-item label="状态">
+                    <n-tag size="small" :type="lexicalStatus.status === 'Ready' ? 'success' : 'warning'">{{ lexicalStatus.status }}</n-tag>
+                  </n-descriptions-item>
+                  <n-descriptions-item label="分词器版本">{{ lexicalStatus.tokenizerVersion || '-' }}</n-descriptions-item>
+                  <n-descriptions-item label="已建索引切片">{{ lexicalStatus.indexedCount ?? 0 }} / {{ lexicalStatus.chunkCount ?? 0 }} ({{ lexicalStatus.progressPercent ?? 100 }}%)</n-descriptions-item>
+                  <n-descriptions-item label="代次 (Content / Lexical)">{{ lexicalStatus.contentGeneration ?? 0 }} / {{ lexicalStatus.lexicalGeneration ?? 0 }}</n-descriptions-item>
+                </n-descriptions>
+              </n-spin>
+            </n-space>
+          </n-tab-pane>
         </n-tabs>
       </n-drawer-content>
     </n-drawer>
@@ -2249,6 +2633,215 @@ component.template = `
           <n-button type="primary" :loading="addingDoc" @click="handleAddDoc">确认录入并切片</n-button>
         </n-space>
       </template>
+    </n-modal>
+
+    <!-- 规格库管理模态框 (EmbeddingSpec & ChunkingSpec) -->
+    <n-modal v-model:show="showSpecsModal" preset="card" title="嵌入模型与分段策略规格库 (Specs CRUD)" style="width: 880px; max-width: 95vw;">
+      <n-tabs v-model:value="specsTab" type="line">
+        <n-tab-pane name="embedding" tab="嵌入规格 (EmbeddingSpec)">
+          <n-space vertical :size="14">
+            <n-list size="small" bordered style="max-height: 220px; overflow-y: auto;">
+              <n-list-item v-for="spec in embeddingSpecs" :key="spec.id">
+                <n-space justify="space-between" align="center" style="width: 100%;">
+                  <div>
+                    <strong>{{ spec.modelName }}</strong> <n-text depth="3">({{ spec.id }})</n-text>
+                    <n-tag size="tiny" type="info" style="margin-left: 6px;">{{ spec.dimension }}d / {{ spec.metric }}</n-tag>
+                    <n-tag v-if="spec.enableDualChannel" size="tiny" type="warning" style="margin-left: 4px;">双通道</n-tag>
+                  </div>
+                  <n-space size="small">
+                    <n-button size="tiny" secondary @click="editEmbeddingSpec(spec)">编辑</n-button>
+                    <n-popconfirm v-if="spec.id !== 'spec_lexical_only'" @positive-click="handleDeleteEmbeddingSpec(spec.id)">
+                      <template #trigger>
+                        <n-button size="tiny" type="error" secondary>删除</n-button>
+                      </template>
+                      确定删除嵌入规格 {{ spec.id }} 吗？
+                    </n-popconfirm>
+                  </n-space>
+                </n-space>
+              </n-list-item>
+            </n-list>
+            <n-divider style="margin: 4px 0">{{ embeddingSpecForm.isEdit ? '编辑规格: ' + embeddingSpecForm.id : '新建嵌入规格' }}</n-divider>
+            <n-form label-placement="left" label-width="110" size="small">
+              <n-space style="flex-wrap: wrap;" :size="10">
+                <n-form-item label="规格 ID"><n-input v-model:value="embeddingSpecForm.id" :disabled="embeddingSpecForm.isEdit" placeholder="留空自动生成" style="width: 180px" /></n-form-item>
+                <n-form-item label="模型名" required><n-input v-model:value="embeddingSpecForm.modelName" placeholder="如 bge-m3 或 text-embedding-3" style="width: 220px" /></n-form-item>
+                <n-form-item label="维度"><n-input-number v-model:value="embeddingSpecForm.dimension" :min="0" :max="8192" style="width: 120px" /></n-form-item>
+                <n-form-item label="距离度量"><n-input v-model:value="embeddingSpecForm.metric" placeholder="cosine" style="width: 110px" /></n-form-item>
+              </n-space>
+              <n-space style="flex-wrap: wrap;" :size="10">
+                <n-form-item label="MaxTokens"><n-input-number v-model:value="embeddingSpecForm.maxTokens" :min="64" :max="32768" style="width: 120px" /></n-form-item>
+                <n-form-item label="Query前缀"><n-input v-model:value="embeddingSpecForm.queryPrefix" placeholder="可选" style="width: 180px" /></n-form-item>
+                <n-form-item label="Doc前缀"><n-input v-model:value="embeddingSpecForm.documentPrefix" placeholder="可选" style="width: 180px" /></n-form-item>
+                <n-form-item label="双通道"><n-switch v-model:value="embeddingSpecForm.enableDualChannel" /></n-form-item>
+              </n-space>
+              <n-space justify="end">
+                <n-button size="small" @click="resetEmbeddingSpecForm">重置</n-button>
+                <n-button size="small" type="primary" :loading="savingSpec" @click="handleSaveEmbeddingSpec">{{ embeddingSpecForm.isEdit ? '更新嵌入规格' : '创建嵌入规格' }}</n-button>
+              </n-space>
+            </n-form>
+          </n-space>
+        </n-tab-pane>
+
+        <n-tab-pane name="chunking" tab="分段规格 (ChunkingSpec)">
+          <n-space vertical :size="14">
+            <n-list size="small" bordered style="max-height: 220px; overflow-y: auto;">
+              <n-list-item v-for="cs in chunkingSpecs" :key="cs.id">
+                <n-space justify="space-between" align="center" style="width: 100%;">
+                  <div>
+                    <strong>{{ cs.id }}</strong>
+                    <n-tag size="tiny" type="info" style="margin-left: 6px;">{{ cs.mode }} / {{ cs.strategyType }}</n-tag>
+                    <n-text depth="3" style="font-size: 12px; margin-left: 6px;">{{ cs.minTokens }}~{{ cs.maxTokens }} tokens (overlap {{ cs.overlapTokens }})</n-text>
+                  </div>
+                  <n-space size="small">
+                    <n-button size="tiny" secondary @click="editChunkingSpec(cs)">编辑</n-button>
+                    <n-popconfirm @positive-click="handleDeleteChunkingSpec(cs.id)">
+                      <template #trigger>
+                        <n-button size="tiny" type="error" secondary>删除</n-button>
+                      </template>
+                      确定删除分段规格 {{ cs.id }} 吗？
+                    </n-popconfirm>
+                  </n-space>
+                </n-space>
+              </n-list-item>
+            </n-list>
+            <n-divider style="margin: 4px 0">{{ chunkingSpecForm.isEdit ? '编辑分段规格: ' + chunkingSpecForm.id : '新建分段规格' }}</n-divider>
+            <n-form label-placement="left" label-width="110" size="small">
+              <n-space style="flex-wrap: wrap;" :size="10">
+                <n-form-item label="规格 ID"><n-input v-model:value="chunkingSpecForm.id" :disabled="chunkingSpecForm.isEdit" placeholder="留空自动生成" style="width: 170px" /></n-form-item>
+                <n-form-item label="模式"><n-input v-model:value="chunkingSpecForm.mode" placeholder="Adaptive / Fixed" style="width: 140px" /></n-form-item>
+                <n-form-item label="策略" required><n-input v-model:value="chunkingSpecForm.strategyType" placeholder="Balanced / Code / Legal" style="width: 160px" /></n-form-item>
+                <n-form-item label="等级"><n-input v-model:value="chunkingSpecForm.adaptiveLevel" placeholder="Level1~Level3" style="width: 130px" /></n-form-item>
+              </n-space>
+              <n-space style="flex-wrap: wrap;" :size="10">
+                <n-form-item label="MaxTokens"><n-input-number v-model:value="chunkingSpecForm.maxTokens" :min="64" :max="8192" style="width: 115px" /></n-form-item>
+                <n-form-item label="MinTokens"><n-input-number v-model:value="chunkingSpecForm.minTokens" :min="10" :max="4096" style="width: 115px" /></n-form-item>
+                <n-form-item label="Overlap"><n-input-number v-model:value="chunkingSpecForm.overlapTokens" :min="0" :max="1024" style="width: 115px" /></n-form-item>
+                <n-form-item label="保护结构">
+                  <n-space>
+                    <n-switch v-model:value="chunkingSpecForm.preserveCodeBlocks" /><span style="font-size:12px">代码块</span>
+                    <n-switch v-model:value="chunkingSpecForm.preserveTables" /><span style="font-size:12px">表格</span>
+                    <n-switch v-model:value="chunkingSpecForm.preserveHeadings" /><span style="font-size:12px">标题</span>
+                  </n-space>
+                </n-form-item>
+              </n-space>
+              <n-space justify="end">
+                <n-button size="small" @click="resetChunkingSpecForm">重置</n-button>
+                <n-button size="small" type="primary" :loading="savingSpec" @click="handleSaveChunkingSpec">{{ chunkingSpecForm.isEdit ? '更新分段规格' : '创建分段规格' }}</n-button>
+              </n-space>
+            </n-form>
+          </n-space>
+        </n-tab-pane>
+      </n-tabs>
+    </n-modal>
+
+    <!-- 挂载漂移对账与关联事件审计模态框 -->
+    <n-modal v-model:show="showAuditModal" preset="card" title="挂载漂移对账 & 关联事件审计" style="width: 860px; max-width: 95vw;">
+      <n-spin :show="auditLoading">
+        <n-space vertical :size="14">
+          <n-space justify="space-between" align="center" style="flex-wrap: wrap;">
+            <n-button type="primary" size="small" :loading="reconciling" @click="runReconcileNow">立即执行挂载对账扫描 (Reconcile)</n-button>
+            <n-space v-if="reconcileReport" size="small">
+              <n-tag size="small" type="info">库 {{ reconcileReport.knowledgeBaseCount }} / 连接器 {{ reconcileReport.connectorCount }} / 源 {{ reconcileReport.sourceCount }}</n-tag>
+              <n-tag size="small" :type="reconcileReport.orphanedCount > 0 ? 'error' : 'success'">孤儿: {{ reconcileReport.orphanedCount }}</n-tag>
+              <n-tag size="small" :type="reconcileReport.driftedCount > 0 ? 'warning' : 'success'">漂移: {{ reconcileReport.driftedCount }}</n-tag>
+              <n-tag size="small" :type="reconcileReport.unlinkedCount > 0 ? 'warning' : 'default'">未关联源: {{ reconcileReport.unlinkedCount }}</n-tag>
+            </n-space>
+          </n-space>
+          <n-alert v-if="reconcileReport && (!reconcileReport.issues || reconcileReport.issues.length === 0)" type="success">
+            全部知识库连接器与数据源挂载状态完全一致，无孤儿或漂移项。
+          </n-alert>
+          <n-list v-else-if="reconcileReport?.issues?.length" size="small" bordered>
+            <n-list-item v-for="(issue, idx) in reconcileReport.issues" :key="idx">
+              <n-space vertical :size="6" style="width: 100%;">
+                <n-space justify="space-between" align="center">
+                  <n-space align="center">
+                    <n-tag size="tiny" :type="issue.kind === 'Orphaned' ? 'error' : 'warning'">{{ issue.kind }}</n-tag>
+                    <code>{{ issue.path }}</code>
+                  </n-space>
+                  <n-space v-if="issue.connectorId" size="small">
+                    <n-popconfirm @positive-click="handleCleanupOrphanIssue(issue, false)">
+                      <template #trigger>
+                        <n-button size="tiny" type="error" secondary>清理连接器</n-button>
+                      </template>
+                      仅移除孤儿连接器记录（保留已索引语料）；确定执行吗？
+                    </n-popconfirm>
+                  </n-space>
+                </n-space>
+                <div style="font-size: 12px; opacity: 0.8;">{{ issue.message }}</div>
+                <n-space v-if="issue.connectorId" align="center" size="small">
+                  <n-input v-model:value="rebindDrafts[issue.connectorId]" size="tiny" placeholder="输入新目录路径以重绑" style="width: 280px" />
+                  <n-button size="tiny" type="primary" secondary @click="handleRebindIssue(issue)">确认重绑</n-button>
+                  <n-button v-for="cand in (issue.rebindCandidates || [])" :key="cand" size="tiny" secondary @click="handleRebindIssue(issue, cand)">候选: {{ cand }}</n-button>
+                </n-space>
+              </n-space>
+            </n-list-item>
+          </n-list>
+
+          <n-divider style="margin: 4px 0">最近源关联事件流 (Link Events · {{ linkEvents.length }})</n-divider>
+          <n-empty v-if="!linkEvents.length" description="暂无最近源关联事件" />
+          <n-list v-else size="small" bordered style="max-height: 220px; overflow-y: auto;">
+            <n-list-item v-for="(ev, idx) in linkEvents" :key="idx">
+              <n-space justify="space-between" align="center" style="width: 100%; font-size: 12px;">
+                <n-space align="center">
+                  <n-tag size="tiny" type="info">{{ ev.kind }}</n-tag>
+                  <code>{{ ev.path }}</code>
+                  <span v-if="ev.detail" style="opacity: 0.75;">({{ ev.detail }})</span>
+                </n-space>
+                <n-text depth="3">{{ ev.occurredAtUtc }}</n-text>
+              </n-space>
+            </n-list-item>
+          </n-list>
+        </n-space>
+      </n-spin>
+    </n-modal>
+
+    <!-- 知识库作业列表与历史清理模态框 -->
+    <n-modal v-model:show="showKbJobsModal" preset="card" title="知识库后台作业与历史维护" style="width: 820px; max-width: 95vw;">
+      <n-spin :show="kbJobsLoading">
+        <n-space vertical :size="12">
+          <n-space justify="space-between" align="center" style="flex-wrap: wrap;">
+            <n-button size="small" secondary @click="loadKbJobsModal">刷新作业</n-button>
+            <n-space size="small">
+              <n-button size="small" type="warning" secondary @click="handlePruneKbJobs(7)">清理 7 天前历史</n-button>
+              <n-popconfirm @positive-click="handlePruneKbJobs(null)">
+                <template #trigger>
+                  <n-button size="small" type="error" secondary>清理全部已完结历史</n-button>
+                </template>
+                确定清理全部已完结的历史作业记录吗？
+              </n-popconfirm>
+            </n-space>
+          </n-space>
+          <n-divider style="margin: 4px 0">进行中作业 ({{ kbActiveJobs.length }})</n-divider>
+          <n-empty v-if="!kbActiveJobs.length" description="暂无运行中的知识库作业" />
+          <n-list v-else size="small" bordered>
+            <n-list-item v-for="j in kbActiveJobs" :key="j.id">
+              <n-space justify="space-between" align="center" style="width: 100%;">
+                <div>
+                  <n-tag size="tiny" type="warning">{{ j.status }}</n-tag>
+                  <strong style="margin-left: 6px;">{{ j.jobType || j.id }}</strong>
+                  <span style="font-size: 12px; opacity: 0.75; margin-left: 6px;">KB: {{ j.knowledgeBaseId }} | {{ j.processedUnits || 0 }}/{{ j.totalUnits || 0 }}</span>
+                </div>
+                <n-button size="tiny" type="error" secondary @click="handleCancelKbJob(j.id)">取消</n-button>
+              </n-space>
+            </n-list-item>
+          </n-list>
+
+          <n-divider style="margin: 4px 0">历史作业 ({{ kbHistoryJobs.length }})</n-divider>
+          <n-empty v-if="!kbHistoryJobs.length" description="暂无历史作业记录" />
+          <n-list v-else size="small" bordered style="max-height: 240px; overflow-y: auto;">
+            <n-list-item v-for="j in kbHistoryJobs" :key="j.id">
+              <n-space justify="space-between" align="center" style="width: 100%;">
+                <div>
+                  <n-tag size="tiny" :type="j.status === 'Succeeded' ? 'success' : (j.status === 'Failed' ? 'error' : 'default')">{{ j.status }}</n-tag>
+                  <strong style="margin-left: 6px;">{{ j.jobType || j.id }}</strong>
+                  <span style="font-size: 12px; opacity: 0.75; margin-left: 6px;">KB: {{ j.knowledgeBaseId }} | {{ j.processedUnits || 0 }}/{{ j.totalUnits || 0 }}</span>
+                </div>
+                <n-button size="tiny" quaternary type="error" @click="handleDeleteKbJob(j.id)">删除</n-button>
+              </n-space>
+            </n-list-item>
+          </n-list>
+        </n-space>
+      </n-spin>
     </n-modal>
 
   </n-space>

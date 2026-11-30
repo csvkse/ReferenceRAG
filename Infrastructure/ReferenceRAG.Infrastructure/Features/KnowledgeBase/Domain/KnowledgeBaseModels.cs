@@ -3,6 +3,13 @@ using ReferenceRAG.Core.Models;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 
+public enum DocumentNameMatch
+{
+    Exact,
+    Prefix,
+    Contains
+}
+
 /// <summary>
 /// 知识库运行模式分类
 /// </summary>
@@ -281,7 +288,8 @@ public sealed record IndexBatch(
     string? DiagnosticMessage = null,
     long? ExpectedReadRevision = null,
     IndexFileGraph? Graph = null,
-    [property: JsonIgnore] Func<CancellationToken, Task<bool>>? ValidateBeforeCommit = null);
+    [property: JsonIgnore] Func<CancellationToken, Task<bool>>? ValidateBeforeCommit = null,
+    string? Title = null);
 
 public sealed record IndexFileGraph(GraphNode Node, IReadOnlyList<GraphNode> ExtraNodes, IReadOnlyList<GraphEdge> Edges);
 
@@ -305,7 +313,10 @@ public sealed record RecallRequest(
     string? ConnectorId = null,
     bool UseLexicalTokenizer = false,
     bool AllowDegrade = false,
-    IReadOnlyList<string>? Folders = null)
+    IReadOnlyList<string>? Folders = null,
+    IReadOnlyList<string>? DocumentIds = null,
+    string? PathPrefix = null,
+    bool VectorOnly = false)
 {
     /// <summary>Trusted server-side document filter, evaluated before candidate limits.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -459,7 +470,14 @@ public sealed record KnowledgeBaseDocumentRecord(
     DateTime CreatedAt,
     DateTime UpdatedAt,
     string? ParseStatus = null,
-    string? DiagnosticMessage = null);
+    string? DiagnosticMessage = null,
+    string? Title = null,
+    string? NameMatchField = null)
+{
+    public string FileName => GetFileName(SourceKey);
+
+    internal static string GetFileName(string sourceKey) => sourceKey[(sourceKey.LastIndexOfAny(['/', '\\']) + 1)..];
+}
 
 /// <summary>
 /// 知识库关联切片记录

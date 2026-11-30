@@ -23,6 +23,7 @@ allowed-tools:
 服务共暴露 **26 个强类型 MCP 工具**（JSON-RPC 2.0），常用核心工具：
 - `knowledge_search`：**统一检索主力工具（首选）**。支持 `mode: "auto"` (默认智能路由)、`"hybrid"` (向量+词法融合)、`"semantic"` (语义召回)、`"lexical"` (精确词法)。可指定 `knowledgeBaseIds`。
 - `knowledge_base_list`：列出当前 Key 授权的物理隔离知识库清单（ID 与模式）。
+- `list_files`：查找已入库文档。`name` 匹配文件名及已采集的书名，`pathKeyword` 匹配路径。使用返回的 `knowledgeBaseId` 和 `documentId` 限定 `knowledge_search`。
 - `knowledge_base_drill_down`：检索结果切片被截断时，按 `knowledgeBaseId` + `chunkId`/`documentId` 精确展开完整切片正文。
 - `get_note_outline` / `read_note_content`：针对长文档，先看大纲（H1-H6 标题树），再按行范围精准提取。
 - `get_file_tree`：逐层浏览指定数据源或子目录的文件与目录树结构。
@@ -47,6 +48,10 @@ python -X utf8 <skill-dir>/scripts/rag_cli.py search "IndexOutOfRangeException" 
 # 4. 指定知识库检索 (例如限定 Notes 纯词法库: 40745ffb28444648)
 python -X utf8 <skill-dir>/scripts/rag_cli.py search "状态机设计" --kb 40745ffb28444648
 
+# 查书名，再只检索选定文档的正文
+python -X utf8 <skill-dir>/scripts/rag_cli.py list-files --kb kb_books --name "设计模式" --name-match exact
+python -X utf8 <skill-dir>/scripts/rag_cli.py search "观察者生命周期" --kb kb_books --document-id doc_123 --mode lexical
+
 # 5. 精确切片下钻 (当搜索切片正文截断时，按 chunkId 展开全文，无须物理文件路径)
 python -X utf8 <skill-dir>/scripts/rag_cli.py chunk <chunkId> [--kb <kbId>]
 
@@ -57,6 +62,7 @@ python -X utf8 <skill-dir>/scripts/rag_cli.py read "知识库/PR含义.md" --sou
 # 7. 目录树层级浏览 (tree) 与磁盘正文正则检索 (grep)
 python -X utf8 <skill-dir>/scripts/rag_cli.py tree "知识库" --source "Temp"
 python -X utf8 <skill-dir>/scripts/rag_cli.py grep "Pull Request" --source "Temp" --limit 10
+python -X utf8 <skill-dir>/scripts/rag_cli.py grep "Observer" --source "Books" --file-path "patterns/book.md"
 
 # 8. 文档与切片元数据查询 (doc-info)
 python -X utf8 <skill-dir>/scripts/rag_cli.py doc-info --chunk <chunkId>

@@ -90,6 +90,19 @@ public sealed class McpListFilesFilterGateTests : IDisposable
     }
 
     [Fact]
+    public async Task FileNameMode_MatchesBaseNameAndDoesNotMatchDirectory()
+    {
+        var (kb, conn, _) = await SeedTwoConnectorsAsync();
+        await _kbService.CreateDocumentAsync(kb.Id, conn.Id, "nested/设计模式.pdf", "book contents");
+        await _kbService.CreateDocumentAsync(kb.Id, conn.Id, "设计模式/other.pdf", "other contents");
+
+        var json = await new IndexStatusTools(_provider).ListFiles($"""["{kb.Id}"]""", name: "设计模式", nameMatch: "exact");
+        using var root = JsonDocument.Parse(json);
+        var file = Assert.Single(root.RootElement.GetProperty("files").EnumerateArray());
+        Assert.Equal("设计模式.pdf", file.GetProperty("fileName").GetString());
+    }
+
+    [Fact]
     public async Task ConnectorId_FiltersExactly_AndEchoesAppliedFilters()
     {
         var (kb, connA, _) = await SeedTwoConnectorsAsync();

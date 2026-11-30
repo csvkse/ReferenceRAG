@@ -1,6 +1,7 @@
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.ApiHost.Features.Logging.Models;
 using ReferenceRAG.ApiHost.Features.Logging.Services;
+using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Service.Controllers;
 
@@ -9,6 +10,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("system:read")]
 public sealed class LogsController : ControllerBase
 {
     private readonly ILogFileService _logFileService;
@@ -79,6 +81,7 @@ public sealed class LogsController : ControllerBase
     /// 记录自定义操作审计日志
     /// </summary>
     [HttpPost("Operations")]
+    [RequireScope("system:write", "Execute")]
     public async Task<ActionResult> RecordOperation(
         [FromBody] OperationLogEntry entry,
         CancellationToken cancellationToken = default)

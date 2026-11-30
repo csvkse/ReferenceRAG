@@ -1,5 +1,7 @@
 using Microsoft.Extensions.DependencyInjection;
+using ReferenceRAG.Business.Features.Ocr;
 using ReferenceRAG.Core.Extensions;
+using ReferenceRAG.Core.Features.Ocr.Domain;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Service.Services;
 using ReferenceRAG.Storage.Extensions;
@@ -25,6 +27,7 @@ public static class BusinessComposition
         services.AddHostedService<OrphanCleanupService>();
         services.AddHttpClient();
         services.AddSingleton<MafChatService>();
+        services.AddSingleton<IOcrEngineAdapter, LocalVlmOcrAdapter>();
         return services;
     }
 }

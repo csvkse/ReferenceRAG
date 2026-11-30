@@ -49,6 +49,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     procps \
     libgomp1 \
+    libfontconfig1 \
     libvulkan1 \
     mesa-vulkan-drivers \
     gosu \

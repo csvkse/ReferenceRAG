@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     ReferenceRAG 质量门禁验证脚本
 .DESCRIPTION
@@ -71,6 +71,10 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "G-M8 performance static gate failed with code $LASTEXITCODE"
     }
+    node (Join-Path $RepoRoot "scripts\check-frontend-api-parity.mjs")
+    if ($LASTEXITCODE -ne 0) {
+        throw "G-FE-1 frontend/backend API parity gate failed with code $LASTEXITCODE"
+    }
 
     # ── 3. 后端契约门禁与核心回归测试 ──
     Write-Section "3/4 Backend Quality Gate Contract & Regression Tests"
@@ -85,7 +89,7 @@ try {
             throw "ReferenceRAG.Tests failed with code $LASTEXITCODE"
         }
 
-        dotnet test tests/ReferenceRAG.Host.Tests/ReferenceRAG.Host.Tests.csproj --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~MafChatServiceTests|FullyQualifiedName~ThreeTierSlmOptimizationTests|FullyQualifiedName~ChatToolCalling|FullyQualifiedName~ChatThoughtAndContextUsageTests|FullyQualifiedName~ChatMultimodalAndMultiTurnToolTests|FullyQualifiedName~FrontendViewIntegrityTests|FullyQualifiedName~DesktopHostIdentityGateTests|FullyQualifiedName~StartupWindowCoordinatorTests|FullyQualifiedName~StartupWindowSizingTests|FullyQualifiedName~ConfigBootstrap|FullyQualifiedName~ConfigPathResolver|FullyQualifiedName~NetworkBindingResolver|FullyQualifiedName~DataDirectoryLease|FullyQualifiedName~LoggingPathResolution|FullyQualifiedName~ApiKeyAuthorizationTests" --logger "console;verbosity=normal"
+        dotnet test tests/ReferenceRAG.Host.Tests/ReferenceRAG.Host.Tests.csproj --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~MafChatServiceTests|FullyQualifiedName~ThreeTierSlmOptimizationTests|FullyQualifiedName~ChatToolCalling|FullyQualifiedName~ChatThoughtAndContextUsageTests|FullyQualifiedName~ChatMultimodalAndMultiTurnToolTests|FullyQualifiedName~FrontendViewIntegrityTests|FullyQualifiedName~DesktopHostIdentityGateTests|FullyQualifiedName~StartupWindowCoordinatorTests|FullyQualifiedName~StartupWindowSizingTests|FullyQualifiedName~ConfigBootstrap|FullyQualifiedName~ConfigPathResolver|FullyQualifiedName~NetworkBindingResolver|FullyQualifiedName~DataDirectoryLease|FullyQualifiedName~LoggingPathResolution|FullyQualifiedName~ApiKeyAuthorizationTests|FullyQualifiedName~EndpointScopeParityGateTests|FullyQualifiedName~MetaCatalogContractTests|FullyQualifiedName~OcrCustomApiAndMcpTests|FullyQualifiedName~ApiKeyMiddlewareWhitelistTests|FullyQualifiedName~McpInputSchemaGateTests|FullyQualifiedName~ControllerDependencyInjectionQualityGateTests|FullyQualifiedName~SpaRouteContractGateTests" --logger "console;verbosity=normal"
         if ($LASTEXITCODE -ne 0) {
             throw "ReferenceRAG.Host.Tests failed with code $LASTEXITCODE"
         }

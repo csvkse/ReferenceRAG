@@ -56,6 +56,9 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
 
             ms.Position = 0;
             using var document = PdfDocument.Open(ms);
+            var rawTitle = document.Information.Title;
+            var title = rawTitle == null ? null : string.Concat(rawTitle.Where(c => !char.IsControl(c))).Trim();
+            if (title is { Length: 0 or > 256 }) title = null;
             int pageCount = document.NumberOfPages;
             if (pageCount == 0)
             {
@@ -63,7 +66,8 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
                     Status: DocumentParseStatus.EmptyDocument,
                     ExtractedText: string.Empty,
                     PageCount: 0,
-                    DiagnosticMessage: "PDF 页面数量为 0"
+                    DiagnosticMessage: "PDF 页面数量为 0",
+                    Title: title
                 );
             }
 
@@ -119,7 +123,8 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
                     PageCount: pageCount,
                     ExtractedCharCount: 0,
                     IsScannedPdf: false,
-                    DiagnosticMessage: "PDF 文档内容为空（未检测到有效文本或页面图像）"
+                    DiagnosticMessage: "PDF 文档内容为空（未检测到有效文本或页面图像）",
+                    Title: title
                 );
             }
 
@@ -138,7 +143,8 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
                 var optionsWithBytes = options != null
                     ? options with { RawPdfBytes = pdfBytes }
                     : new DocumentExtractionOptions(RawPdfBytes: pdfBytes);
-                return await _scannedStrategy.HandleAsync(document, sourceKey, optionsWithBytes, ct);
+                var scannedResult = await _scannedStrategy.HandleAsync(document, sourceKey, optionsWithBytes, ct);
+                return scannedResult with { Title = title };
             }
 
             string extractedText = sb.ToString();
@@ -147,7 +153,8 @@ public sealed class PdfPigDocumentExtractor : IDocumentContentExtractor
                 ExtractedText: extractedText,
                 PageCount: pageCount,
                 ExtractedCharCount: totalLetters,
-                IsScannedPdf: false
+                IsScannedPdf: false,
+                Title: title
             );
         }
         catch (OperationCanceledException)

@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Services;
 using System.Diagnostics;
 using System.Text.Json;
 
@@ -11,6 +12,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [ApiExplorerSettings(IgnoreApi = true)]
 [Route("api/[controller]")]
+[RequireScope("search:benchmark", "Execute")]
 public class RerankTestController : ControllerBase
 {
     private readonly IRerankService _rerankService;
@@ -144,6 +146,7 @@ public class RerankTestController : ControllerBase
     /// <summary>
     /// 获取可用测试套件
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("presets")]
     public ActionResult<List<RerankPresetSuiteInfo>> GetPresetSuites()
     {
@@ -167,6 +170,7 @@ public class RerankTestController : ControllerBase
     /// <summary>
     /// 获取测试记录
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("records")]
     public async Task<ActionResult<List<TestRecord>>> GetRecords(
         [FromQuery] string? modelName = null,
@@ -191,6 +195,7 @@ public class RerankTestController : ControllerBase
     /// <summary>
     /// 获取测试统计
     /// </summary>
+    [RequireScope("search:read", "Read")]
     [HttpGet("statistics")]
     public async Task<ActionResult<RerankTestStatistics>> GetStatistics([FromQuery] string? modelName = null)
     {

@@ -111,6 +111,63 @@ public sealed class McpKnowledgeBaseRoutingGateTests : IDisposable
     }
 
     [Fact]
+    public async Task Search_WithDocumentIds_OnlyReturnsEvidenceFromSelectedDocument()
+    {
+        var path = System.IO.Path.Combine(_tempDir, "books");
+        System.IO.Directory.CreateDirectory(path);
+        var kb = await SeedAsync("Books", path, "Observer lifecycle in the selected book.", "Observer lifecycle in another book.");
+        var (documents, _) = await _kbService.GetDocumentsAsync(kb.Id);
+        var selected = documents[0].Id;
+        var request = System.Text.Json.JsonSerializer.Deserialize<KnowledgeBaseSearchRequest>(
+            $$"""{"query":"Observer","mode":"lexical","knowledgeBaseIds":["{{kb.Id}}"],"documentIds":["{{selected}}"],"topK":10}""")!;
+
+        var result = await _kbSearch.SearchAsync(request);
+
+        Assert.NotEmpty(result.Hits);
+        Assert.All(result.Hits, hit => Assert.Equal(selected, hit.DocumentId));
+
+        var tools = new RagSearchTools(_provider);
+        var scoped = McpToolResult.Parse(await tools.KnowledgeSearch("Observer", mode: "lexical",
+            knowledgeBaseIds: $"""["{kb.Id}"]""", documentIds: $"""["{selected}"]"""));
+        Assert.False(scoped.IsError);
+        using var json = System.Text.Json.JsonDocument.Parse(scoped.Text);
+        var hit = Assert.Single(json.RootElement.GetProperty("hits").EnumerateArray());
+        Assert.Equal(selected, hit.GetProperty("documentId").GetString());
+
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(() => _kbSearch.SearchAsync(request with
+        {
+            DocumentIds = [selected, "unknown"]
+        }));
+        await Assert.ThrowsAsync<ArgumentException>(() => _kbSearch.SearchAsync(request with { DocumentIds = [] }));
+    }
+
+    [Fact]
+    public async Task ScopedRecall_FiltersBeforeLexicalRankingAndChecksOnlySelectedVectorCoverage()
+    {
+        var kb = await SeedAsync("Scoped corpus", _tempDir);
+        var connector = Assert.Single(await _kbService.GetConnectorsAsync(kb.Id));
+        await using var lease = await _storageManager.AcquireLeaseAsync(kb.Id, StorageAccess.ReadWrite);
+        var unrelated = Enumerable.Range(0, 2100)
+            .Select(i => new ChunkData($"outside-{i}", i, "orbit orbit orbit", 3)).ToArray();
+        await lease.Store.CommitDocumentAsync(new IndexBatch(kb.Id, 1, 0, connector.Id, "outside.md", null, null,
+            "outside-hash", unrelated));
+        await lease.Store.CommitDocumentAsync(new IndexBatch(kb.Id, 1, 0, connector.Id, "inside.md", null, null,
+            "inside-hash", [new ChunkData("inside", 0, "orbit describes satellite movement", 4)], Vectors: [[1f, 0f]]));
+        var documents = await lease.Store.GetDocumentsAsync(search: "inside.md");
+        var selected = Assert.Single(documents.Documents).Id;
+
+        var lexical = await lease.Store.RecallAsync(new RecallRequest("orbit", TopK: 1,
+            UseLexicalTokenizer: true, DocumentIds: [selected]));
+        Assert.Equal("inside", Assert.Single(lexical.Items).ChunkId);
+
+        var vector = await lease.Store.RecallAsync(new RecallRequest("planet", TopK: 1,
+            QueryVector: [1f, 0f], DocumentIds: [selected], VectorOnly: true));
+        var vectorHit = Assert.Single(vector.Items);
+        Assert.Equal("inside", vectorHit.ChunkId);
+        Assert.Equal(RecallChannel.Vector, vectorHit.Channels);
+    }
+
+    [Fact]
     public async Task Search_WithoutAnyKnowledgeBase_ReturnsExplicitError_NotLegacyFallback()
     {
         var tools = new RagSearchTools(_provider);

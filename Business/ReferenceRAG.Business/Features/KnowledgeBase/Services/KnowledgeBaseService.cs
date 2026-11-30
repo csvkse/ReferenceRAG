@@ -1085,10 +1085,23 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         int pageSize = 50,
         string? search = null,
         string? connectorId = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        string? name = null,
+        DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
+        IReadOnlyList<string>? allowedSources = null)
     {
         await using var lease = await _storageManager.AcquireLeaseAsync(knowledgeBaseId, StorageAccess.ReadOnly, ct);
-        return await lease.Store.GetDocumentsAsync(page, pageSize, search, connectorId, ct);
+        var authorizeDocument = await ResolveDocumentAuthorizationAsync(knowledgeBaseId, allowedSources, ct);
+        return await lease.Store.GetDocumentsAsync(page, pageSize, search, connectorId, ct, name, nameMatch, authorizeDocument);
+    }
+
+    private async Task<Func<string, string, string?, bool>?> ResolveDocumentAuthorizationAsync(
+        string knowledgeBaseId, IReadOnlyList<string>? allowedSources, CancellationToken ct)
+    {
+        if (allowedSources == null) return null;
+        if (allowedSources.Count == 0 || _configManager == null) return (_, _, _) => false;
+        var connectors = await _catalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBaseId, ct);
+        return new KnowledgeBaseFileAuthorization(_configManager, allowedSources, connectors).Allows;
     }
 
     public async Task<KnowledgeBaseDocumentRecord?> GetDocumentByIdAsync(
@@ -1163,6 +1176,7 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
 
         // 1. 获取文档内容
         string? textContent = null;
+        var title = doc.Title;
         string? filePath = null;
 
         if (doc.Locator?.StartsWith("manual://", StringComparison.OrdinalIgnoreCase) == true)
@@ -1299,7 +1313,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
                     Vectors: null,
                     ProducerCohort: specId,
                     ParseStatus: extractResult.Status.ToString(),
-                    DiagnosticMessage: extractResult.DiagnosticMessage
+                    DiagnosticMessage: extractResult.DiagnosticMessage,
+                    Title: extractResult.Title
                 );
 
                 var emptyCommitResult = await lease.Store.CommitDocumentAsync(emptyBatch, ct);
@@ -1321,6 +1336,7 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             }
 
             textContent = extractResult.ExtractedText;
+            title = extractResult.Title;
         }
 
         // 2. 切分并过滤噪声
@@ -1383,7 +1399,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             Vectors: vectors,
             ProducerCohort: specId,
             ParseStatus: parseStatus,
-            DiagnosticMessage: diagMsg
+            DiagnosticMessage: diagMsg,
+            Title: title
         );
 
         var commitResult = await lease.Store.CommitDocumentAsync(batch, ct);
@@ -1456,10 +1473,12 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         int pageSize = 50,
         string? search = null,
         bool? enabledOnly = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        IReadOnlyList<string>? allowedSources = null)
     {
         await using var lease = await _storageManager.AcquireLeaseAsync(knowledgeBaseId, StorageAccess.ReadOnly, ct);
-        return await lease.Store.GetChunksAsync(documentId, page, pageSize, search, enabledOnly, ct);
+        var authorizeDocument = await ResolveDocumentAuthorizationAsync(knowledgeBaseId, allowedSources, ct);
+        return await lease.Store.GetChunksAsync(documentId, page, pageSize, search, enabledOnly, ct, authorizeDocument);
     }
 
     public async Task<KnowledgeBaseChunkRecord?> GetChunkByIdAsync(

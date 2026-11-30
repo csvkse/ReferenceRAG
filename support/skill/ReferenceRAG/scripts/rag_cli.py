@@ -403,18 +403,23 @@ def cmd_list_files(args):
     """按模式或路径前缀查找文件"""
     limit = max(1, min(args.limit, 500))
 
-    if args.path_keyword:
-        # 使用精确路径关键字检索（支持路径段匹配）
-        mcp_args = {"pathKeyword": args.path_keyword, "limit": limit}
+    if args.path_keyword or args.name or args.kb or args.connector:
+        mcp_args = {"limit": min(limit, 200)}
+        if args.path_keyword:
+            mcp_args["pathKeyword"] = args.path_keyword
+        if args.name:
+            mcp_args.update(name=args.name, nameMatch=args.name_match)
+        if args.kb:
+            mcp_args["knowledgeBaseIds"] = json.dumps([args.kb])
+        if args.connector:
+            mcp_args["connectorId"] = args.connector
         res = call_mcp_tool("list_files", mcp_args, base_url=args.base_url, api_key=args.api_key)
         files = res.get("files", [])
-        total = res.get("total", len(files))
+        total = res.get("totalMatched", len(files))
         truncated = res.get("truncated", False)
-        print(f"### 文件路径匹配结果（关键字: `{args.path_keyword}`，呈现 {len(files)} / 共 {total} 条{' [已截断]' if truncated else ''}）\n")
+        print(f"### 已入库文件（显示 {len(files)} / 共 {total} 条{' [已截断]' if truncated else ''}）\n")
         for f in files:
-            source = f.get("sourceName", "")
-            src_tag = f"[{source}] " if source else ""
-            print(f"- `{src_tag}{f.get('path')}` (分块数: {f.get('chunkCount')})")
+            print(f"- `{f.get('sourceKey')}` (库: {f.get('knowledgeBaseId')}, 文档: {f.get('documentId')}, 分块: {f.get('chunkCount')})")
     else:
         # 使用 Glob 文件名模式匹配
         pattern = args.pattern or "*.*"
@@ -437,6 +442,8 @@ def cmd_search(args):
     # 1. 模式与意图解析
     if args.lexical:
         mode = "lexical"
+    if args.document_id and not args.kb:
+        raise RagError("missing_argument", "--document-id 需要同时指定 --kb", exit_code=EXIT_USAGE)
 
     # 若为 auto，进行启发式智能检测
     auto_decision_desc = ""
@@ -457,7 +464,7 @@ def cmd_search(args):
     no_match_reason = ""
 
     # 2. 通道调用 (REST 与 MCP 共享单轨检索契约)
-    if args.rest:
+    if args.rest or args.connector or args.path_prefix:
         payload = {
             "query": args.query,
             "mode": mode,
@@ -466,6 +473,8 @@ def cmd_search(args):
         }
         if args.kb:
             payload["knowledgeBaseIds"] = [args.kb]
+        if args.document_id:
+            payload["documentIds"] = args.document_id
         if getattr(args, "connector", None):
             payload["connectorId"] = args.connector
         if getattr(args, "path_prefix", None):
@@ -491,6 +500,8 @@ def cmd_search(args):
         }
         if args.kb:
             mcp_args["knowledgeBaseIds"] = json.dumps([args.kb])
+        if args.document_id:
+            mcp_args["documentIds"] = json.dumps(args.document_id)
         res = call_mcp_tool("knowledge_search", mcp_args, base_url=args.base_url, api_key=args.api_key)
         raw_response = res
         hits = res.get("hits") or []
@@ -744,6 +755,12 @@ def cmd_grep(args):
         mcp_args["sourceName"] = args.source
     if args.sub_path:
         mcp_args["subPath"] = args.sub_path
+    if args.file_pattern:
+        mcp_args["filePattern"] = args.file_pattern
+    if args.file_path:
+        mcp_args["filePath"] = args.file_path
+    if args.regex:
+        mcp_args["isRegex"] = True
 
     res = call_mcp_tool("search_file_content", mcp_args, base_url=args.base_url, api_key=args.api_key, timeout=30)
     if args.json:
@@ -1056,6 +1073,10 @@ def main():
     p_files = subparsers.add_parser("list-files", help="查找文件清单")
     p_files.add_argument("pattern", nargs="?", default="*.*", help="文件名通配符 (如 *.md)")
     p_files.add_argument("--path-keyword", default=None, help="按完整路径段关键字检索 (走 list_files)")
+    p_files.add_argument("--name", help="按书名或文件名查找已入库文档")
+    p_files.add_argument("--name-match", choices=["exact", "prefix", "contains"], default="contains")
+    p_files.add_argument("--kb", help="限定库 ID")
+    p_files.add_argument("--connector", help="限定连接器 ID")
     p_files.add_argument("--limit", type=int, default=50, help="最大返回数量 (上限 500)")
     p_files.add_argument("--source", default=None, help="限定数据源名称")
     p_files.set_defaults(func=cmd_list_files)
@@ -1069,6 +1090,7 @@ def main():
                           help="检索质量策略：exact (纯词法无凑底), concept (语义保召回), balanced (默认平衡)")
     p_search.add_argument("--top-k", type=int, default=5, help="返回结果数量 (1-50, 默认 5)")
     p_search.add_argument("--kb", default=None, help="限定目标知识库 ID (留空表示全库)")
+    p_search.add_argument("--document-id", action="append", help="仅检索该文档，须与 --kb 同传，可重复指定")
     p_search.add_argument("--connector", default=None, help="限定连接器 ID")
     p_search.add_argument("--path-prefix", default=None, help="限定库内相对路径前缀 (如 'notes/')")
     p_search.add_argument("--lexical", action="store_true", help="强制纯词法检索 (相当于 --mode lexical)")
@@ -1107,6 +1129,9 @@ def main():
     p_grep = subparsers.add_parser("grep", help="磁盘文件文本正则搜索 (ripgrep风格)")
     p_grep.add_argument("pattern", help="搜索正则表达式或文本")
     p_grep.add_argument("--sub-path", default=None, help="限定子目录路径")
+    p_grep.add_argument("--file-pattern", help="按文件名通配筛选")
+    p_grep.add_argument("--file-path", help="精确的源内相对文件路径，须与 --source 同传")
+    p_grep.add_argument("--regex", action="store_true", help="将搜索模式解释为正则表达式")
     p_grep.add_argument("--source", default=None, help="限定数据源名称")
     p_grep.add_argument("--limit", type=int, default=20, help="最大匹配数量")
     p_grep.add_argument("--context", type=int, default=1, help="上下文展示行数")

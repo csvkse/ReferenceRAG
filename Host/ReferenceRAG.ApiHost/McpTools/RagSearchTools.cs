@@ -39,8 +39,9 @@ public class RagSearchTools
         [Description("检索查询文本（必填），支持自然语言问题、精确关键词、代码符号或错误码")] string query,
         [Description("检索模式：auto (默认，自动决策)、hybrid (混合检索)、semantic (语义检索)、lexical (精确词法)")] string mode = "auto",
         [Description("返回结果数量，默认 5，建议 1-20，上限 50")] int topK = 5,
-        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null)
-        => SearchAsync(nameof(KnowledgeSearch), query, topK, knowledgeBaseIds, mode: mode);
+        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null,
+        [Description("仅在指定文档内检索。JSON 数组字符串，如 [\"d001\"]，最多 32 个，必须同时指定一个 knowledgeBaseId")] string? documentIds = null)
+        => SearchAsync(nameof(KnowledgeSearch), query, topK, knowledgeBaseIds, mode: mode, documentIds: documentIds);
 
     [McpServerTool(Title = "词法检索（知识库）")]
     [Description("知识库语义检索（免向量词法）。推荐使用 knowledge_search(mode='lexical')。")]
@@ -242,7 +243,8 @@ public class RagSearchTools
     }
 
     private async Task<string> SearchAsync(
-        string toolName, string query, int topK, string? knowledgeBaseIds, string mode = "auto", bool? legacyUseLexical = null)
+        string toolName, string query, int topK, string? knowledgeBaseIds, string mode = "auto", bool? legacyUseLexical = null,
+        string? documentIds = null)
     {
         using var scope = _serviceProvider.CreateScope();
         if (!McpPermissionGuard.CheckPermission(scope.ServiceProvider, toolName, out var permErr))
@@ -259,10 +261,14 @@ public class RagSearchTools
                 return Fail("知识库服务未装配，无法执行检索（请检查宿主是否注册 AddKnowledgeBaseServices）", McpErrorCodes.ServiceUnavailable);
 
             List<string> targetIds;
+            List<string>? targetDocuments;
             (_, var effectiveTopK) = McpInputAdapters.ClampInt(nameof(topK), topK, 1, 50);
             try
             {
                 targetIds = McpInputAdapters.ParseKnowledgeBaseIds(knowledgeBaseIds);
+                targetDocuments = documentIds == null ? null : McpInputAdapters.ParseStringArray(documentIds, nameof(documentIds));
+                if (targetDocuments != null && targetIds.Count != 1)
+                    return Fail("指定 documentIds 时必须指定一个知识库。", McpErrorCodes.InvalidArgument);
             }
             catch (McpInputArgumentException ex)
             {
@@ -313,7 +319,8 @@ public class RagSearchTools
                 KnowledgeBaseIds: targetIds,
                 TopK: effectiveTopK,
                 AllowDegrade: true,
-                UseLexicalTokenizer: useLexical)
+                UseLexicalTokenizer: useLexical,
+                DocumentIds: targetDocuments)
             {
                 Caller = caller,
                 AuthorizedSourceNames = caller.AuthorizedSourceNames
@@ -384,6 +391,14 @@ public class RagSearchTools
                     isFloor = i.IsFloor
                 })
             });
+        }
+        catch (ArgumentException ex)
+        {
+            return Fail(ex.Message, McpErrorCodes.InvalidArgument);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            return Fail(ex.Message, McpErrorCodes.Forbidden);
         }
         catch (Exception ex)
         {

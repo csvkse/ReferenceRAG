@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 
 namespace ReferenceRAG.Core.Services;
 
@@ -21,7 +23,8 @@ public sealed record McpToolCatalogItem(
     string ModuleCode, // 归属的业务模块代号，如 "search", "files", "sources", "index", "system"
     string? WhenToUse = null,
     string? UseInstead = null,
-    string? Limits = null
+    string? Limits = null,
+    string? RequiredScope = null
 )
 {
     /// <summary>合成后的协议描述：用途 + 何时用 + 用邻居 + 上限。</summary>
@@ -33,8 +36,19 @@ public sealed record McpToolCatalogItem(
 }
 
 /// <summary>
+/// REST API 二级动作作用域元数据（模块下的细粒度动作授权节点）。
+/// </summary>
+public sealed record RestActionCatalogItem(
+    string Scope,
+    string Name,
+    string Description,
+    string RiskLevel = "Read",
+    string? RouteHint = null
+);
+
+/// <summary>
 /// 业务功能模块与 MCP 二级树状目录（分类节点，组合模式 Composite Pattern）
-/// 统一管理业务领域模块、协议支持标记（API/MCP）及旗下工具集，支持前端统一联动授权与权限决断
+/// 统一管理业务领域模块、协议支持标记（API/MCP）、REST 二级动作权限及旗下工具集，支持前端统一联动授权与权限决断
 /// </summary>
 public sealed record McpCategoryCatalog(
     string Key,
@@ -43,7 +57,8 @@ public sealed record McpCategoryCatalog(
     List<McpToolCatalogItem> Tools,
     string ModuleCode,
     bool SupportsApi = true,
-    bool SupportsMcp = true
+    bool SupportsMcp = true,
+    List<RestActionCatalogItem>? RestActions = null
 );
 
 /// <summary>
@@ -60,17 +75,22 @@ public static class McpCatalogRegistry
         new McpCategoryCatalog(
             "chat",
             "💬 对话与大模型问答 (Chat)",
-            "大模型对话生成、流式会话交互与多轮上下文管理（REST: /v1/chat/completions, /api/MafChat）",
+            "大模型对话生成、流式会话交互与多轮上下文管理（REST: /v1/chat/completions, /api/chat）",
             new List<McpToolCatalogItem>(),
             ModuleCode: "chat",
             SupportsApi: true,
-            SupportsMcp: false
+            SupportsMcp: false,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("chat:read", "会话只读与能力查询", "查看聊天能力、上下文占用与会话工具清单", "Read", "GET /api/chat/capabilities, GET /api/chat/tools, GET /api/chat/config"),
+                new("chat:completions", "对话补全与流式生成", "执行 OpenAI / MAF 多轮流式问答、管理会话及保存配置", "Execute", "POST /v1/chat/completions, POST /api/chat/stream, POST/DELETE /api/chat/sessions")
+            }
         ),
 
         new McpCategoryCatalog(
             "search",
             "🔍 知识检索与语义嵌入 (Search)",
-            "语义搜索、混合搜索、重排、图谱遍历与文本向量化（REST: /api/AIQuery, /api/Search, /v1/embeddings; MCP: 搜索工具）",
+            "语义/混合检索、有据问答、图谱遍历、向量计算、重排与语义评测（REST: /api/ai, /api/knowledge-base-search, /api/knowledge-answers, /v1/embeddings, /v1/rerank; MCP: 搜索工具）",
             new List<McpToolCatalogItem>
             {
                 new("KnowledgeSearch", "知识库通用检索（统一入口）。支持通用语义理解、精准代码/关键词匹配与多路混合检索。默认 auto 模式会自动依据查询特征和知识库规格智能决策最优策略。",
@@ -141,7 +161,12 @@ public static class McpCatalogRegistry
             },
             ModuleCode: "search",
             SupportsApi: true,
-            SupportsMcp: true
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("search:read", "知识检索、有据问答与向量/重排调用", "执行 AI 检索、跨库单轨搜索、知识问答、证据回读、图谱只读浏览与嵌入/重排接口", "Read", "POST /api/ai/*, POST /api/knowledge-base-search, POST /api/knowledge-answers, /api/graph/node|neighbors|search|subgraph|stats, /v1/embeddings, /v1/rerank*"),
+                new("search:benchmark", "语义与重排基准评测台", "运行短/长文本语义调试、重排打分测试、压测及清空评测记录", "Execute", "/api/semantictest/*, /api/reranktest/*")
+            }
         ),
 
         new McpCategoryCatalog(
@@ -174,22 +199,52 @@ public static class McpCatalogRegistry
                     "Read", "files",
                     WhenToUse: "知道文件名或扩展名模式（如 *.md、*architecture*.cs），只要路径列表时使用。",
                     UseInstead: "要在文件内容里搜关键词用 search_file_content；要看目录层级用 get_file_tree。",
-                    Limits: "maxResults 默认 100、上限 500（超出按 500，响应回显生效值）。"),
-                new("OcrRecognizeImage", "对图像或文档图片执行本地 OCR 文字检测与识别，返回包含边界框和置信度的识别文本行。",
-                    "Read", "files",
-                    WhenToUse: "需要从截图、扫描图片或包含文字的图像文件中提取文字信息时使用。",
-                    UseInstead: "纯文本文件通读请用 read_note_content；Markdown 大纲请用 get_note_outline。",
-                    Limits: "支持 PNG、JPEG、WEBP、BMP 格式 base64 字符串；受 OCR 并发排队与超时门禁保护。")
+                    Limits: "maxResults 默认 100、上限 500（超出按 500，响应回显生效值）。")
             },
             ModuleCode: "files",
             SupportsApi: true,
-            SupportsMcp: true
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("files:read", "只读文件浏览、行阅读与大纲检索", "浏览目录、按行/范围读取文件正文、正则搜源码、大纲解析与下载", "Read", "GET /api/filesystem/browse|read-text|read-range|metadata|outline|find-files|download*, POST /api/filesystem/search"),
+                new("files:write", "文件写入、上传与目录变更", "新建目录、在线保存文本、移动重命名删除及上传文件", "Dangerous", "POST /api/filesystem/mkdir|write-text|content|action|upload")
+            }
+        ),
+
+        new McpCategoryCatalog(
+            "ocr",
+            "👁️ 通用多模态 OCR 识别 (OCR)",
+            "支持端侧 RapidOCR 与云端/本地 VLM、自定义预处理与识别参数、命名预设及外部图片/PDF 识别（REST: /api/ocr; MCP: OCR 工具）",
+            new List<McpToolCatalogItem>
+            {
+                new("OcrRecognizeImage", "对外部或数据源图片执行通用自定义参数 OCR 文字识别与排版提取（支持文件路径、Base64 与受控 HTTPS 图片链接）。",
+                    "Execute", "ocr",
+                    WhenToUse: "需要从截图、外部链接图片、票据或扫描图片中提取文字、表格 Markdown 或按自定义指令抽取结构化内容时使用。",
+                    UseInstead: "不确定可用引擎或参数预设时先调用 ocr_list_profiles；读纯文本笔记用 read_note_content。",
+                    Limits: "单图上限 10 MB；默认不返回坐标框以节省上下文，需要定位时传 includeBoxes=true。",
+                    RequiredScope: "ocr:recognize"),
+                new("OcrListProfiles", "查询当前可用 OCR 引擎（端侧 ONNX / 云端 VLM / 本地 VLM）、熔断健康状态及内置/自定义参数预设清单。",
+                    "Read", "ocr",
+                    WhenToUse: "首次调用 ocr_recognize_image 或需要选择特定场景预设（如票据增强、高清扫描、表格提取）时使用。",
+                    UseInstead: "直接执行图片识别请用 ocr_recognize_image。",
+                    Limits: "无参。",
+                    RequiredScope: "ocr:read")
+            },
+            ModuleCode: "ocr",
+            SupportsApi: true,
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("ocr:read", "只读查询 OCR 能力、预设与任务状态", "查询可用引擎、熔断健康状态、预设参数及任务进度", "Read", "GET /api/ocr/capabilities|profiles|status|jobs/{id}|packages"),
+                new("ocr:recognize", "执行通用图片/批处理/异步 OCR 识别", "发起单图/批量/异步 PDF 识别，或触发知识库文档按需 OCR（需同时具备 index:write）", "Execute", "POST /api/ocr/recognize|/recognize/batch|/jobs|/jobs/{id}/cancel"),
+                new("ocr:profiles:write", "新增、编辑与删除 OCR 参数预设", "持久化维护自定义 OCR 参数预设模板", "Dangerous", "PUT/DELETE /api/ocr/profiles/{id}")
+            }
         ),
 
         new McpCategoryCatalog(
             "sources",
-            "📁 知识源配置管理 (Sources)",
-            "知识源路径配置、启停开关、可用性探测与宏观统计信息（REST: /api/Sources; MCP: 数据源管理工具）",
+            "📁 知识源与知识库管理 (Sources & KB)",
+            "知识源路径、物理隔离知识库、连接器与嵌入/切片规格管理（REST: /api/sources, /api/knowledge-bases, /api/paths; MCP: 数据源工具）",
             new List<McpToolCatalogItem>
             {
                 new("ListSources", "列出所有已配置的知识库数据源及其索引统计（计数取自各库 kb.db 物理事实源）。",
@@ -215,13 +270,18 @@ public static class McpCatalogRegistry
             },
             ModuleCode: "sources",
             SupportsApi: true,
-            SupportsMcp: true
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("sources:read", "只读查看知识源、知识库与规格列表", "查看光源、路径目录、知识库清单、连接器与 Embedding/Chunking 规格", "Read", "GET /api/sources*, GET /api/paths, GET /api/knowledge-bases, .../connectors|specs"),
+                new("sources:write", "维护数据源、知识库、连接器与规格配置", "创建/修改/启停/删除数据源、知识库、连接器及嵌入/切片规格", "Dangerous", "POST/PUT/PATCH/DELETE /api/sources*, /api/knowledge-bases*")
+            }
         ),
 
         new McpCategoryCatalog(
             "index",
-            "⚡ 索引与分块维护 (Index)",
-            "向量分块切片维护、BM25 倒排索引状态与增量/全量构建（REST: /api/Index, /api/BM25Index; MCP: 索引状态工具）",
+            "⚡ 索引、切片与图谱维护 (Index)",
+            "向量/BM25/图谱构建、文档切片维护、知识库任务队列及词法修复（REST: /api/index, /api/bm25index, /api/jobs, /api/graph/rebuild; MCP: 索引工具）",
             new List<McpToolCatalogItem>
             {
                 new("GetIndexStatus", "获取当前索引状态，按物理知识库逐库统计分块数、文档数、向量数。",
@@ -242,23 +302,33 @@ public static class McpCatalogRegistry
             },
             ModuleCode: "index",
             SupportsApi: true,
-            SupportsMcp: true
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("index:read", "只读查看索引摘要、文档/切片与任务状态", "查看索引分布、KB 文档与切片、漂移检查、对账事件及活跃/历史任务", "Read", "GET /api/index*, GET /api/bm25index/summary, GET /api/jobs*, GET .../documents|chunks|drift"),
+                new("index:write", "执行索引构建、文档切片、任务控制与图谱更新", "触发全量/增量重建、重切片、词法修复、任务取消清理及图谱节点边写入", "Dangerous", "POST/PUT/DELETE /api/index*, /api/jobs*, .../reindex|rechunk|documents|chunks")
+            }
         ),
 
         new McpCategoryCatalog(
             "models",
             "🧠 模型调度与管理 (Models)",
-            "本地与云端模型运行时状态、显存驻留、探针基准测试与动态热重载（REST: /api/Models, /api/Settings）",
+            "本地与云端模型运行时状态、显存驻留、OpenAI /v1/models 发现、OCR 模型包及服务商管理（REST: /api/models, /v1/models, /api/ocr/packages）",
             new List<McpToolCatalogItem>(),
             ModuleCode: "models",
             SupportsApi: true,
-            SupportsMcp: false
+            SupportsMcp: false,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("models:read", "只读查询模型列表、运行时状态与可用模型包", "查看本地/云端模型列表、下载进度、展示名称及 /v1/models", "Read", "GET /api/models*, GET /v1/models*, POST /api/models/remote-models|probe*"),
+                new("models:write", "模型切换、下载、卸载与服务商配置维护", "切换模型、下载/转换/删除模型与 OCR 权重包、配置外部 Provider", "Dangerous", "POST/PUT/DELETE /api/models/* 变更操作, POST /api/ocr/packages/*/download")
+            }
         ),
 
         new McpCategoryCatalog(
             "system",
             "🛠 系统监控与运维 (System)",
-            "系统健康检查、硬件加速感知、操作日志与链路诊断（REST: /api/System, /api/Logs; MCP: 连通性测试）",
+            "系统健康指标、GPU 显存调度、告警规则、日志审计、平台能力与 API Key 治理（REST: /api/system, /api/gpu, /api/settings, /api/logs, /api/apikeys; MCP: 连通性测试）",
             new List<McpToolCatalogItem>
             {
                 new("Ping", "测试 MCP 通道双向连通性，返回 pong。",
@@ -274,7 +344,13 @@ public static class McpCatalogRegistry
             },
             ModuleCode: "system",
             SupportsApi: true,
-            SupportsMcp: true
+            SupportsMcp: true,
+            RestActions: new List<RestActionCatalogItem>
+            {
+                new("system:read", "只读监控系统状态、GPU 显存、日志与性能追踪", "查看系统/索引指标、告警规则、GPU Session、日志内容及基础性能统计", "Read", "GET /api/system*, GET /api/gpu/memory|sessions, GET /api/settings*, GET /api/logs*"),
+                new("system:write", "系统设置保存、显存释放、告警配置与服务运维", "保存系统配置、释放 GPU 显存、管理告警规则、重启服务及基准压测", "Dangerous", "POST /api/gpu/shrink, POST /api/system/restart|alerts/rules, POST/PUT/DELETE /api/settings*"),
+                new("system:apikeys", "API Key 密钥全生命周期管理", "创建、查看、编辑、启停及吊销系统 API Key（高危管理员权限）", "Dangerous", "GET/POST/PUT/PATCH/DELETE /api/apikeys*")
+            }
         )
     };
 
@@ -334,7 +410,8 @@ public static class McpCatalogRegistry
     public static string? GetModuleByToolName(string toolName)
     {
         if (string.IsNullOrWhiteSpace(toolName)) return null;
-        return ToolToModuleMap.TryGetValue(toolName, out var module) ? module : null;
+        if (ToolToModuleMap.TryGetValue(toolName, out var module)) return module;
+        return ToolItemMap.TryGetValue(Key(toolName), out var item) ? item.ModuleCode : null;
     }
 
     /// <summary>
@@ -361,11 +438,81 @@ public static class McpCatalogRegistry
     }
 
     /// <summary>
+    /// 根据 MCP 工具名称反查其所需权限作用域（优先返回显式 RequiredScope，否则回退为 "{ModuleCode}:read"）
+    /// </summary>
+    public static string? GetRequiredScopeByToolName(string toolName)
+    {
+        if (string.IsNullOrWhiteSpace(toolName)) return null;
+        if (ToolItemMap.TryGetValue(Key(toolName), out var item))
+        {
+            return !string.IsNullOrWhiteSpace(item.RequiredScope)
+                ? item.RequiredScope
+                : $"{item.ModuleCode}:read";
+        }
+        var module = GetModuleByToolName(toolName);
+        return string.IsNullOrWhiteSpace(module) ? null : $"{module}:read";
+    }
+
+    /// <summary>
+    /// 获取目录内注册的全部合法粗粒度模块代号与细粒度 REST Scope 集合
+    /// </summary>
+    public static IReadOnlySet<string> GetAllRegisteredScopes()
+    {
+        var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var cat in Categories)
+        {
+            set.Add(cat.ModuleCode);
+            if (cat.RestActions != null)
+            {
+                foreach (var action in cat.RestActions)
+                {
+                    set.Add(action.Scope);
+                }
+            }
+            foreach (var tool in cat.Tools)
+            {
+                if (!string.IsNullOrWhiteSpace(tool.RequiredScope))
+                {
+                    set.Add(tool.RequiredScope);
+                }
+            }
+        }
+        return set;
+    }
+
+    /// <summary>
+    /// 检查给定 Scope 是否在统一目录中合法注册（含模块级或动作级）
+    /// </summary>
+    public static bool IsRegisteredScope(string? scope)
+    {
+        if (string.IsNullOrWhiteSpace(scope)) return false;
+        return GetAllRegisteredScopes().Contains(scope.Trim());
+    }
+
+    /// <summary>
+    /// 计算目录结构签名（SHA-256 前 16 位），供前后端检测服务目录版本漂移
+    /// </summary>
+    public static string ComputeCatalogDigest()
+    {
+        var parts = Categories
+            .OrderBy(c => c.ModuleCode, StringComparer.Ordinal)
+            .Select(c =>
+            {
+                var actions = string.Join(",", (c.RestActions ?? Enumerable.Empty<RestActionCatalogItem>()).Select(a => a.Scope).OrderBy(s => s, StringComparer.Ordinal));
+                var tools = string.Join(",", c.Tools.Select(t => t.Name).OrderBy(s => s, StringComparer.Ordinal));
+                return $"{c.ModuleCode}|[{actions}]|[{tools}]";
+            });
+        var raw = string.Join(";", parts);
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(raw));
+        return Convert.ToHexString(hash)[..16].ToLowerInvariant();
+    }
+
+    /// <summary>
     /// 检查指定工具名称是否为系统内已知工具
     /// </summary>
     public static bool IsKnownTool(string toolName)
     {
         if (string.IsNullOrWhiteSpace(toolName)) return false;
-        return ToolToModuleMap.ContainsKey(toolName);
+        return ToolToModuleMap.ContainsKey(toolName) || ToolItemMap.ContainsKey(Key(toolName));
     }
 }

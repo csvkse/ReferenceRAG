@@ -217,7 +217,8 @@ public class KnowledgeFileTools
         [Description("相对子目录（可选，如 \"src/api\"）")] string? subPath = null,
         [Description("文件名通配过滤（可选，如 \"*.md\" 或 \"*.cs\"）")] string? filePattern = null,
         [Description("匹配行前后上下文行数（0 ~ 5，默认 1）")] int contextLines = 1,
-        [Description("最大匹配命中条数（默认 50，上限 500，超出按 500 处理）")] int maxMatches = 50)
+        [Description("最大匹配命中条数（默认 50，上限 500，超出按 500 处理）")] int maxMatches = 50,
+        [Description("精确的源内相对文件路径，须与 sourceName 同传，不能与 subPath 或 filePattern 同传")] string? filePath = null)
     {
         using var scope = _serviceProvider.CreateScope();
         if (!CheckToolPermission(scope.ServiceProvider, nameof(SearchFileContent), out var permErr))
@@ -228,6 +229,8 @@ public class KnowledgeFileTools
 
         try
         {
+            if (filePath != null && string.IsNullOrWhiteSpace(sourceName))
+                return McpResult.Fail("指定 filePath 时必须指定 sourceName。", McpErrorCodes.InvalidArgument);
             var allowed = GetAllowedSources(scope.ServiceProvider);
             List<string>? targetSources = null;
 
@@ -265,6 +268,7 @@ public class KnowledgeFileTools
                 Sources = targetSources,
                 SubPath = subPath,
                 FilePattern = filePattern,
+                FilePath = filePath,
                 ContextLines = effectiveContext,
                 MaxMatches = effectiveMax
             };
@@ -322,7 +326,8 @@ public class KnowledgeFileTools
                 if (resolved == null || IsScopedOut(resolved, allowed))
                     return McpResult.Fail($"无权限访问数据源或不存在: {sourceName}（可用 list_sources 查看合法名称）", McpErrorCodes.SourceNotFound);
 
-                sourceName = resolved.Name;
+                sourceName = resolved.Path;
+                if (allowed != null) allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { resolved.Path };
             }
 
             // 硬上限 500：此前 maxResults=5000 会返回 500 条 / 77KB，且描述未声明上限。
@@ -335,7 +340,7 @@ public class KnowledgeFileTools
             {
                 return McpResult.Fail(ex.Message, McpErrorCodes.InvalidArgument);
             }
-            var files = await searchEngine.FindFilesAsync(sourceName, globPattern, effectiveMaxResults);
+            var files = await searchEngine.FindFilesAsync(sourceName, globPattern, effectiveMaxResults, allowedSources: allowed);
             return McpResult.OkBounded(new
             {
                 success = true,

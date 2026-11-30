@@ -95,7 +95,10 @@ internal static partial class Program
             o.JsonSerializerOptions.NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals;
             o.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter());
         });
-        builder.Services.AddEndpointsApiExplorer(); builder.Services.AddSwaggerGen();
+        builder.Services.AddEndpointsApiExplorer(); builder.Services.AddSwaggerGen(c =>
+        {
+            c.OperationFilter<ReferenceRAG.ApiHost.Authentication.RequireScopeOperationFilter>();
+        });
         builder.Services.AddRagCoreServices(builder.Configuration);
         var app = builder.Build();
         // 全局异常处理必须早于其它中间件：未处理异常统一转成 JSON 错误体，

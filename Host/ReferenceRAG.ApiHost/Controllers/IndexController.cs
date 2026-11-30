@@ -14,6 +14,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/index")]
+[RequireScope("index:write", "Dangerous")]
 public class IndexController : ControllerBase
 {
     private readonly IVectorStore _vectorStore;
@@ -82,6 +83,7 @@ public class IndexController : ControllerBase
     /// 综合统计：文件数、分块数、向量模型、源数量、平均查询时间。
     /// 合并原 /VectorIndex/summary + /Dashboard/stats。
     /// </summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("summary")]
     public async Task<ActionResult<IndexSummary>> GetSummary()
     {
@@ -118,6 +120,7 @@ public class IndexController : ControllerBase
     /// 所有模型的向量索引列表（含模型文件是否存在）。
     /// 合并原 /VectorIndex/models + /Vectors/stats。
     /// </summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("models")]
     public async Task<ActionResult<List<VectorModelIndex>>> GetModels()
     {
@@ -152,6 +155,7 @@ public class IndexController : ControllerBase
     }
 
     /// <summary>当前模型的向量索引状态。</summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("models/current")]
     public async Task<ActionResult<VectorModelIndex>> GetCurrentModel()
     {

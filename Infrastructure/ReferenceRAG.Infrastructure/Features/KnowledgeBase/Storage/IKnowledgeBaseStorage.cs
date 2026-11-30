@@ -110,7 +110,10 @@ public interface IKnowledgeBaseStore
         int pageSize = 50,
         string? search = null,
         string? connectorId = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        string? name = null,
+        DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
+        Func<string, string, string?, bool>? authorizeDocument = null);
 
     Task<KnowledgeBaseDocumentRecord?> GetDocumentByIdAsync(string documentId, CancellationToken ct = default);
 
@@ -144,7 +147,8 @@ public interface IKnowledgeBaseStore
         int pageSize = 50,
         string? search = null,
         bool? enabledOnly = null,
-        CancellationToken ct = default);
+        CancellationToken ct = default,
+        Func<string, string, string?, bool>? authorizeDocument = null);
 
     Task<KnowledgeBaseChunkRecord?> GetChunkByIdAsync(string chunkId, CancellationToken ct = default);
 

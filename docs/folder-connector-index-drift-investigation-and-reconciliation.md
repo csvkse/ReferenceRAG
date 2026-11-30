@@ -1,6 +1,6 @@
 # 文件夹连接器索引漂移调研与修复方案
 
-调研日期为 2026-11-25。范围包括生产差异复盘、仓库与行业方案调研、修复设计和回归门禁。
+调研日期为 2026-11-25。范围包括生产差异复盘、仓库与行业方案调研、修复设计和回归门禁。2026-11-26 的正式环境执行与验收记录见[文末](#notes---note-正式环境对账记录)。
 
 ## 结论
 
@@ -12,6 +12,7 @@
 
 - 在知识库编辑面板打开已启用的文件夹连接器，选择 **对账预览**。预览展示旧索引、磁盘新增、更新、规则排除、歧义和已知解析失败。数据源的物理探查展示磁盘匹配数与列表的索引文档数。
 - `GET /api/knowledge-bases/{id}/connectors/{connectorId}/reconciliation` 返回只读清单。可传 `includeExcluded=true` 重新生成包含规则排除项的计划。执行走既有 `POST /api/knowledge-bases/{id}/jobs`，请求带对应的 `connectorId`、`reconciliationToken`、`confirmReconciliation` 和 `includeExcluded`。普通同步只处理现有文件，清理需通过对账计划提交。
+- 对账预览和执行均支持 `deferredPaths` 与 `retainedIndexPaths`。前者只接受本次预览中仅磁盘存在的完整相对路径，后者只接受仅索引存在的完整相对路径。两者均绑定到同一预览令牌，使用任一参数都需要显式确认。 [对账计划及校验](../Infrastructure/ReferenceRAG.Infrastructure/Features/KnowledgeBase/Jobs/FolderReconciliation.cs#L131)
 - 默认达到 100 条或占连接器索引 20% 即要求额外确认，配置项为 `Indexing.ReconciliationConfirmationCount` 和 `Indexing.ReconciliationConfirmationRatio`。空匹配集存在清理候选、以及显式纳入规则排除项时也需要确认。单批最多处理 50 条，清理索引不会删除源文件。
 - 预览令牌绑定连接器配置、磁盘修订清单、挂载标识和索引快照。遇到过期或执行中断时重新预览剩余差异，已提交批次保留。Linux 将覆盖根路径及其内部挂载都纳入校验。若无法确认根路径所在的卷或挂载，清理不可用。
 - 此功能没有引入数据库迁移或依赖。试点及备份恢复方案见下文，开发验证使用临时目录和临时知识库。
@@ -90,4 +91,43 @@
 | P1 · 匹配规则与平台约定 | 覆盖多后缀、排除目录、大小写差异、同名不同大小写、分隔符、符号链接与可访问性。探查与作业对同一清单一致，已被规则排除的文档单列，修改过滤范围后旧计划失效。 |
 | P1 · API 和操作界面 | 在现有源统计测试旁加入预览完整性和权限测试，确保预览不提交作业写入、普通同步不会绕过清理门禁，列表分别反映索引记录与本次磁盘结果。验证数量或比例门槛拦截及复核后的开放路径。 |
 
-优先在 `ReferenceRAG.Tests` 加一组真实临时目录与 SQLite 的同步工作者测试，在 `ReferenceRAG.Host.Tests` 覆盖预览与应用入口。以同库同键案例校验图谱归属，使用临时库覆盖纯词法和带向量模式。已有源计数、多库隔离、作业生命周期和连接器清理测试可随实现回归。以上为验收设计，本次文档调研未执行应用测试。 [现有源计数门禁](../tests/ReferenceRAG.Host.Tests/SourceCountsFromKnowledgeBaseGateTests.cs) · [现有作业生命周期门禁](../tests/ReferenceRAG.Host.Tests/JobRecoveryAndLifecycleGateTests.cs) · [现有连接器清理门禁](../tests/ReferenceRAG.Host.Tests/SystemOneAndConnectorPurgeGateTests.cs)
+优先在 `ReferenceRAG.Tests` 加一组真实临时目录与 SQLite 的同步工作者测试，在 `ReferenceRAG.Host.Tests` 覆盖预览与应用入口。以同库同键案例校验图谱归属，使用临时库覆盖纯词法和带向量模式。已有源计数、多库隔离、作业生命周期和连接器清理测试可随实现回归。以上为调研阶段的验收设计，试点实际执行的回归见下节。 [现有源计数门禁](../tests/ReferenceRAG.Host.Tests/SourceCountsFromKnowledgeBaseGateTests.cs) · [现有作业生命周期门禁](../tests/ReferenceRAG.Host.Tests/JobRecoveryAndLifecycleGateTests.cs) · [现有连接器清理门禁](../tests/ReferenceRAG.Host.Tests/SystemOneAndConnectorPurgeGateTests.cs)
+
+## Notes - Note 正式环境对账记录
+
+执行日期为 2026-11-26，范围为知识库 `Notes` 下的唯一文件夹连接器 `Notes - Note`。初始调研中，索引有 8,154 条，磁盘有 6,770 个规则匹配文件。净差 1,384 来自 4,485 条仅索引路径减去 3,101 条仅磁盘路径。旧同步只为现存路径生成更新，目录重组后的新路径会以新键入库，已经消失的旧键则继续计入索引。其中 2,578 对路径只差新增的 `Note/` 前缀。原始调研与执行使用不同时间点的清单，实际清理以执行时的重新预览为准。
+
+### 两次热修复
+
+| 修复与正式提交 | 失败原因与改动 |
+| --- | --- |
+| Markdown 准入与对账例外，`365dbf1e60f8620cc2bc58b7f543cf8088153a8d`，版本 `1.0.51.109` | 《Stream 和 byte[] 之间的转换》中的行末 C# 类型名 `Stream` 被不区分大小写的 PDF 语法正则误判。修复后仅匹配有 PDF 结构证据的 `stream` 和 `xref`，并允许在确认计划中按完整路径暂缓入库或保留旧索引。 [噪声检测](../Infrastructure/ReferenceRAG.Infrastructure/Helpers/NoiseChunkDetector.cs#L16) · [对账计划](../Infrastructure/ReferenceRAG.Infrastructure/Features/KnowledgeBase/Jobs/FolderReconciliation.cs#L131) |
+| PDF 文本提取，`77547c634d335a6027c9f1feabf11b9be443c159`，版本 `1.0.51.110` | 《新概念英语.自学导读2》是 507 页电子 PDF。嵌入字体解码产生 10,586 个不可打印 ASCII 控制字符，约占提取文本的 2.7%。用正式切片配置复现时只生成 1 个原始切片，超过 2% 乱码门槛后可用切片为 0。修复在 PDF 提取阶段去除异常控制字符，保留换行、制表符、Unicode 替换字符及原有质量门禁。正式文件修复后生成 438 个可用切片。 [PDF 提取器](../Infrastructure/ReferenceRAG.Infrastructure/Features/DocumentExtraction/Extractors/PdfPigDocumentExtractor.cs#L96) · [乱码门禁](../Infrastructure/ReferenceRAG.Infrastructure/Helpers/NoiseChunkDetector.cs#L30) |
+
+### 作业与备份
+
+| 作业 | 正式环境结果 |
+| --- | --- |
+| 首轮对账 `b224146f386a4733` | `PartiallySucceeded`。新增 3,100 条、更新 6 条，索引增至 11,254 条。两个空 Markdown、一个误判的 Markdown 和一个 PDF 入库失败，作业保留了全部 4,474 条旧索引候选。 |
+| 热修复后对账 `b837c91cc2e44ebd` | `Succeeded`。补录修复后的 Markdown，按新预览清理 4,473 条旧索引。暂缓两个空 Markdown 和新路径 PDF，保留旧 PDF 索引供检索。作业后有 6,782 条索引，其中 6,781 条与磁盘匹配。 |
+| 新 PDF 补录 `feb536157e22403c` | `Succeeded`。仅补录 `Note/5 英语/新概念/第2册/新概念英语.自学导读2.pdf`，旧 PDF 索引仍可检索。补录后索引总数为 6,783 条，先验证新路径正文命中，再备份。 |
+| 旧 PDF 清理 `5a47a0d413f8487f` | `Succeeded`。备份后重新预览，确认只清理 `5 英语/新概念/第2册/新概念英语.自学导读2.pdf` 的旧索引，无新增或更新。两个空 Markdown 继续暂缓，规则排除项始终未纳入清理。 |
+
+| 备份时点 | 正式宿主位置与验证 |
+| --- | --- |
+| 首轮对账前 | `/mnt/disk1/domains/Docker/dc/referencerag/backups/notes-reconcile-20261126-145658-1lZA2a/kb.db` |
+| 批量清理前 | `/mnt/disk1/domains/Docker/dc/referencerag/backups/notes-reconcile-20261126-184256-YqaqaU/kb.db`。SQLite `quick_check=ok`，备份含 11,254 条连接器文档。 |
+| 旧 PDF 清理前 | `/mnt/disk1/domains/Docker/dc/referencerag/backups/notes-pdf-reconcile-20261126-211833-SKyK8w/kb.db`。SQLite `quick_check=ok`，备份含 6,783 条连接器文档，旧、新 PDF 分别有 6,967 和 438 个可用切片。 |
+
+两个剩余 Markdown 在磁盘上均为 **0 字节**，解析器返回 `EmptyDocument`，没有正文可供切片。它们仍符合后缀匹配规则，本次通过 `deferredPaths` 暂缓入库，原文件保留。以下两个路径仍列在最终清单的仅磁盘项中。
+
+- `Note/1 工作/笔记/技术发展历史/前端设计规范/分区排版/机场、街道指示系统设计.md`
+- `Note/1 工作/笔记/技术发展历史/前端设计规范/界面框架/苹果Human Interface Guidelines设计系统.md`
+
+### 回归测试与正式验收
+
+- 第一次热修复的提交验收通过 17 项核心门禁和 3 项 Host 控制器测试。核心门禁覆盖目录迁移、差异例外及 PDF 噪声判定，验证行末 `Stream` 可以作为正常内容通过，真实 PDF 结构仍被拦截。 [对账门禁](../tests/ReferenceRAG.Tests/FolderReconciliationGateTests.cs) · [PDF 门禁](../tests/ReferenceRAG.Tests/PdfParsingAndScannedDocumentGateTests.cs) · [Host 控制器测试](../tests/ReferenceRAG.Host.Tests/KnowledgeBasesControllerTests.cs)
+- 第一次热修复上线后，正式环境版本为 `1.0.51.109`，健康接口返回 HTTP 200。限定修复后的 Markdown 路径查询 `Stream` 命中 2 条。迁移后的语法笔记新路径可检索，已清理的旧路径无命中，保留的旧 PDF 路径仍可检索。
+- 第二次热修复的回归用例用合成 PDF 的 `ToUnicode` 映射复现非法控制字符，并断言保留正文、页标记与 Unicode 替换字符。新增用例在修复前因仍含 `U+0001` 失败，修复后通过。提交前复跑 `PdfParsingAndScannedDocumentGateTests` 和 `FolderReconciliationGateTests`，共 18 项通过。 [字体映射回归用例](../tests/ReferenceRAG.Tests/PdfParsingAndScannedDocumentGateTests.cs#L144)
+- 正式环境最终运行 `1.0.51.110`。镜像 `referencerag:deploy-77547c634d33`、运行程序集的版本元数据和远端 `master` 的完整提交哈希一致。容器状态为 `running / healthy`，重启计数为 0，`GET /api/system/health` 返回 HTTP 200。
+- 最终有 6,782 条索引，全部与当前磁盘路径匹配。磁盘有 6,784 个规则匹配文件，两个仅磁盘路径为暂缓入库的空 Markdown，索引独有路径为 0。PDF 按文件名查询只返回新路径，按书名、`Lesson`、`练习` 和 `课文` 检索，新路径各命中 5 条，旧路径均无命中。PDF 的 SHA-256 与操作前一致。

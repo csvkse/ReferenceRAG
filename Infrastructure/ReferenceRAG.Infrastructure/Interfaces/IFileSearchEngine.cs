@@ -18,5 +18,6 @@ public interface IFileSearchEngine
     /// <summary>
     /// 仅按文件名通配模式快速查找定位文件路径（对标 fd-find）
     /// </summary>
-    Task<List<string>> FindFilesAsync(string? sourceName, string globPattern, int maxResults = 100, CancellationToken ct = default);
+    Task<List<string>> FindFilesAsync(string? sourceName, string globPattern, int maxResults = 100, CancellationToken ct = default,
+        IReadOnlyCollection<string>? allowedSources = null);
 }

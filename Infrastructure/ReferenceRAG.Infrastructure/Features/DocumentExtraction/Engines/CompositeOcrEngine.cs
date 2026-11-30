@@ -4,24 +4,30 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.Configuration;
+using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
+using ReferenceRAG.Core.Features.Ocr.Services;
 
 namespace ReferenceRAG.Core.Features.DocumentExtraction.Engines;
 
 /// <summary>
 /// 组合/责任链 OCR 适配器（组合模式与适配器模式）
-/// 允许多个引擎（本地 ONNX、云端多模态、Mock）级联，自动选举首个可用引擎
+/// 根据 OcrExecutionOptions.Engine 偏好选举首选可用引擎，并支持降级兜底。
 /// </summary>
 public sealed class CompositeOcrEngine : IOcrInferenceEngine
 {
     private readonly IReadOnlyList<IOcrInferenceEngine> _engines;
+    private readonly IComponentConfigHub? _configHub;
     private readonly ILogger<CompositeOcrEngine>? _logger;
 
     public CompositeOcrEngine(
         IEnumerable<IOcrInferenceEngine>? engines = null,
-        ILogger<CompositeOcrEngine>? logger = null)
+        ILogger<CompositeOcrEngine>? logger = null,
+        IComponentConfigHub? configHub = null)
     {
         _logger = logger;
+        _configHub = configHub;
         _engines = engines?.ToList() ?? new List<IOcrInferenceEngine>();
     }
 
@@ -31,14 +37,24 @@ public sealed class CompositeOcrEngine : IOcrInferenceEngine
     {
         get
         {
-            var active = _engines.FirstOrDefault(e => e.IsAvailable);
+            var active = SelectActiveEngine(null);
             return active != null ? $"Composite({active.EngineName})" : "Composite(None)";
         }
     }
 
     public async Task<OcrRecognitionResult> RecognizeImageAsync(ReadOnlyMemory<byte> imageBytes, CancellationToken ct = default)
     {
-        var active = _engines.FirstOrDefault(e => e.IsAvailable);
+        string? configuredEngine = null;
+        if (_configHub != null)
+        {
+            try
+            {
+                configuredEngine = (await _configHub.GetOptionsAsync<OcrExecutionOptions>("ocr", ct)).Engine;
+            }
+            catch { }
+        }
+
+        var active = SelectActiveEngine(configuredEngine);
         if (active == null)
         {
             _logger?.LogWarning("[CompositeOcrEngine] 无任何可用的 OCR 识别引擎");
@@ -46,5 +62,21 @@ public sealed class CompositeOcrEngine : IOcrInferenceEngine
         }
 
         return await active.RecognizeImageAsync(imageBytes, ct);
+    }
+
+    private IOcrInferenceEngine? SelectActiveEngine(string? preferred)
+    {
+        if (!string.IsNullOrWhiteSpace(preferred))
+        {
+            var normalized = OcrParameterResolver.NormalizeEngineId(preferred);
+            var matched = _engines.FirstOrDefault(e =>
+                e.IsAvailable &&
+                (e.EngineName.Contains(preferred, StringComparison.OrdinalIgnoreCase) ||
+                 (normalized == "cloud_vlm" && e.EngineName.Contains("CloudVlm", StringComparison.OrdinalIgnoreCase)) ||
+                 (normalized == "rapid_ocr" && e.EngineName.Contains("RapidOcr", StringComparison.OrdinalIgnoreCase))));
+            if (matched != null) return matched;
+        }
+
+        return _engines.FirstOrDefault(e => e.IsAvailable);
     }
 }

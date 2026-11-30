@@ -257,7 +257,8 @@ public sealed class KnowledgeBaseSyncWorker
                             Vectors: null,
                             ProducerCohort: specId,
                             ParseStatus: extractResult.Status.ToString(),
-                            DiagnosticMessage: extractResult.DiagnosticMessage
+                            DiagnosticMessage: extractResult.DiagnosticMessage,
+                            Title: extractResult.Title
                         );
                         var cleanCommit = await cleanLease.Store.CommitDocumentAsync(emptyBatch, ct);
                         if (cleanCommit.Success)
@@ -352,7 +353,8 @@ public sealed class KnowledgeBaseSyncWorker
                         DiagnosticMessage: docDiag,
                         ExpectedReadRevision: plan != null ? nextReadRevision : null,
                         Graph: plan != null ? BuildFileGraph(change.SourceKey, textContent, chunks) : null,
-                        ValidateBeforeCommit: validateCommit
+                        ValidateBeforeCommit: validateCommit,
+                        Title: extractResult.Title
                     );
 
                     var commitResult = await lease.Store.CommitDocumentAsync(batch, ct);

@@ -18,6 +18,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [ApiExplorerSettings(IgnoreApi = true)]
 [Route("api/[controller]")]
+[RequireScope("index:write", "Execute")]
 public class BM25IndexController : ControllerBase
 {
     private readonly IBM25Store _bm25Store;
@@ -297,6 +298,7 @@ public class BM25IndexController : ControllerBase
     /// BM25 搜索
     /// </summary>
     [HttpGet("search")]
+    [RequireScope("search:read")]
     public async Task<ActionResult<BM25SearchResponse>> Search(
         [FromQuery] string query,
         [FromQuery] int topK = 10,
@@ -400,6 +402,7 @@ public class BM25IndexController : ControllerBase
     /// <summary>
     /// 获取 BM25 统计摘要
     /// </summary>
+    [RequireScope("index:read", "Read")]
     [HttpGet("summary")]
     public async Task<ActionResult<BM25Summary>> GetSummary([FromQuery] string? kbId = null)
     {

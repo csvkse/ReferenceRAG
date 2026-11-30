@@ -10,44 +10,117 @@ using ReferenceRAG.Core.Features.Configuration;
 using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 using ReferenceRAG.Core.Features.Ocr.Domain;
+using ReferenceRAG.Core.Features.Ocr.StateMachine;
 
 namespace ReferenceRAG.Core.Features.Ocr.Services;
 
 /// <summary>
-/// 通用 OCR 门面服务默认实现（包含信号量限流、配置动态下沉与跨场景消费）
+/// 通用 OCR 门面服务实现
+/// 融合：四级参数合并链 + SkiaSharp 预处理管道 + 指纹缓存代理 + 双通道舱壁限流 + 熔断/执行状态机 + 级联路由。
 /// </summary>
 public sealed class OcrService : IOcrService
 {
-    private readonly IOcrInferenceEngine _engine;
+    private readonly IReadOnlyList<IOcrEngineAdapter> _adapters;
     private readonly IComponentConfigHub _configHub;
+    private readonly OcrParameterResolver _parameterResolver;
+    private readonly SkiaOcrImagePreprocessor _preprocessor;
+    private readonly OcrResultCache _cache;
+    private readonly OcrLaneBulkhead _bulkhead;
+    private readonly OcrCircuitBreakerStateMachine _circuitBreaker;
+    private readonly OcrLayoutFormatter _formatter;
     private readonly ILogger<OcrService>? _logger;
-    private static readonly SemaphoreSlim _inferenceGate = new(1, 1);
 
+    /// <summary>
+    /// 全功能 DI 构造函数
+    /// </summary>
+    [Microsoft.Extensions.DependencyInjection.ActivatorUtilitiesConstructor]
+    public OcrService(
+        IEnumerable<IOcrEngineAdapter> adapters,
+        IComponentConfigHub configHub,
+        OcrParameterResolver parameterResolver,
+        SkiaOcrImagePreprocessor preprocessor,
+        OcrResultCache cache,
+        OcrLaneBulkhead bulkhead,
+        OcrCircuitBreakerStateMachine circuitBreaker,
+        OcrLayoutFormatter formatter,
+        ILogger<OcrService>? logger = null)
+    {
+        _adapters = adapters?.ToList() ?? throw new ArgumentNullException(nameof(adapters));
+        _configHub = configHub ?? throw new ArgumentNullException(nameof(configHub));
+        _parameterResolver = parameterResolver ?? throw new ArgumentNullException(nameof(parameterResolver));
+        _preprocessor = preprocessor ?? throw new ArgumentNullException(nameof(preprocessor));
+        _cache = cache ?? throw new ArgumentNullException(nameof(cache));
+        _bulkhead = bulkhead ?? throw new ArgumentNullException(nameof(bulkhead));
+        _circuitBreaker = circuitBreaker ?? throw new ArgumentNullException(nameof(circuitBreaker));
+        _formatter = formatter ?? throw new ArgumentNullException(nameof(formatter));
+        _logger = logger;
+    }
+
+    /// <summary>
+    /// 向后兼容单引擎测试构造函数（适配器桥接 Mock/单引擎 IOcrInferenceEngine）
+    /// </summary>
     public OcrService(
         IOcrInferenceEngine engine,
         IComponentConfigHub configHub,
         ILogger<OcrService>? logger = null)
     {
-        _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        ArgumentNullException.ThrowIfNull(engine);
         _configHub = configHub ?? throw new ArgumentNullException(nameof(configHub));
         _logger = logger;
+        _adapters = [engine is IOcrEngineAdapter adapter ? adapter : new LegacyEngineAdapterBridge(engine)];
+        _parameterResolver = new OcrParameterResolver(new OcrProfileStore(configHub));
+        _preprocessor = new SkiaOcrImagePreprocessor();
+        _cache = new OcrResultCache();
+        _bulkhead = new OcrLaneBulkhead();
+        _circuitBreaker = new OcrCircuitBreakerStateMachine();
+        _formatter = new OcrLayoutFormatter();
     }
 
-    public string EngineName => _engine.EngineName;
+    public string EngineName
+    {
+        get
+        {
+            var available = _adapters.FirstOrDefault(a => a.IsAvailable);
+            return available?.DisplayName ?? _adapters.FirstOrDefault()?.DisplayName ?? "None";
+        }
+    }
 
-    public bool IsAvailable => _engine.IsAvailable;
+    public bool IsAvailable => _adapters.Any(a => a.IsAvailable);
 
-    public async Task<OcrResult> RecognizeImageAsync(
+    public Task<OcrResult> RecognizeImageAsync(
         ReadOnlyMemory<byte> imageBytes,
         OcrExecutionOptions? options = null,
         CancellationToken ct = default)
     {
-        options ??= await _configHub.GetOptionsAsync<OcrExecutionOptions>("ocr", ct);
+        var custom = new OcrCustomParameters
+        {
+            IsExternalInvocation = false,
+            Recognition = options != null
+                ? new OcrRecognitionOptions
+                {
+                    MinConfidence = options.ConfidenceThreshold,
+                    MinMeaningfulChars = options.MinMeaningfulCharThreshold
+                }
+                : null
+        };
+        return RecognizeAsync(imageBytes, custom, options, ct);
+    }
 
-        if (!options.Enabled || string.Equals(options.ExecutionMode, "Disabled", StringComparison.OrdinalIgnoreCase))
+    public async Task<OcrResult> RecognizeAsync(
+        ReadOnlyMemory<byte> imageBytes,
+        OcrCustomParameters? customParameters,
+        OcrExecutionOptions? executionOptions = null,
+        CancellationToken ct = default)
+    {
+        var execOpts = executionOptions ?? await _configHub.GetOptionsAsync<OcrExecutionOptions>("ocr", ct);
+        if (!execOpts.Enabled || string.Equals(execOpts.ExecutionMode, "Disabled", StringComparison.OrdinalIgnoreCase))
         {
             _logger?.LogDebug("[OcrService] OCR 全局配置或执行模式为禁用状态");
-            return new OcrResult(string.Empty, Array.Empty<OcrLine>(), 0f, EngineName, TimeSpan.Zero);
+            return OcrResult.CreateFailed(
+                "OCR 基础设施已被全局禁用。",
+                EngineName,
+                TimeSpan.Zero,
+                category: OcrFailureCategory.Disabled);
         }
 
         if (imageBytes.IsEmpty)
@@ -55,67 +128,187 @@ public sealed class OcrService : IOcrService
             return new OcrResult(string.Empty, Array.Empty<OcrLine>(), 1f, EngineName, TimeSpan.Zero);
         }
 
-        var sw = Stopwatch.StartNew();
-        await _inferenceGate.WaitAsync(ct);
+        var fsm = new OcrExecutionStateMachine();
+        fsm.TransitionTo(OcrExecutionPhase.ResolvingOptions);
+        var effective = await _parameterResolver.ResolveAsync(execOpts, customParameters, ct);
+
+        fsm.TransitionTo(OcrExecutionPhase.Preprocessing);
+        OcrImageFrame frame;
         try
         {
-            int effectiveTimeout = options.GetEffectiveTimeoutSeconds(EngineName);
-            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(effectiveTimeout));
-            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+            frame = _preprocessor.Preprocess(imageBytes, effective);
+        }
+        catch (Exception ex) when (ex is ArgumentException or System.IO.InvalidDataException)
+        {
+            fsm.TransitionTo(OcrExecutionPhase.Failed);
+            return OcrResult.CreateFailed(ex.Message, EngineName, TimeSpan.Zero, category: OcrFailureCategory.InvalidArgument);
+        }
 
-            var rawRes = await _engine.RecognizeImageAsync(imageBytes, linkedCts.Token);
-            sw.Stop();
-
-            string text = rawRes.Text ?? string.Empty;
-            float conf = rawRes.Confidence;
-
-            var rawLines = string.IsNullOrWhiteSpace(text)
-                ? Array.Empty<string>()
-                : text.Split(new[] { "\r\n", "\r", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-
-            var lines = rawLines
-                .Select(line => new OcrLine(line.Trim(), conf))
-                .ToList();
-
-            // 置信度与最小字数质量门禁
-            if (conf < options.ConfidenceThreshold)
+        fsm.TransitionTo(OcrExecutionPhase.CheckingCache);
+        string cacheKey = OcrResultCache.BuildKey(frame.ContentSha256, effective);
+        if (effective.UseCache && _cache.TryGet(cacheKey, out var cachedResult) && cachedResult != null)
+        {
+            fsm.TransitionTo(OcrExecutionPhase.Completed);
+            return cachedResult with
             {
-                _logger?.LogDebug("[OcrService] 识别置信度 {Conf:F2} 低于门禁阈值 {Threshold:F2}", conf, options.ConfidenceThreshold);
+                CacheHit = true,
+                Timings = effective.IncludeTimings ? fsm.BuildTimings() : null,
+                EffectiveOptions = effective.IncludeEffectiveOptions ? effective : null
+            };
+        }
+
+        var routePlan = BuildCandidateRoute(effective);
+        if (routePlan.Candidates.Count == 0)
+        {
+            fsm.TransitionTo(OcrExecutionPhase.Failed);
+            return OcrResult.CreateFailed(
+                routePlan.UnavailableMessage ?? "当前系统未检测到可用的 OCR 引擎或模型。",
+                EngineName,
+                TimeSpan.Zero,
+                category: OcrFailureCategory.Unavailable);
+        }
+
+        bool degraded = false;
+        string? degradationReason = null;
+        OcrEngineOutput? finalOutput = null;
+        IOcrEngineAdapter? usedAdapter = null;
+        bool lastWasTimeout = false;
+        string? lastError = null;
+
+        for (int i = 0; i < routePlan.Candidates.Count; i++)
+        {
+            var candidate = routePlan.Candidates[i];
+            if (!_circuitBreaker.AllowRequest(candidate.EngineId))
+            {
+                degraded = true;
+                degradationReason = $"引擎 {candidate.EngineId} 处于熔断冷却期，已自动切换备用引擎。";
+                continue;
             }
 
-            return new OcrResult(
-                FullText: text,
-                Lines: lines,
-                AverageConfidence: conf,
-                EngineName: rawRes.ModelName ?? EngineName,
-                ElapsedTime: sw.Elapsed,
-                IsSuccess: true);
+            if (i > 0 && !degraded)
+            {
+                degraded = true;
+                degradationReason = $"主引擎不可用或执行失败 ({lastError})，已降级至 {candidate.EngineId}。";
+            }
+
+            var (output, isTimeout, rateLimited, errorMsg) = await ExecuteSingleAdapterAsync(
+                candidate, frame, effective, execOpts, fsm, isCascadeEscalation: false, ct);
+
+            if (rateLimited)
+            {
+                fsm.TransitionTo(OcrExecutionPhase.RateLimited);
+                return OcrResult.CreateFailed(
+                    errorMsg ?? "OCR 处理队列繁忙，请稍后重试。",
+                    candidate.DisplayName,
+                    TimeSpan.FromMilliseconds(fsm.BuildTimings().Total),
+                    category: OcrFailureCategory.RateLimited);
+            }
+
+            if (output is { IsSuccess: true })
+            {
+                _circuitBreaker.RecordSuccess(candidate.EngineId);
+                finalOutput = output;
+                usedAdapter = candidate;
+
+                // 置信度级联升级判定 (Cascade Strategy)
+                if (effective.Strategy == "cascade" && i == 0 && ShouldEscalateToVlm(output, effective))
+                {
+                    var vlmEscalator = routePlan.CascadeEscalator;
+                    if (vlmEscalator != null && vlmEscalator.EngineId != candidate.EngineId && _circuitBreaker.AllowRequest(vlmEscalator.EngineId))
+                    {
+                        _logger?.LogInformation(
+                            "[OcrService] 级联策略触发升级：{Primary} 置信度 {Conf:F2} < {Threshold:F2} 或结果为空，升级至 {Vlm}",
+                            candidate.EngineId, output.Confidence, effective.CascadeConfidenceThreshold, vlmEscalator.EngineId);
+
+                        var (vlmOutput, _, _, vlmErr) = await ExecuteSingleAdapterAsync(
+                            vlmEscalator, frame, effective, execOpts, fsm, isCascadeEscalation: true, ct);
+
+                        if (vlmOutput is { IsSuccess: true } && !string.IsNullOrWhiteSpace(vlmOutput.Text))
+                        {
+                            _circuitBreaker.RecordSuccess(vlmEscalator.EngineId);
+                            finalOutput = vlmOutput;
+                            usedAdapter = vlmEscalator;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(vlmErr))
+                        {
+                            _circuitBreaker.RecordFailure(vlmEscalator.EngineId, vlmErr);
+                        }
+                    }
+                }
+
+                break;
+            }
+
+            lastWasTimeout = isTimeout;
+            lastError = errorMsg;
+            _circuitBreaker.RecordFailure(candidate.EngineId, errorMsg);
         }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+
+        if (finalOutput == null || usedAdapter == null)
         {
-            sw.Stop();
-            int effectiveTimeout = options.GetEffectiveTimeoutSeconds(EngineName);
-            _logger?.LogWarning("[OcrService] 图像 OCR 推理超时 ({Timeout}s，引擎: {Engine})", effectiveTimeout, EngineName);
+            fsm.TransitionTo(lastWasTimeout ? OcrExecutionPhase.TimedOut : OcrExecutionPhase.Failed);
+            var timings = fsm.BuildTimings();
             return OcrResult.CreateFailed(
-                $"图像 OCR 推理超时 ({effectiveTimeout}s)",
+                lastError ?? "所有可用 OCR 引擎均执行失败。",
                 EngineName,
-                sw.Elapsed,
-                isTimeout: true);
+                TimeSpan.FromMilliseconds(timings.Total),
+                isTimeout: lastWasTimeout,
+                category: lastWasTimeout ? OcrFailureCategory.Timeout : OcrFailureCategory.InferenceError);
         }
-        catch (Exception ex)
+
+        fsm.TransitionTo(OcrExecutionPhase.PostProcessing);
+        var filteredLines = FilterLines(finalOutput, effective);
+        var (formattedText, orderedLines) = _formatter.Format(filteredLines, finalOutput.Text, effective);
+        float avgConf = orderedLines.Count > 0 ? orderedLines.Average(l => l.Confidence) : finalOutput.Confidence;
+
+        if (effective.MinMeaningfulChars > 0 && formattedText.Length < effective.MinMeaningfulChars)
         {
-            sw.Stop();
-            _logger?.LogError(ex, "[OcrService] 图像 OCR 推理异常（引擎: {Engine}）", EngineName);
-            return OcrResult.CreateFailed(
-                $"图像 OCR 推理异常: {ex.Message}",
-                EngineName,
-                sw.Elapsed,
-                isTimeout: false);
+            _logger?.LogDebug("[OcrService] 识别字符数 {Len} 低于最小有效字符门禁 {Min}", formattedText.Length, effective.MinMeaningfulChars);
         }
-        finally
+
+        fsm.TransitionTo(degraded ? OcrExecutionPhase.Degraded : OcrExecutionPhase.Completed);
+        var finalTimings = fsm.BuildTimings();
+
+        var result = new OcrResult(
+            FullText: formattedText,
+            Lines: orderedLines,
+            AverageConfidence: avgConf,
+            EngineName: finalOutput.ModelName,
+            ElapsedTime: TimeSpan.FromMilliseconds(finalTimings.Total),
+            IsSuccess: true,
+            Format: effective.OutputFormat,
+            Degraded: degraded,
+            DegradationReason: degradationReason,
+            AppliedProfile: effective.AppliedProfile,
+            CacheHit: false,
+            Timings: effective.IncludeTimings ? finalTimings : null,
+            EffectiveOptions: effective.IncludeEffectiveOptions ? effective : null);
+
+        if (effective.UseCache)
         {
-            _inferenceGate.Release();
+            _cache.Set(cacheKey, result, TimeSpan.FromSeconds(Math.Clamp(execOpts.ResultCacheTtlSeconds, 5, 3600)));
         }
+
+        return result;
+    }
+
+    public Task<IReadOnlyList<OcrEngineStatusInfo>> GetEngineStatusesAsync(CancellationToken ct = default)
+    {
+        var list = _adapters.Select(a =>
+        {
+            var (state, failures, cooldown) = _circuitBreaker.GetSnapshot(a.EngineId);
+            return new OcrEngineStatusInfo(
+                EngineId: a.EngineId,
+                DisplayName: a.DisplayName,
+                Kind: a.Kind.ToString(),
+                IsAvailable: a.IsAvailable,
+                CircuitState: state.ToString(),
+                ConsecutiveFailures: failures,
+                CooldownRemainingSeconds: cooldown,
+                Capabilities: a.Capabilities);
+        }).ToArray();
+
+        return Task.FromResult<IReadOnlyList<OcrEngineStatusInfo>>(list);
     }
 
     public async Task<OcrBatchResult> RecognizePagesAsync(
@@ -148,7 +341,7 @@ public sealed class OcrService : IOcrService
 
             progress?.Report(new OcrProgressInfo(
                 CurrentPage: pageIndex,
-                TotalPages: -1, // 流式未知总页数
+                TotalPages: -1,
                 StatusMessage: $"已识别第 {pageIndex} 页，耗时 {res.ElapsedTime.TotalMilliseconds:F0}ms",
                 ExtractedChars: sb.Length));
         }
@@ -160,5 +353,145 @@ public sealed class OcrService : IOcrService
             TotalPages: pageIndex,
             ProcessedPages: pageResults.Count,
             TotalElapsed: sw.Elapsed);
+    }
+
+    private async Task<(OcrEngineOutput? Output, bool IsTimeout, bool RateLimited, string? ErrorMessage)> ExecuteSingleAdapterAsync(
+        IOcrEngineAdapter adapter,
+        OcrImageFrame frame,
+        OcrEffectiveOptions effective,
+        OcrExecutionOptions execOpts,
+        OcrExecutionStateMachine fsm,
+        bool isCascadeEscalation,
+        CancellationToken ct)
+    {
+        fsm.TransitionTo(OcrExecutionPhase.AcquiringLane);
+        IDisposable laneLease;
+        try
+        {
+            laneLease = await _bulkhead.AcquireAsync(
+                adapter.Kind,
+                execOpts.MaxLocalConcurrency,
+                execOpts.MaxRemoteConcurrency,
+                execOpts.MaxQueuedRequests,
+                ct);
+        }
+        catch (OcrRateLimitException ex)
+        {
+            return (null, false, true, ex.Message);
+        }
+
+        using (laneLease)
+        {
+            fsm.TransitionTo(isCascadeEscalation ? OcrExecutionPhase.EscalatingCascade : OcrExecutionPhase.InferringPrimary);
+            int timeoutSeconds = Math.Max(effective.TimeoutSeconds, execOpts.GetEffectiveTimeoutSeconds(adapter.EngineId));
+            using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, timeoutCts.Token);
+
+            try
+            {
+                var output = await adapter.RecognizeAsync(frame, effective, linkedCts.Token);
+                if (!output.IsSuccess)
+                {
+                    return (output, output.IsTimeout, false, output.ErrorMessage ?? "引擎推理返回失败。");
+                }
+                return (output, false, false, null);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            {
+                _logger?.LogWarning("[OcrService] 图像 OCR 推理超时 ({Timeout}s，引擎: {Engine})", timeoutSeconds, adapter.EngineId);
+                return (null, true, false, $"图像 OCR 推理超时 ({timeoutSeconds}s)");
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                _logger?.LogError(ex, "[OcrService] 图像 OCR 推理异常（引擎: {Engine}）", adapter.EngineId);
+                return (null, false, false, $"图像 OCR 推理异常: {ex.Message}");
+            }
+        }
+    }
+
+    private (List<IOcrEngineAdapter> Candidates, IOcrEngineAdapter? CascadeEscalator, string? UnavailableMessage) BuildCandidateRoute(
+        OcrEffectiveOptions effective)
+    {
+        var available = _adapters.Where(a => a.IsAvailable).ToList();
+        var preferredId = OcrParameterResolver.NormalizeEngineId(effective.PreferredEngine);
+        var preferred = available.FirstOrDefault(a => string.Equals(a.EngineId, preferredId, StringComparison.OrdinalIgnoreCase));
+
+        if (effective.Strategy == "explicit")
+        {
+            if (preferred == null)
+            {
+                return ([], null, $"显式指定的 OCR 引擎 '{effective.PreferredEngine}' 当前不可用或未就绪。");
+            }
+            return ([preferred], null, null);
+        }
+
+        // 若请求带 Prompt 或 JsonSchema 且策略为 auto，优先选具备该能力的 VLM 引擎
+        bool requiresSemanticVlm = !string.IsNullOrWhiteSpace(effective.Prompt) || !string.IsNullOrWhiteSpace(effective.JsonSchema);
+        var ordered = new List<IOcrEngineAdapter>();
+
+        if (effective.Strategy == "auto" && requiresSemanticVlm)
+        {
+            ordered.AddRange(available.Where(a => a.Capabilities.SupportsPrompt || a.Capabilities.SupportsJsonSchema));
+        }
+
+        if (preferred != null && !ordered.Contains(preferred))
+        {
+            ordered.Add(preferred);
+        }
+
+        foreach (var candidate in available)
+        {
+            if (!ordered.Contains(candidate))
+            {
+                ordered.Add(candidate);
+            }
+        }
+
+        var vlmEscalator = available.FirstOrDefault(a => string.Equals(a.EngineId, "cloud_vlm", StringComparison.OrdinalIgnoreCase))
+                        ?? available.FirstOrDefault(a => string.Equals(a.EngineId, "local_vlm", StringComparison.OrdinalIgnoreCase));
+
+        return (ordered, vlmEscalator, null);
+    }
+
+    private static bool ShouldEscalateToVlm(OcrEngineOutput primaryOutput, OcrEffectiveOptions effective)
+    {
+        if (string.IsNullOrWhiteSpace(primaryOutput.Text)) return true;
+        if (primaryOutput.Confidence < effective.CascadeConfidenceThreshold) return true;
+        return false;
+    }
+
+    private static IReadOnlyList<OcrLine> FilterLines(OcrEngineOutput raw, OcrEffectiveOptions options)
+    {
+        if (raw.Lines is { Count: > 0 })
+        {
+            return raw.Lines
+                .Where(line => !string.IsNullOrWhiteSpace(line.Text) && line.Confidence >= options.MinConfidence)
+                .ToArray();
+        }
+
+        if (string.IsNullOrWhiteSpace(raw.Text)) return Array.Empty<OcrLine>();
+
+        return raw.Text
+            .Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries)
+            .Where(l => !string.IsNullOrWhiteSpace(l) && raw.Confidence >= options.MinConfidence)
+            .Select(l => new OcrLine(l.Trim(), raw.Confidence))
+            .ToArray();
+    }
+
+    private sealed class LegacyEngineAdapterBridge(IOcrInferenceEngine inner) : IOcrEngineAdapter
+    {
+        public string EngineId => OcrParameterResolver.NormalizeEngineId(inner.EngineName);
+        public string DisplayName => inner.EngineName;
+        public OcrEngineKind Kind => inner.EngineName.Contains("Cloud", StringComparison.OrdinalIgnoreCase)
+            ? OcrEngineKind.RemoteIo
+            : OcrEngineKind.LocalCompute;
+        public OcrEngineCapabilities Capabilities { get; } = new(true, false, false, false, false);
+        public bool IsAvailable => inner.IsAvailable;
+
+        public async Task<OcrEngineOutput> RecognizeAsync(OcrImageFrame frame, OcrEffectiveOptions options, CancellationToken ct = default)
+        {
+            var res = await inner.RecognizeImageAsync(frame.EncodedBytes, ct);
+            return new OcrEngineOutput(res.Text, res.Confidence, res.ModelName ?? inner.EngineName, res.Lines, IsSuccess: true);
+        }
     }
 }

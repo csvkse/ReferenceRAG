@@ -212,6 +212,25 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
+        const unlinkingKbId = ref('');
+        const handleUnlink = async (sourceName, kbId) => {
+            if (!sourceName || !kbId) return;
+            unlinkingKbId.value = kbId;
+            try {
+                await sourcesApi.unlink(sourceName, kbId, 'retain');
+                message.success('已解除该数据源与知识库的挂载');
+                await loadSources(true);
+                const refreshed = sources.value.find(s => s.name === sourceName);
+                if (refreshed) {
+                    linkTargets.value = [refreshed];
+                }
+            } catch (err) {
+                message.error('解绑失败: ' + (err.response?.data?.error || err.message));
+            } finally {
+                unlinkingKbId.value = '';
+            }
+        };
+
         // File Manager Drawer state
         const showFileManager = ref(false);
         const fileManagerSource = ref(null);
@@ -731,8 +750,8 @@ const component = /*@__PURE__*/ _defineComponent({
             newSource, formRules, columns, loadSources, handleCreateSource, resetForm,
             loadKnowledgeBases, refreshSourceAndKbOptions,
             handleToggle, handleEdit, handleInspectSource, handleDelete, showFileManager,
-            knowledgeBases, kbOptions, linkModalVisible, linkTargets, linkKbId, linking,
-            checkedRowKeys, openLinkModal, openBatchLink, handleLink,
+            knowledgeBases, kbOptions, linkModalVisible, linkTargets, linkKbId, linking, unlinkingKbId,
+            checkedRowKeys, openLinkModal, openBatchLink, handleLink, handleUnlink,
             fileManagerSource, handleOpenFileManager, handleSearchSource,
             highlightedPath, rowProps, syncFromRoute, goToKnowledgeBases, sourceOrigin,
             showReconcilePanel, reconcileReport, reconcileIssues, reconcileLoading,
@@ -877,6 +896,21 @@ component.template = `
         <n-text depth="3" style="font-size: 13px">
           {{ linkTargets.length === 1 ? '源路径：' + linkTargets[0].path : '已选择 ' + linkTargets.length + ' 个数据源' }}
         </n-text>
+        <div v-if="linkTargets.length === 1 && linkTargets[0]?.linkedKnowledgeBases?.length">
+          <n-text depth="3" style="font-size: 12px; display: block; margin-bottom: 6px;">当前已挂载知识库：</n-text>
+          <n-space size="small" style="flex-wrap: wrap;">
+            <n-tag
+              v-for="lk in linkTargets[0].linkedKnowledgeBases"
+              :key="lk.id"
+              size="small"
+              type="info"
+              closable
+              @close="handleUnlink(linkTargets[0].name, lk.id)"
+            >
+              {{ lk.name || lk.id }}
+            </n-tag>
+          </n-space>
+        </div>
         <n-select
           v-model:value="linkKbId"
           :options="kbOptions"

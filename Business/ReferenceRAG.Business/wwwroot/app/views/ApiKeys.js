@@ -2,10 +2,12 @@ import { defineComponent as _defineComponent, ref, reactive, computed, onMounted
 import {
     NCard, NSpace, NButton, NTag, NDataTable, NModal, NForm, NFormItem,
     NInput, NCheckbox, NCheckboxGroup, NRadio, NRadioGroup, NRadioButton, NAlert, NText,
-    NPopconfirm, NDescriptions, NDescriptionsItem, useMessage
+    NPopconfirm, NDescriptions, NDescriptionsItem, NDatePicker, useMessage
 } from 'naive-ui';
-import { apiKeysApi, knowledgeBasesApi } from '/app/api/index.js';
+import { apiKeysApi, knowledgeBasesApi, settingsApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbModelLabel } from '/shared/kb-label.js';
+
+const EXPECTED_CATALOG_MODULES = ['chat', 'search', 'files', 'ocr', 'sources', 'index', 'models', 'system'];
 
 const component = /*@__PURE__*/ _defineComponent({
     name: 'ApiKeys',
@@ -15,7 +17,17 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const keys = ref([]);
         const loading = ref(false);
-        const metaCatalog = ref({ categories: [], modules: [], mcpTools: [], sources: [] });
+        const metaCatalog = ref({
+            categories: [],
+            modules: [],
+            restActions: [],
+            mcpTools: [],
+            sources: [],
+            knowledgeBases: [],
+            catalogDigest: '',
+            serverVersion: ''
+        });
+        const configuredServicePort = ref(7897);
 
         // 新建/编辑弹窗
         const showModal = ref(false);
@@ -31,6 +43,8 @@ const component = /*@__PURE__*/ _defineComponent({
             selectedScopes: [],
             allTools: true,
             selectedTools: [],
+            expiresPreset: 'never',
+            expiresAt: null,
             sourceScopeMode: 'all',
             selectedKnowledgeBases: [],
             selectedSources: []
@@ -53,17 +67,32 @@ const component = /*@__PURE__*/ _defineComponent({
         const showGuideModal = ref(false);
         const guideKey = ref('');
 
+        const catalogDriftWarning = computed(() => {
+            const cats = metaCatalog.value.categories || [];
+            if (!cats.length) return '';
+            const actual = new Set(cats.map(c => c.moduleCode));
+            const missing = EXPECTED_CATALOG_MODULES.filter(m => !actual.has(m));
+            if (missing.length === 0) return '';
+            return `当前连接的服务端目录缺少模块 [${missing.join(', ')}]（当前目录版本: ${metaCatalog.value.catalogDigest || '未知'}），可能正运行旧版后端镜像或未重新编译宿主二进制，请重建并重启后端服务。`;
+        });
+
         const loadCatalog = async () => {
             try {
-                const [metaRes, kbRes, specs] = await Promise.all([
+                const [metaRes, kbRes, specs, settingsRes] = await Promise.all([
                     apiKeysApi.getMetaCatalog(),
                     knowledgeBasesApi.getAll().catch(() => ({ data: [] })),
-                    loadKbSpecMap()
+                    loadKbSpecMap(),
+                    settingsApi.get().catch(() => null)
                 ]);
                 const baseCatalog = metaRes.data || { categories: [], modules: [], mcpTools: [], sources: [] };
-                baseCatalog.knowledgeBases = kbRes.data || [];
+                if (!Array.isArray(baseCatalog.knowledgeBases) || baseCatalog.knowledgeBases.length === 0) {
+                    baseCatalog.knowledgeBases = kbRes.data || [];
+                }
                 baseCatalog.kbSpecMap = specs;
                 metaCatalog.value = baseCatalog;
+                if (settingsRes?.data?.service?.port) {
+                    configuredServicePort.value = Number(settingsRes.data.service.port) || 7897;
+                }
             } catch (err) {
                 console.warn('获取权限元数据失败:', err);
             }
@@ -108,6 +137,12 @@ const component = /*@__PURE__*/ _defineComponent({
                                  (cat.moduleCode || '').toLowerCase().includes(kw) ||
                                  (cat.description || '').toLowerCase().includes(kw);
                 if (matchCat) return true;
+                const matchRest = (cat.restActions || []).some(a =>
+                    (a.scope || '').toLowerCase().includes(kw) ||
+                    (a.name || '').toLowerCase().includes(kw) ||
+                    (a.description || '').toLowerCase().includes(kw)
+                );
+                if (matchRest) return true;
                 const matchTool = (cat.tools || []).some(t =>
                     (t.name || '').toLowerCase().includes(kw) || (t.description || '').toLowerCase().includes(kw)
                 );
@@ -133,54 +168,100 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
+        const isScopeCoveredBySelection = (scope) => {
+            if (form.selectedScopes.includes('*') || form.selectedScopes.includes(scope)) return true;
+            const sepIdx = scope.indexOf(':');
+            if (sepIdx > 0 && form.selectedScopes.includes(scope.slice(0, sepIdx))) return true;
+            return false;
+        };
+
+        const getCategorySelectedRestCount = (cat) => {
+            const actions = cat.restActions || [];
+            if (actions.length === 0) return form.selectedScopes.includes(cat.moduleCode) ? 1 : 0;
+            return actions.filter(a => isScopeCoveredBySelection(a.scope)).length;
+        };
+
         // 统计模块下已勾选工具数
         const getCategorySelectedToolCount = (cat) => {
             if (!cat.tools || cat.tools.length === 0) return 0;
             return cat.tools.filter(t => form.selectedTools.includes(t.name)).length;
         };
 
-        // 分类勾选判定（三态联动）
+        // 分类勾选判定（三态联动：模块+REST动作+MCP工具）
         const isCategoryFullyChecked = (cat) => {
-            if (!form.selectedScopes.includes(cat.moduleCode)) return false;
+            const restActions = cat.restActions || [];
+            const restAll = restActions.length > 0
+                ? getCategorySelectedRestCount(cat) === restActions.length
+                : form.selectedScopes.includes(cat.moduleCode);
+            if (!restAll) return false;
             if (!cat.tools || cat.tools.length === 0) return true;
             return getCategorySelectedToolCount(cat) === cat.tools.length;
         };
 
         const isCategoryIndeterminate = (cat) => {
-            const modChecked = form.selectedScopes.includes(cat.moduleCode);
-            if (!cat.tools || cat.tools.length === 0) return false;
-            const count = getCategorySelectedToolCount(cat);
-            if (modChecked) {
-                return count > 0 && count < cat.tools.length;
-            } else {
-                return count > 0;
-            }
+            if (isCategoryFullyChecked(cat)) return false;
+            const restCount = getCategorySelectedRestCount(cat);
+            const toolCount = getCategorySelectedToolCount(cat);
+            return restCount > 0 || toolCount > 0;
         };
 
         const syncGlobalFlags = () => {
             const categories = metaCatalog.value.categories || [];
-            const allModules = categories.map(c => c.moduleCode);
             const allTools = categories.flatMap(c => (c.tools || []).map(t => t.name));
 
-            form.allScopes = allModules.length > 0 && allModules.every(m => form.selectedScopes.includes(m));
+            form.allScopes = categories.length > 0 && categories.every(c => {
+                const restActions = c.restActions || [];
+                return restActions.length > 0
+                    ? restActions.every(a => isScopeCoveredBySelection(a.scope))
+                    : form.selectedScopes.includes(c.moduleCode);
+            });
             form.allTools = allTools.length > 0 && allTools.every(t => form.selectedTools.includes(t));
+        };
+
+        const toggleRestActionNode = (cat, actionScope) => {
+            const actions = (cat.restActions || []).map(a => a.scope);
+            const currentlyChecked = isScopeCoveredBySelection(actionScope);
+            let nextSelected = new Set(form.selectedScopes);
+
+            if (nextSelected.has(cat.moduleCode)) {
+                nextSelected.delete(cat.moduleCode);
+                actions.forEach(s => nextSelected.add(s));
+            }
+
+            if (currentlyChecked) {
+                nextSelected.delete(actionScope);
+            } else {
+                nextSelected.add(actionScope);
+            }
+
+            // 如果该模块下所有二级动作均已勾选，自动合并为整模块代号（保留清洁存储与向前兼容）
+            if (actions.length > 0 && actions.every(s => nextSelected.has(s))) {
+                actions.forEach(s => nextSelected.delete(s));
+                nextSelected.add(cat.moduleCode);
+            }
+
+            form.selectedScopes = Array.from(nextSelected);
+            syncGlobalFlags();
         };
 
         // 切换业务分类主节点勾选
         const toggleCategoryNode = (cat) => {
             const isChecked = isCategoryFullyChecked(cat);
+            const actions = (cat.restActions || []).map(a => a.scope);
             if (isChecked) {
-                // 取消该模块授权，并同步移除其下所有 MCP 工具
-                form.selectedScopes = form.selectedScopes.filter(m => m !== cat.moduleCode);
+                // 取消该模块及所有二级 REST 动作，并同步移除其下所有 MCP 工具
+                const dropSet = new Set([cat.moduleCode, ...actions]);
+                form.selectedScopes = form.selectedScopes.filter(m => !dropSet.has(m));
                 if (cat.tools && cat.tools.length > 0) {
                     const toolNames = new Set(cat.tools.map(t => t.name));
                     form.selectedTools = form.selectedTools.filter(t => !toolNames.has(t));
                 }
             } else {
-                // 开启该模块授权，并同步勾选其下所有 MCP 工具
-                if (!form.selectedScopes.includes(cat.moduleCode)) {
-                    form.selectedScopes.push(cat.moduleCode);
-                }
+                // 开启该整模块授权，移除零碎子作用域后放行整模块与旗下工具
+                const dropSet = new Set(actions);
+                const next = form.selectedScopes.filter(m => !dropSet.has(m));
+                if (!next.includes(cat.moduleCode)) next.push(cat.moduleCode);
+                form.selectedScopes = next;
                 if (cat.tools && cat.tools.length > 0) {
                     const toolSet = new Set(form.selectedTools);
                     cat.tools.forEach(t => toolSet.add(t.name));
@@ -197,13 +278,15 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const toggleToolNode = (cat, toolName) => {
             const idx = form.selectedTools.indexOf(toolName);
+            const toolItem = (cat.tools || []).find(t => t.name === toolName);
             if (idx >= 0) {
                 form.selectedTools.splice(idx, 1);
             } else {
                 form.selectedTools.push(toolName);
-                // 自动同步激活父级业务功能模块！
-                if (!form.selectedScopes.includes(cat.moduleCode)) {
-                    form.selectedScopes.push(cat.moduleCode);
+                // 按 MCP 工具所需最小 REST 作用域自动联动激活，避免过度放大整个模块权限
+                const neededScope = toolItem?.requiredScope || cat.moduleCode;
+                if (!isScopeCoveredBySelection(neededScope)) {
+                    form.selectedScopes.push(neededScope);
                 }
             }
             syncGlobalFlags();
@@ -230,13 +313,23 @@ const component = /*@__PURE__*/ _defineComponent({
             message.success('已应用「知识问答与检索」预设策略');
         };
 
+        const selectAiMultimodalOps = () => {
+            form.selectedScopes = ['chat', 'search', 'files:read', 'ocr:read', 'ocr:recognize', 'sources:read'];
+            form.selectedTools = (metaCatalog.value.categories || [])
+                .filter(c => ['search', 'files', 'ocr', 'sources'].includes(c.moduleCode))
+                .flatMap(c => (c.tools || []).filter(t => !t.riskLevel || t.riskLevel !== 'Dangerous').map(t => t.name));
+            syncGlobalFlags();
+            message.success('已应用「多模态问答 + OCR 识图」预设策略（排除高危写入）');
+        };
+
         const selectReadOnly = () => {
             const categories = metaCatalog.value.categories || [];
-            form.selectedScopes = categories.map(c => c.moduleCode);
+            form.selectedScopes = categories
+                .flatMap(c => (c.restActions || []).filter(a => a.riskLevel === 'Read').map(a => a.scope));
             form.selectedTools = categories
                 .flatMap(c => (c.tools || []).filter(t => t.riskLevel === 'Read').map(t => t.name));
             syncGlobalFlags();
-            message.success('已应用「只读探测」安全策略');
+            message.success('已应用「最小只读探测」安全策略（仅 Read 动作与工具）');
         };
 
         const clearAll = () => {
@@ -245,6 +338,22 @@ const component = /*@__PURE__*/ _defineComponent({
             form.allScopes = false;
             form.allTools = false;
             message.info('已清空全部功能模块与工具');
+        };
+
+        const applyExpiresPreset = (preset) => {
+            form.expiresPreset = preset;
+            if (preset === 'never') {
+                form.expiresAt = null;
+                return;
+            }
+            if (preset === 'custom') {
+                if (!form.expiresAt) {
+                    form.expiresAt = Date.now() + 30 * 86400 * 1000;
+                }
+                return;
+            }
+            const days = preset === '7d' ? 7 : preset === '30d' ? 30 : 90;
+            form.expiresAt = Date.now() + days * 86400 * 1000;
         };
 
         const openCreateModal = () => {
@@ -258,6 +367,8 @@ const component = /*@__PURE__*/ _defineComponent({
             form.selectedScopes = categories.map(m => m.moduleCode);
             form.allTools = true;
             form.selectedTools = categories.flatMap(c => (c.tools || []).map(t => t.name));
+            form.expiresPreset = 'never';
+            form.expiresAt = null;
             form.sourceScopeMode = 'all';
             form.selectedKnowledgeBases = (metaCatalog.value.knowledgeBases || []).map(k => k.id);
             form.selectedSources = (metaCatalog.value.sources || []).map(s => s.name);
@@ -296,6 +407,15 @@ const component = /*@__PURE__*/ _defineComponent({
                 form.allTools = false;
                 form.selectedTools = tools;
             }
+            syncGlobalFlags();
+
+            if (row.expiresAt) {
+                form.expiresPreset = 'custom';
+                form.expiresAt = new Date(row.expiresAt).getTime();
+            } else {
+                form.expiresPreset = 'never';
+                form.expiresAt = null;
+            }
 
             form.sourceScopeMode = row.sourceScopeMode || 'all';
             const kbIds = parseJsonArray(row.allowedKnowledgeBaseIds);
@@ -319,7 +439,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 return;
             }
             if (form.selectedScopes.length === 0) {
-                message.warning('请至少勾选一个业务功能模块');
+                message.warning('请至少勾选一个业务功能模块或二级权限作用域');
                 return;
             }
 
@@ -331,6 +451,7 @@ const component = /*@__PURE__*/ _defineComponent({
                     allowMcp: form.allowMcp,
                     allowedScopes: form.allScopes ? '["*"]' : JSON.stringify(form.selectedScopes),
                     allowedMcpTools: form.allTools ? '["*"]' : JSON.stringify(form.selectedTools),
+                    expiresAt: form.expiresPreset === 'never' || !form.expiresAt ? null : new Date(form.expiresAt).toISOString(),
                     sourceScopeMode: form.sourceScopeMode,
                     allowedKnowledgeBaseIds: form.sourceScopeMode === 'all' ? '[]' : JSON.stringify(form.selectedKnowledgeBases),
                     allowedSources: form.sourceScopeMode === 'all' ? '[]' : JSON.stringify(form.selectedSources)
@@ -394,11 +515,16 @@ const component = /*@__PURE__*/ _defineComponent({
             showGuideModal.value = true;
         };
 
+        const isDesktopOrigin = computed(() => window.location.protocol === 'app:');
+
         const mcpConfigJson = computed(() => {
-            const host = window.location.origin;
+            const host = isDesktopOrigin.value
+                ? `http://127.0.0.1:${configuredServicePort.value || 7897}`
+                : window.location.origin;
             return JSON.stringify({
                 mcpServers: {
                     "ReferenceRAG": {
+                        type: "streamableHttp",
                         url: `${host}/api/mcp`,
                         headers: {
                             Authorization: `Bearer ${guideKey.value}`
@@ -408,17 +534,36 @@ const component = /*@__PURE__*/ _defineComponent({
             }, null, 2);
         });
 
+        const scopeLabelMap = computed(() => {
+            const map = new Map();
+            for (const c of (metaCatalog.value.categories || [])) {
+                map.set(c.moduleCode, c.name);
+                for (const a of (c.restActions || [])) {
+                    map.set(a.scope, `${a.scope} (${a.name})`);
+                }
+            }
+            return map;
+        });
+
+        const formatScopeTag = (scope) => {
+            const label = scopeLabelMap.value.get(scope);
+            if (!label) return scope;
+            if (scope.includes(':')) return scope;
+            const shortName = label.replace(/\s*\([^)]*\)$/, '');
+            return shortName;
+        };
+
         const columns = [
             {
                 title: '名称',
                 key: 'name',
-                width: 170,
+                width: 165,
                 render: (row) => h('div', { style: { fontWeight: '600' } }, row.name)
             },
             {
                 title: '密钥前缀',
                 key: 'keyPrefix',
-                width: 150,
+                width: 145,
                 render: (row) => h(NTag, { type: 'default', size: 'small', style: { fontFamily: 'monospace' } }, {
                     default: () => `${row.keyPrefix}...`
                 })
@@ -426,7 +571,7 @@ const component = /*@__PURE__*/ _defineComponent({
             {
                 title: '通道权限',
                 key: 'channels',
-                width: 140,
+                width: 120,
                 render: (row) => h(NSpace, { size: 'small' }, {
                     default: () => [
                         h(NTag, { type: row.allowApi ? 'success' : 'default', size: 'small' }, { default: () => 'API' }),
@@ -435,7 +580,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 })
             },
             {
-                title: '业务功能模块',
+                title: '业务功能模块与动作',
                 key: 'allowedScopes',
                 ellipsis: { tooltip: true },
                 render: (row) => {
@@ -443,15 +588,24 @@ const component = /*@__PURE__*/ _defineComponent({
                     if (scopes.includes('*') || scopes.length === 0) {
                         return h(NTag, { type: 'primary', size: 'small' }, { default: () => '全模块放行 (*)' });
                     }
-                    return h(NSpace, { size: 'small' }, {
-                        default: () => scopes.map(s => h(NTag, { size: 'small', secondary: true }, { default: () => s }))
+                    return h(NSpace, { size: 'small', wrap: true }, {
+                        default: () => scopes.map(s => {
+                            const isFine = s.includes(':');
+                            const isOcr = s === 'ocr' || s.startsWith('ocr:');
+                            return h(NTag, {
+                                size: 'small',
+                                type: isOcr ? 'info' : 'default',
+                                secondary: true,
+                                title: scopeLabelMap.value.get(s) || s
+                            }, { default: () => isFine ? s : formatScopeTag(s) });
+                        })
                     });
                 }
             },
             {
                 title: 'MCP 工具范围',
                 key: 'allowedMcpTools',
-                width: 140,
+                width: 130,
                 render: (row) => {
                     if (!row.allowMcp) {
                         return h(NTag, { type: 'default', size: 'small' }, { default: () => '未开启 MCP' });
@@ -466,7 +620,7 @@ const component = /*@__PURE__*/ _defineComponent({
             {
                 title: '知识库/源范围',
                 key: 'sourceScopeMode',
-                width: 170,
+                width: 165,
                 render: (row) => {
                     if (row.sourceScopeMode === 'all') {
                         return h(NTag, { type: 'success', size: 'small', secondary: true }, { default: () => '全部知识库/源 (*)' });
@@ -482,23 +636,33 @@ const component = /*@__PURE__*/ _defineComponent({
                 }
             },
             {
-                title: '状态',
+                title: '状态与有效期',
                 key: 'isEnabled',
-                width: 80,
-                render: (row) => h(NTag, { type: row.isEnabled ? 'success' : 'error', size: 'small' }, {
-                    default: () => row.isEnabled ? '启用' : '禁用'
-                })
+                width: 155,
+                render: (row) => {
+                    const isExpired = Boolean(row.expiresAt && new Date(row.expiresAt).getTime() < Date.now());
+                    return h(NSpace, { size: 4, align: 'center' }, {
+                        default: () => [
+                            h(NTag, { type: row.isEnabled && !isExpired ? 'success' : 'error', size: 'small' }, {
+                                default: () => !row.isEnabled ? '禁用' : (isExpired ? '已过期' : '启用')
+                            }),
+                            h(NText, { depth: 3, style: { fontSize: '11px' } }, {
+                                default: () => row.expiresAt ? new Date(row.expiresAt).toLocaleDateString('zh-CN') : '永久'
+                            })
+                        ]
+                    });
+                }
             },
             {
                 title: '最后使用',
                 key: 'lastUsedAt',
-                width: 160,
+                width: 155,
                 render: (row) => row.lastUsedAt ? new Date(row.lastUsedAt).toLocaleString('zh-CN') : '从未'
             },
             {
                 title: '操作',
                 key: 'actions',
-                width: 220,
+                width: 215,
                 render: (row) => h(NSpace, { size: 'small' }, {
                     default: () => [
                         h(NButton, { size: 'small', onClick: () => openEditModal(row) }, { default: () => '编辑' }),
@@ -524,15 +688,17 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const __returned__ = {
-            keys, loading, metaCatalog, showModal, isEdit, submitting, form, kbLabel,
+            keys, loading, metaCatalog, catalogDriftWarning, configuredServicePort, isDesktopOrigin,
+            showModal, isEdit, submitting, form, kbLabel,
             showSecretModal, createdSecret, showGuideModal, guideKey, mcpConfigJson,
             columns, loadKeys, openCreateModal, openEditModal, handleSave, handleToggle,
-            handleDelete, copyToClipboard, openGuide,
+            handleDelete, copyToClipboard, openGuide, applyExpiresPreset,
             // 统一树状矩阵状态与操作方法
             filteredCategories, isCategoryCollapsed, toggleCategoryCollapse, toggleExpandAll,
             isCategoryFullyChecked, isCategoryIndeterminate, toggleCategoryNode,
+            isScopeCoveredBySelection, getCategorySelectedRestCount, toggleRestActionNode,
             getCategorySelectedToolCount, isToolChecked, toggleToolNode,
-            selectAll, selectStandardOps, selectReadOnly, clearAll,
+            selectAll, selectStandardOps, selectAiMultimodalOps, selectReadOnly, clearAll,
             scopeSearchKeyword, scopeProtocolFilter
         };
         return __returned__;
@@ -543,7 +709,10 @@ component.template = `
   <n-space vertical :size="20">
     <n-card title="🔑 API Key 授权管理">
       <template #header-extra>
-        <n-space>
+        <n-space align="center">
+          <n-tag v-if="metaCatalog.serverVersion" size="small" secondary type="info">
+            目录 v{{ metaCatalog.serverVersion }} ({{ metaCatalog.catalogDigest }})
+          </n-tag>
           <n-button type="primary" @click="openCreateModal">
             新建 API Key
           </n-button>
@@ -553,8 +722,12 @@ component.template = `
         </n-space>
       </template>
 
+      <n-alert v-if="catalogDriftWarning" type="warning" title="前后端目录版本不一致警告" style="margin-bottom: 14px;">
+        {{ catalogDriftWarning }}
+      </n-alert>
+
       <n-text depth="3" style="display: block; margin-bottom: 16px;">
-        为第三方应用、AI Agent（如 Cursor、Claude Desktop、Dify）及内部系统分配独立的细粒度访问凭证，支持 REST API 与 MCP 协议功能模块化统一授权与数据源分流。
+        为第三方应用、AI Agent（如 Cursor、Claude Desktop、Dify）及内部系统分配独立的细粒度访问凭证，支持 REST API 二级动作与 MCP 协议功能模块化统一授权、有效期控制与数据源分流。
       </n-text>
 
       <n-data-table
@@ -580,6 +753,28 @@ component.template = `
             <n-input v-model:value="form.name" placeholder="例如: Cursor 团队协作、客服问答 Agent" />
           </n-form-item>
 
+          <n-form-item label="有效期控制">
+            <n-space vertical :size="8" style="width: 100%;">
+              <n-radio-group :value="form.expiresPreset" size="small" @update:value="applyExpiresPreset">
+                <n-radio-button value="never">永久有效</n-radio-button>
+                <n-radio-button value="7d">7 天</n-radio-button>
+                <n-radio-button value="30d">30 天</n-radio-button>
+                <n-radio-button value="90d">90 天</n-radio-button>
+                <n-radio-button value="custom">自定义日期</n-radio-button>
+              </n-radio-group>
+              <n-date-picker
+                v-if="form.expiresPreset !== 'never'"
+                v-model:value="form.expiresAt"
+                type="datetime"
+                clearable
+                size="small"
+                placeholder="选择具体失效时间"
+                style="max-width: 280px;"
+                @update:value="() => { form.expiresPreset = form.expiresAt ? 'custom' : 'never'; }"
+              />
+            </n-space>
+          </n-form-item>
+
           <n-form-item label="协议通道控制" required>
             <n-space>
               <n-checkbox v-model:checked="form.allowApi">
@@ -597,25 +792,30 @@ component.template = `
               <!-- 头部工具栏与策略预设 -->
               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; flex-wrap: wrap; gap: 8px;">
                 <div>
-                  <span style="font-weight: 600; font-size: 13px;">功能模块与 MCP 二级工具树</span>
+                  <span style="font-weight: 600; font-size: 13px;">功能模块、REST 动作与 MCP 工具树</span>
                   <n-text depth="3" style="font-size: 11px; margin-left: 8px;">
-                    (勾选模块同时授权 API 与旗下 MCP 工具，支持展开反选微调)
+                    (勾选模块全权放行，展开后可按 HTTP 动作与 MCP 工具最小权限微调)
                   </n-text>
                 </div>
                 <n-space size="small">
                   <n-button size="tiny" quaternary type="primary" @click="selectAll">全选全部</n-button>
                   <n-button size="tiny" quaternary type="info" @click="selectStandardOps">标准问答检索</n-button>
+                  <n-button size="tiny" quaternary type="success" @click="selectAiMultimodalOps">问答 + OCR 识图</n-button>
                   <n-button size="tiny" quaternary type="warning" @click="selectReadOnly">只读探测</n-button>
                   <n-button size="tiny" quaternary type="error" @click="clearAll">清空</n-button>
                   <n-button size="tiny" quaternary @click="toggleExpandAll">展开/折叠</n-button>
                 </n-space>
               </div>
 
+              <n-alert v-if="catalogDriftWarning" type="warning" size="small" style="margin-bottom: 10px;">
+                {{ catalogDriftWarning }}
+              </n-alert>
+
               <!-- 搜索与协议过滤器 -->
               <div style="display: flex; gap: 8px; margin-bottom: 12px; align-items: center;">
                 <n-input
                   v-model:value="scopeSearchKeyword"
-                  placeholder="搜索模块名称、#code、MCP 工具名或功能描述..."
+                  placeholder="搜索模块名称、#code、REST Scope 或 MCP 工具名..."
                   size="small"
                   clearable
                   style="flex: 1;"
@@ -662,9 +862,12 @@ component.template = `
                       </div>
                     </div>
 
-                    <!-- 通道标记与工具计数 -->
+                    <!-- 通道标记与计数 -->
                     <n-space size="small" align="center" style="flex-shrink: 0; margin-left: 12px;" @click.stop>
                       <n-tag v-if="cat.supportsApi" size="tiny" type="success" secondary>REST API</n-tag>
+                      <n-tag v-if="cat.restActions && cat.restActions.length > 0" size="tiny" :bordered="false">
+                        {{ getCategorySelectedRestCount(cat) }} / {{ cat.restActions.length }} 动作
+                      </n-tag>
                       <n-tag v-if="cat.supportsMcp" size="tiny" type="info" secondary>MCP</n-tag>
                       <n-tag v-if="cat.tools && cat.tools.length > 0" size="tiny" :bordered="false">
                         {{ getCategorySelectedToolCount(cat) }} / {{ cat.tools.length }} 工具
@@ -672,17 +875,57 @@ component.template = `
                     </n-space>
                   </div>
 
-                  <!-- 二级 MCP 叶子工具列表 (展开展示) -->
+                  <!-- 二级细粒度权限列表：REST API 动作 + MCP 叶子工具 (展开展示) -->
                   <div
-                    v-if="!isCategoryCollapsed(cat.key) && cat.tools && cat.tools.length > 0"
-                    style="padding: 10px; display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 8px; background: rgba(0,0,0,0.08); border-top: 1px solid rgba(128,128,128,0.12);"
+                    v-if="!isCategoryCollapsed(cat.key) && ((cat.restActions && cat.restActions.length > 0) || (cat.tools && cat.tools.length > 0))"
+                    style="padding: 10px; display: flex; flex-direction: column; gap: 10px; background: rgba(0,0,0,0.08); border-top: 1px solid rgba(128,128,128,0.12);"
                   >
-                    <div
-                      v-for="t in cat.tools"
-                      :key="t.name"
-                      style="border: 1px solid rgba(128,128,128,0.15); border-radius: 6px; padding: 8px 10px; background: rgba(128,128,128,0.05); display: flex; align-items: flex-start; gap: 8px; cursor: pointer;"
-                      @click="toggleToolNode(cat, t.name)"
-                    >
+                    <div v-if="cat.restActions && cat.restActions.length > 0">
+                      <div style="font-size: 11px; font-weight: 600; opacity: 0.78; margin-bottom: 6px;">HTTP REST 二级动作作用域</div>
+                      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 8px;">
+                        <div
+                          v-for="act in cat.restActions"
+                          :key="act.scope"
+                          style="border: 1px solid rgba(24,160,88,0.22); border-radius: 6px; padding: 8px 10px; background: rgba(24,160,88,0.05); display: flex; align-items: flex-start; gap: 8px; cursor: pointer;"
+                          @click="toggleRestActionNode(cat, act.scope)"
+                        >
+                          <n-checkbox
+                            :checked="isScopeCoveredBySelection(act.scope)"
+                            @click.stop
+                            @update:checked="() => toggleRestActionNode(cat, act.scope)"
+                            style="margin-top: 2px;"
+                          />
+                          <div style="flex: 1; min-width: 0;">
+                            <div style="display: flex; justify-content: space-between; align-items: center; gap: 6px;">
+                              <span style="font-family: monospace; font-weight: 600; font-size: 12px; color: #18a058; word-break: break-all;">
+                                {{ act.scope }}
+                              </span>
+                              <n-tag
+                                size="tiny"
+                                :type="act.riskLevel === 'Read' ? 'success' : (act.riskLevel === 'Execute' ? 'info' : 'error')"
+                                secondary
+                              >
+                                {{ act.riskLevel === 'Read' ? '只读' : (act.riskLevel === 'Execute' ? '执行' : '高危写删') }}
+                              </n-tag>
+                            </div>
+                            <div style="font-size: 12px; font-weight: 500; margin-top: 2px;">{{ act.name }}</div>
+                            <n-text depth="3" style="font-size: 11px; line-height: 1.3; display: block; margin-top: 2px;">
+                              {{ act.description }}
+                            </n-text>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div v-if="cat.tools && cat.tools.length > 0">
+                      <div style="font-size: 11px; font-weight: 600; opacity: 0.78; margin-bottom: 6px;">MCP 协议工具明细</div>
+                      <div style="display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 8px;">
+                        <div
+                          v-for="t in cat.tools"
+                          :key="t.name"
+                          style="border: 1px solid rgba(128,128,128,0.15); border-radius: 6px; padding: 8px 10px; background: rgba(128,128,128,0.05); display: flex; align-items: flex-start; gap: 8px; cursor: pointer;"
+                          @click="toggleToolNode(cat, t.name)"
+                        >
                       <n-checkbox
                         :checked="isToolChecked(t.name)"
                         @click.stop
@@ -711,7 +954,9 @@ component.template = `
                 </div>
               </div>
             </div>
-          </n-form-item>
+          </div>
+        </div>
+      </n-form-item>
 
           <!-- 知识库与数据源访问隔离 -->
           <n-form-item label="知识库与数据源隔离" required>
@@ -814,6 +1059,9 @@ component.template = `
       style="width: 700px; max-width: 90vw;"
     >
       <n-space vertical :size="16">
+        <n-alert v-if="isDesktopOrigin" type="info" size="small">
+          桌面端已自动替换为本地 HTTP 服务端口 (<code>127.0.0.1:{{ configuredServicePort }}</code>)。若外部 Agent 需连入，请确认已在桌面端设置中开启本地 HTTP 服务或携带 <code>--serve-http</code> 启动。
+        </n-alert>
         <n-text>
           将下方 JSON 配置复制并粘贴到 <code>claude_desktop_config.json</code> 或 Cursor 的 MCP 配置文件中即可完成接入：
         </n-text>

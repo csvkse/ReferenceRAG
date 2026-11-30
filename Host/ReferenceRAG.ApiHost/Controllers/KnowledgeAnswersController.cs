@@ -16,6 +16,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/knowledge-answers")]
+[RequireScope("search:read")]
 public class KnowledgeAnswersController : ControllerBase
 {
     private readonly IKnowledgeBaseSearchService _searchService;

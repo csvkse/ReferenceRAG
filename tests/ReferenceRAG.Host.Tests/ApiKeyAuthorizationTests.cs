@@ -1,6 +1,8 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -106,9 +108,10 @@ public sealed class ApiKeyAuthorizationTests
         Assert.True(ApiKeyPermissionMatrix.CanAccessChannel(key, "api"));
         Assert.False(ApiKeyPermissionMatrix.CanAccessChannel(key, "mcp"));
 
-        // Scopes
+        // Scopes（严格单向父级向下覆盖：持有 chat:completions 不可反向放行 chat 模块级操作）
         Assert.True(ApiKeyPermissionMatrix.HasScope(key, "search"));
-        Assert.True(ApiKeyPermissionMatrix.HasScope(key, "chat")); // Prefix matches chat:completions
+        Assert.True(ApiKeyPermissionMatrix.HasScope(key, "search:read"));
+        Assert.False(ApiKeyPermissionMatrix.HasScope(key, "chat"));
         Assert.True(ApiKeyPermissionMatrix.HasScope(key, "chat:completions"));
         Assert.False(ApiKeyPermissionMatrix.HasScope(key, "system"));
         Assert.False(ApiKeyPermissionMatrix.HasScope(key, "models"));
@@ -430,5 +433,120 @@ public sealed class ApiKeyAuthorizationTests
         var tools = ReferenceRAG.Core.Services.McpCatalogRegistry.GetCatalog();
         var searchCat = Assert.Single(tools, c => c.Key == "search");
         Assert.Contains(searchCat.Tools, t => t.Name == "KnowledgeSearch");
+    }
+
+    [Fact]
+    public async Task ApiKeyMiddleware_Blocks_OcrBypass_Escalation_And_PreviouslyUnmappedEndpoints()
+    {
+        var tempDb = Path.Combine(Path.GetTempPath(), $"rbac_g2_{Guid.NewGuid():N}.db");
+        try
+        {
+            using var store = new ApiKeyStore(tempDb, NullLogger<ApiKeyStore>.Instance);
+            await store.InitializeAsync();
+
+            var (_, searchOnlyKey) = await store.CreateAsync(
+                name: "Search Only",
+                allowApi: true,
+                allowMcp: false,
+                allowedScopes: "[\"search\"]",
+                allowedMcpTools: "[]");
+
+            var (_, indexOnlyKey) = await store.CreateAsync(
+                name: "Index Only",
+                allowApi: true,
+                allowMcp: false,
+                allowedScopes: "[\"index\"]",
+                allowedMcpTools: "[]");
+
+            var (_, ocrRecognizeOnlyKey) = await store.CreateAsync(
+                name: "OCR Recognize Only",
+                allowApi: true,
+                allowMcp: true,
+                allowedScopes: "[\"ocr:recognize\"]",
+                allowedMcpTools: "[\"OcrRecognizeImage\"]");
+
+            var (_, kbOcrKey) = await store.CreateAsync(
+                name: "OCR + Index Key",
+                allowApi: true,
+                allowMcp: false,
+                allowedScopes: "[\"ocr:recognize\", \"index:write\"]",
+                allowedMcpTools: "[]");
+
+            // 构建带真实控制器端点的最小中间件管线
+            var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateBuilder(
+                new Microsoft.AspNetCore.Builder.WebApplicationOptions { ContentRootPath = AppContext.BaseDirectory });
+            builder.Services.AddSingleton<IApiKeyStore>(store);
+            builder.Services.AddControllers()
+                .AddApplicationPart(typeof(ReferenceRAG.Service.Controllers.AIQueryController).Assembly);
+            builder.Services.AddLogging();
+
+            await using var app = builder.Build();
+            var dataSource = app.Services.GetRequiredService<Microsoft.AspNetCore.Routing.EndpointDataSource>();
+            // 预先绑定路由表以便直接获取目标 Endpoint
+            app.UseRouting();
+            app.UseMiddleware<ReferenceRAG.Service.Middleware.ApiKeyMiddleware>();
+            app.MapControllers();
+            await app.StartAsync();
+
+            Endpoint FindEndpoint(string controllerName, string methodName)
+            {
+                return dataSource.Endpoints.First(e =>
+                {
+                    var ad = e.Metadata.GetMetadata<Microsoft.AspNetCore.Mvc.Controllers.ControllerActionDescriptor>();
+                    return ad != null &&
+                           ad.ControllerTypeInfo.Name == controllerName &&
+                           ad.MethodInfo.Name == methodName;
+                });
+            }
+
+            async Task<int> InvokeWithEndpointAsync(string method, string path, string apiKey, Endpoint ep)
+            {
+                var ctx = new DefaultHttpContext();
+                ctx.RequestServices = app.Services;
+                ctx.Request.Method = method;
+                ctx.Request.Path = path;
+                ctx.Request.Headers["X-API-Key"] = apiKey;
+                ctx.Items["ApiKeyEnabled"] = true;
+                ctx.Items["ApiKeyValue"] = "master-key-not-used";
+                ctx.SetEndpoint(ep);
+
+                var hitNext = false;
+                var mw = new ReferenceRAG.Service.Middleware.ApiKeyMiddleware(
+                    _ => { hitNext = true; return Task.CompletedTask; },
+                    NullLogger<ReferenceRAG.Service.Middleware.ApiKeyMiddleware>.Instance);
+                await mw.InvokeAsync(ctx);
+                return hitNext ? 200 : ctx.Response.StatusCode;
+            }
+
+            var kbOcrEp = FindEndpoint(nameof(ReferenceRAG.Service.Controllers.KnowledgeBasesController), nameof(ReferenceRAG.Service.Controllers.KnowledgeBasesController.OcrDocument));
+            var aiQueryEp = FindEndpoint(nameof(ReferenceRAG.Service.Controllers.AIQueryController), nameof(ReferenceRAG.Service.Controllers.AIQueryController.Query));
+            var ocrRecognizeEp = FindEndpoint(nameof(ReferenceRAG.Service.Controllers.OcrController), nameof(ReferenceRAG.Service.Controllers.OcrController.Recognize));
+            var ocrProfileWriteEp = FindEndpoint(nameof(ReferenceRAG.Service.Controllers.OcrController), nameof(ReferenceRAG.Service.Controllers.OcrController.SaveProfile));
+            var gpuShrinkEp = FindEndpoint(nameof(ReferenceRAG.Service.Controllers.GpuController), nameof(ReferenceRAG.Service.Controllers.GpuController.Shrink));
+
+            // 1. 知识库文档 OCR 旁路：仅 search 或仅 index 均被拦截 (403)；ocr:recognize + index:write 放行
+            Assert.Equal(403, await InvokeWithEndpointAsync("POST", "/api/knowledge-bases/kb1/documents/d1/ocr", searchOnlyKey, kbOcrEp));
+            Assert.Equal(403, await InvokeWithEndpointAsync("POST", "/api/knowledge-bases/kb1/documents/d1/ocr", indexOnlyKey, kbOcrEp));
+            Assert.Equal(200, await InvokeWithEndpointAsync("POST", "/api/knowledge-bases/kb1/documents/d1/ocr", kbOcrKey, kbOcrEp));
+
+            // 2. /api/ai/query 修复拼写漂移后：indexOnly 被拦截，searchOnly 放行
+            Assert.Equal(403, await InvokeWithEndpointAsync("POST", "/api/ai/query", indexOnlyKey, aiQueryEp));
+            Assert.Equal(200, await InvokeWithEndpointAsync("POST", "/api/ai/query", searchOnlyKey, aiQueryEp));
+
+            // 3. OCR 动作分级防提权：仅 ocr:recognize 可调 recognize，但禁止篡改 profiles；且 MCP 工具严格跟随 RequiredScope
+            Assert.Equal(200, await InvokeWithEndpointAsync("POST", "/api/ocr/recognize", ocrRecognizeOnlyKey, ocrRecognizeEp));
+            Assert.Equal(403, await InvokeWithEndpointAsync("PUT", "/api/ocr/profiles/custom-1", ocrRecognizeOnlyKey, ocrProfileWriteEp));
+
+            var reconKeyEntity = store.FindByHash(ApiKeyStore.ComputeHash(ocrRecognizeOnlyKey))!;
+            Assert.True(ApiKeyPermissionMatrix.IsMcpToolPermitted(reconKeyEntity, "OcrRecognizeImage"));
+            Assert.False(ApiKeyPermissionMatrix.IsMcpToolPermitted(reconKeyEntity, "OcrListProfiles"));
+
+            // 4. GPU shrink 必须校验 system:write
+            Assert.Equal(403, await InvokeWithEndpointAsync("POST", "/api/gpu/shrink", searchOnlyKey, gpuShrinkEp));
+        }
+        finally
+        {
+            try { if (File.Exists(tempDb)) File.Delete(tempDb); } catch { }
+        }
     }
 }

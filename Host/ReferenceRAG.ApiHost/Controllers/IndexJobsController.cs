@@ -3,6 +3,7 @@ using Microsoft.Extensions.DependencyInjection;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using ReferenceRAG.Core.Services;
 using ReferenceRAG.Service.Services;
 
 namespace ReferenceRAG.Service.Controllers;
@@ -13,6 +14,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/index/jobs")]
+[RequireScope("index:read")]
 public class IndexJobsController : ControllerBase
 {
     private readonly IndexService _indexService;
@@ -123,6 +125,7 @@ public class IndexJobsController : ControllerBase
     }
 
     /// <summary>启动索引任务（增量或强制）</summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost]
     public async Task<ActionResult<IndexJobResponse>> StartJob([FromBody] IndexJobRequest? request = null)
     {
@@ -199,6 +202,7 @@ public class IndexJobsController : ControllerBase
     }
 
     /// <summary>清空历史记录</summary>
+    [RequireScope("index:write", "Dangerous")]
     [HttpDelete("history")]
     public async Task<ActionResult> ClearHistory()
     {
@@ -227,6 +231,7 @@ public class IndexJobsController : ControllerBase
     }
 
     /// <summary>取消任务</summary>
+    [RequireScope("index:write", "Execute")]
     [HttpPost("{jobId}/cancel")]
     public async Task<ActionResult> CancelJob(string jobId)
     {

@@ -7,7 +7,7 @@ import { marked } from 'marked';
 import { API_URL } from '/app/config/env.js';
 import { useAuthStore } from '/app/stores/auth.js';
 import { ragFetch as fetch } from '/core/transport/index.js';
-import { modelsApi, settingsApi, knowledgeBasesApi } from '/app/api/index.js';
+import { modelsApi, settingsApi, knowledgeBasesApi, chatApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbOptionLabel } from '/shared/kb-label.js';
 import { isNearConversationBottom, isConversationFollowPauseIntent, shouldResumeConversationFollow, shouldFollowConversationStream, shouldApplyConversationStreamScroll, resolveScrollContainer } from '/shared/conversation-scroll.js';
 import { useBreakpoints } from '/core/responsive.js';
@@ -94,9 +94,9 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const fetchCapabilities = async () => {
             try {
-                const res = await fetch(`${API_URL}/chat/capabilities`, { headers: getHeaders() });
-                if (res.ok) {
-                    const data = await parseJsonSafe(res);
+                const res = await chatApi.getCapabilities();
+                const data = res?.data;
+                if (data) {
                     supportsVision.value = !!(data.SupportsVision ?? data.supportsVision);
                     visionUnsupportedReason.value = data.VisionUnsupportedReason || data.visionUnsupportedReason || '';
                     visionStatus.value = data.VisionStatus || data.visionStatus || (supportsVision.value ? 'PairedReady' : 'TextOnly');
@@ -125,9 +125,9 @@ const component = /*@__PURE__*/ _defineComponent({
         const fetchContextUsage = async () => {
             if (!sessionId.value) return;
             try {
-                const res = await fetch(`${API_URL}/chat/sessions/${sessionId.value}/context`, { headers: getHeaders() });
-                if (res.ok) {
-                    const data = await parseJsonSafe(res);
+                const res = await chatApi.getSessionContext(sessionId.value);
+                const data = res?.data;
+                if (data) {
                     if (data.UsedTokens !== undefined) usedTokens.value = data.UsedTokens;
                     else if (data.usedTokens !== undefined) usedTokens.value = data.usedTokens;
 
@@ -452,13 +452,8 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
         const createSession = async () => {
-            const res = await fetch(`${API_URL}/chat/sessions`, {
-                method: 'POST',
-                headers: getHeaders()
-            });
-            if (!res.ok)
-                throw new Error(`创建会话失败 (${res.status})`);
-            const data = await parseJsonSafe(res);
+            const res = await chatApi.createSession();
+            const data = res?.data || {};
             if (data.UsedTokens !== undefined) usedTokens.value = data.UsedTokens;
             else if (data.usedTokens !== undefined) usedTokens.value = data.usedTokens;
 
@@ -468,9 +463,7 @@ const component = /*@__PURE__*/ _defineComponent({
             return (data.SessionId ?? data.sessionId);
         };
         const deleteSession = async (id) => {
-            const headers = getHeaders();
-            delete headers['Content-Type'];
-            await fetch(`${API_URL}/chat/sessions/${id}`, { method: 'DELETE', headers }).catch(() => { });
+            await chatApi.deleteSession(id).catch(() => { });
         };
         const newSession = async () => {
             if (streaming.value)
@@ -544,7 +537,7 @@ const component = /*@__PURE__*/ _defineComponent({
             messages.value.push(assistantMsg);
 
             try {
-                const res = await fetch(`${API_URL}/chat/stream`, {
+                const res = await fetch(chatApi.streamUrl, {
                     method: 'POST',
                     headers: getHeaders(),
                     signal: streamController.signal,
@@ -694,11 +687,8 @@ const component = /*@__PURE__*/ _defineComponent({
             initialized.value = true;
             try {
                 sessionId.value = await createSession();
-                const res = await fetch(`${API_URL}/chat/tools`, { headers: getHeaders() });
-                if (res.ok) {
-                    const data = await parseJsonSafe(res);
-                    toolDescriptions.value = Array.isArray(data) ? data : [];
-                }
+                const res = await chatApi.getTools();
+                toolDescriptions.value = Array.isArray(res?.data) ? res.data : [];
             }
             catch (e) {
                 initialized.value = false;

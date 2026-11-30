@@ -23,6 +23,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("system:read")]
 public class SettingsController : ControllerBase
 {
     private readonly ConfigManager _configManager;
@@ -213,6 +214,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 保存配置
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpPost]
     public async Task<ActionResult<SettingsSaveResult>> Save([FromBody] ObsidianRagConfig config)
     {
@@ -365,6 +367,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 更新模型保存路径（可选迁移已有模型）
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpPatch("models-path")]
     public async Task<ActionResult> UpdateModelsPath([FromBody] UpdateModelsPathRequest request)
     {
@@ -423,6 +426,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 验证 Hugging Face Access Token 有效性与身份
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("verify-hf-token")]
     public async Task<ActionResult> VerifyHfToken([FromBody] VerifyHfTokenRequest request, CancellationToken cancellationToken = default)
     {
@@ -627,6 +631,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 测试 TypeSafe AI System One 极速决策引擎连通性与意图识别
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("test-systemone")]
     public async Task<ActionResult> TestSystemOne([FromBody] TestSystemOneRequest request, CancellationToken ct)
     {
@@ -706,6 +711,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 测试代理服务器连通性
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("test-proxy")]
     public async Task<ActionResult> TestProxy([FromBody] TestProxyRequest request, CancellationToken ct)
     {
@@ -759,6 +765,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 测试认知增强词法检索后端连通性与评估打分
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("test-cognitive-backend")]
     public async Task<ActionResult> TestCognitiveBackend(
         [FromBody] TestCognitiveBackendRequest request,
@@ -900,6 +907,7 @@ public class SettingsController : ControllerBase
     /// <summary>
     /// 保存或更新指定组件的配置
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpPut("components/{key}")]
     public async Task<ActionResult> SaveComponentConfig(
         string key,
@@ -909,12 +917,17 @@ public class SettingsController : ControllerBase
     {
         string json = body.GetRawText();
         await configHub.SaveRawJsonAsync(key, json, ct);
+        if (key.StartsWith("ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            HttpContext?.RequestServices?.GetService<ReferenceRAG.Core.Features.Ocr.Services.OcrResultCache>()?.Clear();
+        }
         return Ok(new { message = $"组件配置已保存: {key}", componentKey = key });
     }
 
     /// <summary>
     /// 重置指定组件配置至默认值
     /// </summary>
+    [RequireScope("system:write", "Dangerous")]
     [HttpDelete("components/{key}")]
     public async Task<ActionResult> ResetComponentConfig(
         string key,
@@ -922,6 +935,10 @@ public class SettingsController : ControllerBase
         CancellationToken ct = default)
     {
         var removed = await configHub.ResetToDefaultAsync(key, ct);
+        if (key.StartsWith("ocr", StringComparison.OrdinalIgnoreCase))
+        {
+            HttpContext?.RequestServices?.GetService<ReferenceRAG.Core.Features.Ocr.Services.OcrResultCache>()?.Clear();
+        }
         return Ok(new { message = $"组件配置已重置: {key}", removed });
     }
 }

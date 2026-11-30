@@ -35,6 +35,7 @@ public sealed class McpToolContractSemanticsGateTests
             registry.RegisterLocalTool<IndexStatusTools>();
             registry.RegisterLocalTool<SourceManagementTools>();
             registry.RegisterLocalTool<KnowledgeBaseMcpTools>();
+            registry.RegisterLocalTool<OcrMcpTools>();
             registry.RegisterLocalTool<TestTools>();
         });
         var sp = services.BuildServiceProvider();

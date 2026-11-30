@@ -6,6 +6,7 @@
     <PackageReference Include="LLamaSharp" />
     <PackageReference Include="Newtonsoft.Json" />
     <PackageReference Include="PdfPig" />
+    <PackageReference Include="RapidOcrNet" ExcludeAssets="build;buildTransitive;contentFiles" />
     <PackageReference Include="Docnet.Core" />
     <PackageReference Include="Rougamo.Fody" />
     <PackageReference Include="Markdig" />

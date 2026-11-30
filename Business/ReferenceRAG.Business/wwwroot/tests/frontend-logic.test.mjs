@@ -11,11 +11,17 @@ test('Lexical mode appears in the search template and does not render a percenta
     const template = enableLexicalSearchTemplate(JSON.parse(literal[1]));
     assert.match(template, /value="Lexical"/);
     assert.match(template, /v-if="searchResponse\.mode !== 'Lexical' && searchResponse\.mode !== 5"/);
+    assert.match(template, /chunk\.citationRef \? '回读证据'/);
+    assert.match(template, /v-else-if="searched && !loading && !searchResponse\?\.chunks\?\.length"/);
 });
 
 test('Cross-knowledge-base search preserves selected scope and lexical mode', () => {
     assert.deepEqual(knowledgeBaseRequest('needle', ['allowed'], 5, 'Lexical'), {
         query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, useLexicalTokenizer: true
+    });
+    assert.deepEqual(knowledgeBaseRequest('needle', ['allowed'], 5, 'Lexical', ['books'], ['doc-a']), {
+        query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, useLexicalTokenizer: true,
+        folders: ['books'], documentIds: ['doc-a'], allowDegrade: true
     });
     const mapped = knowledgeBaseResponse({ items: [{ chunkId: 'c', documentId: 'd', sourceKey: 'a.md', text: 'text', score: 12.34, scoreKind: 'BM25' }], elapsed: '00:00:00.004', earlyPruned: true }, 'Lexical');
     assert.equal(mapped.chunks[0].refId, 'c');
@@ -1173,6 +1179,44 @@ test('Search.js, api/index.js and lexical-search-template.js: knowledge base dyn
     assert.ok(!searchSrc.includes('知识库检索不支持源或路径筛选'), 'Search.js must NOT block path or source filtering for knowledge bases');
     assert.ok(searchSrc.includes('effectiveFolders'), 'Search.js must compute effectiveFolders from folders and sources');
 });
+
+test('G-FE-1 Frontend/Backend API parity and closed P0/P1/P2 UI gaps guardrail', async () => {
+    const fs = await import('node:fs');
+    const { checkFrontendApiParity } = await import('../../../../scripts/check-frontend-api-parity.mjs');
+    const parity = checkFrontendApiParity();
+    assert.deepEqual(parity.unreferencedNewMethods, [], `Unreferenced new methods in api/index.js: ${parity.unreferencedNewMethods.join(', ')}`);
+    assert.deepEqual(parity.unmappedControllers, [], `Unmapped controllers: ${parity.unmappedControllers.join(', ')}`);
+
+    const readView = (name) => fs.readFileSync(new URL(`../app/views/${name}`, import.meta.url), 'utf8');
+
+    const apiKeysSrc = readView('ApiKeys.js');
+    assert.ok(apiKeysSrc.includes('catalogDriftWarning'), 'ApiKeys.js must expose meta-catalog drift warning');
+    assert.ok(apiKeysSrc.includes('expiresAt'), 'ApiKeys.js must support expiresAt expiration date');
+    assert.ok(apiKeysSrc.includes('streamableHttp'), 'ApiKeys.js MCP snippet must use streamableHttp');
+
+    const settingsSrc = readView('Settings.js');
+    assert.ok(settingsSrc.includes('drawOcrBoxes'), 'Settings.js OCR playground must render bounding box overlay');
+    assert.ok(settingsSrc.includes('runOcrBatch'), 'Settings.js must expose OCR batch sync endpoint');
+    assert.ok(settingsSrc.includes('startOcrJob'), 'Settings.js must expose async OCR jobs endpoint');
+    assert.ok(settingsSrc.includes('handleResetOcrConfig'), 'Settings.js must expose OCR config reset');
+
+    const systemSrc = readView('System.js');
+    assert.ok(systemSrc.includes('handleShrinkGpu'), 'System.js must expose GPU shrink action');
+    assert.ok(systemSrc.includes('handleAddAlertRule'), 'System.js must expose alert rule creation');
+    assert.ok(systemSrc.includes('handleRestartService'), 'System.js must expose service restart');
+
+    const kbSrc = readView('KnowledgeBases.js');
+    assert.ok(kbSrc.includes('openSpecsModal'), 'KnowledgeBases.js must expose Specs CRUD modal');
+    assert.ok(kbSrc.includes('handleBackfillLexical'), 'KnowledgeBases.js must expose lexical index backfill/repair');
+    assert.ok(kbSrc.includes('openAuditModal'), 'KnowledgeBases.js must expose link events audit modal');
+
+    const searchSrc = readView('Search.js');
+    assert.ok(searchSrc.includes('handleGroundedAnswer'), 'Search.js must expose Grounded Q&A');
+
+    const apiHelpSrc = readView('ApiHelp.js');
+    assert.ok(apiHelpSrc.includes('x-required-scope'), 'ApiHelp.js must display RBAC scope extension tags');
+});
+
 
 
 

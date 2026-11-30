@@ -13,6 +13,8 @@ public static class BinaryMagicGuard
     private static readonly byte[] JpegMagic = [0xFF, 0xD8, 0xFF];
     private static readonly byte[] BmpMagic = [0x42, 0x4D];
     private static readonly byte[] GifMagic = [0x47, 0x49, 0x46, 0x38];
+    private static readonly byte[] TiffLittleEndianMagic = [0x49, 0x49, 0x2A, 0x00];
+    private static readonly byte[] TiffBigEndianMagic = [0x4D, 0x4D, 0x00, 0x2A];
     private static readonly byte[] ZipMagic = [0x50, 0x4B, 0x03, 0x04]; // docx, xlsx, pptx, zip
     private static readonly byte[] RarMagic = [0x52, 0x61, 0x72, 0x21]; // Rar!
     private static readonly byte[] SevenZMagic = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C]; // 7z
@@ -34,6 +36,7 @@ public static class BinaryMagicGuard
         if (header.Length >= 3 && header.StartsWith(JpegMagic)) return true;
         if (header.Length >= 2 && header.StartsWith(BmpMagic)) return true;
         if (header.Length >= 4 && header.StartsWith(GifMagic)) return true;
+        if (header.Length >= 4 && (header.StartsWith(TiffLittleEndianMagic) || header.StartsWith(TiffBigEndianMagic))) return true;
         if (header.Length >= 12 && header[..4].SequenceEqual("RIFF"u8) && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return true;
         return false;
     }
@@ -47,6 +50,7 @@ public static class BinaryMagicGuard
         if (header.Length >= 3 && header.StartsWith(JpegMagic)) return "image/jpeg";
         if (header.Length >= 2 && header.StartsWith(BmpMagic)) return "image/bmp";
         if (header.Length >= 4 && header.StartsWith(GifMagic)) return "image/gif";
+        if (header.Length >= 4 && (header.StartsWith(TiffLittleEndianMagic) || header.StartsWith(TiffBigEndianMagic))) return "image/tiff";
         if (header.Length >= 12 && header[..4].SequenceEqual("RIFF"u8) && header.Slice(8, 4).SequenceEqual("WEBP"u8)) return "image/webp";
         return "image/png";
     }

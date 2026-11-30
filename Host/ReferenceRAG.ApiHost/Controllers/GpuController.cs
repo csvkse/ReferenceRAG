@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Service.Controllers;
 
@@ -8,6 +9,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// </summary>
 [ApiController]
 [Route("api/[controller]")]
+[RequireScope("system:read")]
 public class GpuController : ControllerBase
 {
     private readonly IGpuMemoryManager _memoryManager;
@@ -43,6 +45,7 @@ public class GpuController : ControllerBase
     /// 手动触发显存释放
     /// </summary>
     [HttpPost("shrink")]
+    [RequireScope("system:write", "Dangerous")]
     public async Task<ActionResult> Shrink(string? name = null)
     {
         await _memoryManager.ShrinkAsync(name);

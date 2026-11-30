@@ -15,6 +15,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [ApiExplorerSettings(IgnoreApi = true)]
 [Route("api/[controller]")]
+[RequireScope("system:read")]
 public class PerformanceController : ControllerBase
 {
     private readonly IEmbeddingService _embeddingService;
@@ -79,6 +80,7 @@ public class PerformanceController : ControllerBase
     /// <summary>
     /// 长文本向量索引性能测试
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("benchmark")]
     public async Task<ActionResult<BenchmarkResult>> RunBenchmark([FromBody] BenchmarkRequest request)
     {
@@ -252,6 +254,7 @@ public class PerformanceController : ControllerBase
     /// <summary>
     /// 批量大小优化测试
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpPost("batch-sizes")]
     public async Task<ActionResult<BatchOptimizationResult>> TestBatchSizes([FromBody] BatchOptimizationRequest request)
     {
@@ -304,6 +307,7 @@ public class PerformanceController : ControllerBase
     /// <summary>
     /// 重置搜索阶段追踪统计
     /// </summary>
+    [RequireScope("system:write", "Execute")]
     [HttpDelete("search-trace")]
     public ActionResult ResetSearchTrace()
     {
