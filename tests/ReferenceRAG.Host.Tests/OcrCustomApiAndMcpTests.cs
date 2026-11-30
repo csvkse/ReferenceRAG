@@ -914,4 +914,81 @@ public sealed class OcrCustomApiAndMcpTests
         Assert.Equal("Cloud Clean Result", cloudOut.Text);
         Assert.Equal("Cloud Clean Result", Assert.Single(cloudOut.Lines!).Text);
     }
+
+    [Fact]
+    public async Task LocalVlm_AppliesNonThinkingAntiCollapseTemp_And_AutoRouteRanksCloudVlmBeforeLocalVlmFallback()
+    {
+        var capturedTemps = new List<float?>();
+        var mockClient = new Mock<IChatClient>();
+        mockClient.Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((_, opts, _) => capturedTemps.Add(opts?.Temperature))
+            .ReturnsAsync(() => new ChatResponse(new ChatMessage(ChatRole.Assistant, "LocalVlm Ok")));
+
+        var fakeCaps = new ChatModelCapabilities(
+            SupportsVision: true,
+            SupportsToolCalling: false,
+            ModelName: "Qwen3.5-0.8B-Instruct-Q4",
+            BackendType: "LocalGguf",
+            MaxContextTokens: 8192);
+        var localVlm = new LocalVlmOcrAdapter(() => (true, mockClient.Object, fakeCaps));
+        var frame = new OcrImageFrame(CreateTestPng(80, 80), "image/png", 80, 80, "SHA-TEMP");
+
+        // 1. EnableThinking=false + default near-zero Temp (0.01f) -> auto-lifted to 0.7f to avoid Qwen3.5 greedy EOS collapse
+        await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = false, Temperature = 0.01f });
+        // 2. Explicit non-zero Temp (0.35f) or EnableThinking=true -> respects caller setting
+        await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = false, Temperature = 0.35f });
+        await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = true, Temperature = 0.01f });
+
+        Assert.Equal(3, capturedTemps.Count);
+        Assert.Equal(0.7f, capturedTemps[0]!.Value, 2);
+        Assert.Equal(0.35f, capturedTemps[1]!.Value, 2);
+        Assert.Equal(0.01f, capturedTemps[2]!.Value, 2);
+
+        // 3. Even when LocalVlm is registered ahead of CloudVlm in DI order, unavailable RapidOcr routes auto/fallback -> CloudVlm first
+        var unavailableRapid = new StubAdapter("rapid_ocr", "RapidOCR", OcrEngineKind.LocalCompute, isAvailable: false,
+            (_, _, _) => throw new InvalidOperationException("should not run"));
+        var stubCloud = new StubAdapter("cloud_vlm", "CloudVLM", OcrEngineKind.RemoteIo, isAvailable: true,
+            (_, _, _) => Task.FromResult(new OcrEngineOutput("Cloud Fast", 0.96f, "CloudVLM")));
+        var stubLocal = new StubAdapter("local_vlm", "LocalVLM", OcrEngineKind.LocalCompute, isAvailable: true,
+            (_, _, _) => Task.FromResult(new OcrEngineOutput("Local Offline Fallback", 0.94f, "LocalVLM")));
+
+        var hub = new InMemoryConfigHub();
+        var service = CreateService(hub, stubLocal, unavailableRapid, stubCloud);
+
+        Assert.Equal("CloudVLM", service.EngineName);
+
+        var autoRes = await service.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "auto" },
+            Output = new OcrOutputOptions { UseCache = false }
+        });
+        Assert.True(autoRes.IsSuccess);
+        Assert.Equal("Cloud Fast", autoRes.FullText);
+        Assert.Equal(1, stubCloud.CallCount);
+        Assert.Equal(0, stubLocal.CallCount);
+
+        // With semantic prompt: still ranks CloudVLM ahead of LocalVLM unless caller explicitly picked local_vlm
+        var promptRes = await service.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "auto" },
+            Vlm = new OcrVlmOptions { Prompt = "Extract invoice number" },
+            Output = new OcrOutputOptions { UseCache = false }
+        });
+        Assert.Equal("Cloud Fast", promptRes.FullText);
+        Assert.Equal(2, stubCloud.CallCount);
+        Assert.Equal(0, stubLocal.CallCount);
+
+        // When CloudVLM fails in auto mode, degrades cleanly to LocalVLM fallback
+        var failingCloud = new StubAdapter("cloud_vlm", "CloudVLM", OcrEngineKind.RemoteIo, isAvailable: true,
+            (_, _, _) => Task.FromResult(new OcrEngineOutput(string.Empty, 0f, "CloudVLM", IsSuccess: false, ErrorMessage: "upstream-502")));
+        var fallbackSvc = CreateService(hub, stubLocal, unavailableRapid, failingCloud);
+        var degradedRes = await fallbackSvc.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "auto" },
+            Output = new OcrOutputOptions { UseCache = false }
+        });
+        Assert.True(degradedRes.IsSuccess);
+        Assert.True(degradedRes.Degraded);
+        Assert.Equal("Local Offline Fallback", degradedRes.FullText);
+    }
 }

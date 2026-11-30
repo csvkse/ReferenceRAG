@@ -98,13 +98,20 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
                 new DataContent(frame.EncodedBytes.ToArray(), mime)
             ]);
 
+            bool enableThinking = options.EnableThinking ?? false;
+            // Qwen3/3.5 等端侧视觉模型在 EnableThinking=false 预填 </think> 时，若 Temperature 处于默认极低温 (<=0.1)
+            // 极易发生贪婪采样早期 EOS 坍塌并返回空串；仅在未显式调高温度时抬升至非思考安全采样温度 0.7f。
+            float effectiveTemperature = !enableThinking && options.Temperature <= 0.1f
+                ? 0.7f
+                : Math.Clamp(options.Temperature, 0f, 2f);
+
             var chatOptions = new ChatOptions
             {
-                Temperature = Math.Clamp(options.Temperature, 0f, 2f),
+                Temperature = effectiveTemperature,
                 MaxOutputTokens = Math.Clamp(options.MaxTokens, 64, 8192),
                 AdditionalProperties = new AdditionalPropertiesDictionary
                 {
-                    ["EnableThinking"] = options.EnableThinking ?? false
+                    ["EnableThinking"] = enableThinking
                 }
             };
 

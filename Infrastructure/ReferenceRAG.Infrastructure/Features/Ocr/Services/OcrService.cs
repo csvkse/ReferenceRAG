@@ -81,8 +81,11 @@ public sealed class OcrService : IOcrService
     {
         get
         {
-            var available = _adapters.FirstOrDefault(a => a.IsAvailable);
-            return available?.DisplayName ?? _adapters.FirstOrDefault()?.DisplayName ?? "None";
+            var available = _adapters
+                .Where(a => a.IsAvailable)
+                .OrderBy(GetEngineFallbackRank)
+                .FirstOrDefault();
+            return available?.DisplayName ?? _adapters.OrderBy(GetEngineFallbackRank).FirstOrDefault()?.DisplayName ?? "None";
         }
     }
 
@@ -444,7 +447,20 @@ public sealed class OcrService : IOcrService
 
         if (effective.Strategy == "auto" && requiresSemanticVlm)
         {
-            ordered.AddRange(available.Where(a => a.Capabilities.SupportsPrompt || a.Capabilities.SupportsJsonSchema));
+            if (preferred != null && (preferred.Capabilities.SupportsPrompt || preferred.Capabilities.SupportsJsonSchema))
+            {
+                ordered.Add(preferred);
+            }
+
+            foreach (var vlm in available
+                .Where(a => a.Capabilities.SupportsPrompt || a.Capabilities.SupportsJsonSchema)
+                .OrderBy(GetEngineFallbackRank))
+            {
+                if (!ordered.Contains(vlm))
+                {
+                    ordered.Add(vlm);
+                }
+            }
         }
 
         if (preferred != null && !ordered.Contains(preferred))
@@ -452,7 +468,7 @@ public sealed class OcrService : IOcrService
             ordered.Add(preferred);
         }
 
-        foreach (var candidate in available)
+        foreach (var candidate in available.OrderBy(GetEngineFallbackRank))
         {
             if (!ordered.Contains(candidate))
             {
@@ -465,6 +481,14 @@ public sealed class OcrService : IOcrService
 
         return (ordered, vlmEscalator, null);
     }
+
+    private static int GetEngineFallbackRank(IOcrEngineAdapter adapter) => adapter.EngineId.ToLowerInvariant() switch
+    {
+        "rapid_ocr" => 0,
+        "cloud_vlm" => 1,
+        "local_vlm" => 2,
+        _ => adapter.Kind == OcrEngineKind.RemoteIo ? 1 : 3
+    };
 
     private static bool ShouldEscalateToVlm(OcrEngineOutput primaryOutput, OcrEffectiveOptions effective)
     {
