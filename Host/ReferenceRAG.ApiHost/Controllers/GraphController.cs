@@ -44,6 +44,7 @@ public class GraphController : ControllerBase
         new(StringComparer.Ordinal);
     private static readonly SemaphoreSlim _rebuildLock = new(1, 1);
     private static readonly GraphBuildStateMachine _buildStateMachine = new();
+    private static readonly EntityNerExtractor _fallbackNerExtractor = new();
 
     internal static Func<Task>? BeforeGraphClearHook { get; set; }
 
@@ -975,28 +976,53 @@ public class GraphController : ControllerBase
         }
 
         limit = Math.Clamp(limit, 1, 200);
-        var normalizedNodeId = path.Replace('\\', '/').TrimStart('/');
+        var normPath = path.Replace('\\', '/');
+        var normalizedNodeId = normPath.TrimStart('/');
         var entities = new List<DocumentEntityDto>();
 
-        // 若 kbId 未传，则通过 CatalogStore 反查文件所属知识库，确保库级/文档级固化规则自动生效
+        // 若 kbId 未传，则通过 CatalogStore 反查文件所属知识库，并提取连接器相对 SourceKey（图谱节点 ID 为相对路径/文件名）
         string? resolvedKbId = kbId;
-        if (string.IsNullOrWhiteSpace(resolvedKbId) && _catalogStore != null)
+        string? relativeNodeId = null;
+        if (_catalogStore != null)
         {
-            var normPath = path.Replace('\\', '/');
-            var kbs = await _catalogStore.ListKnowledgeBasesAsync(ct);
-            foreach (var kb in kbs)
+            var kbs = string.IsNullOrWhiteSpace(resolvedKbId)
+                ? await _catalogStore.ListKnowledgeBasesAsync(ct)
+                : Array.Empty<KnowledgeBaseDefinition>();
+            var candidateKbIds = !string.IsNullOrWhiteSpace(resolvedKbId)
+                ? new[] { resolvedKbId }
+                : kbs.Select(k => k.Id).ToArray();
+
+            foreach (var cid in candidateKbIds)
             {
-                var conns = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(kb.Id, ct);
-                if (conns.Any(c => !string.IsNullOrWhiteSpace(c.TargetPath) &&
-                    normPath.StartsWith(c.TargetPath.Replace('\\', '/').TrimEnd('/'), StringComparison.OrdinalIgnoreCase)))
+                var conns = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(cid, ct);
+                foreach (var c in conns)
                 {
-                    resolvedKbId = kb.Id;
-                    break;
+                    if (string.IsNullOrWhiteSpace(c.TargetPath)) continue;
+                    var prefix = c.TargetPath.Replace('\\', '/').TrimEnd('/');
+                    if (normPath.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        resolvedKbId ??= cid;
+                        var rel = normPath[prefix.Length..].TrimStart('/');
+                        if (!string.IsNullOrWhiteSpace(rel))
+                            relativeNodeId = rel;
+                        break;
+                    }
                 }
+                if (relativeNodeId != null) break;
             }
         }
 
-        var ruleCache = _serviceProvider?.GetService<ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache>();
+        var candidateNodeIds = new List<string>(3);
+        if (!string.IsNullOrWhiteSpace(relativeNodeId)) candidateNodeIds.Add(relativeNodeId);
+        candidateNodeIds.Add(normalizedNodeId);
+        var fileNameOnly = Path.GetFileName(normPath);
+        if (!string.IsNullOrWhiteSpace(fileNameOnly) &&
+            !candidateNodeIds.Contains(fileNameOnly, StringComparer.OrdinalIgnoreCase))
+        {
+            candidateNodeIds.Add(fileNameOnly);
+        }
+
+        var ruleCache = _compiledRuleCache ?? _serviceProvider?.GetService<ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledRuleCache>();
         var readerRules = ruleCache != null
             ? await ruleCache.GetCompiledAsync(
                 ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Reader,
@@ -1012,18 +1038,26 @@ public class GraphController : ControllerBase
             if (!string.IsNullOrWhiteSpace(resolvedKbId) && _kbStorageManager != null)
             {
                 await using var lease = await _kbStorageManager.AcquireLeaseAsync(resolvedKbId, StorageAccess.ReadOnly, ct);
-                var traversal = await lease.Store.GraphStore.GetNeighborsAsync(normalizedNodeId, depth: 1, ct: ct);
-                foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                foreach (var nodeKey in candidateNodeIds)
                 {
-                    entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                    var traversal = await lease.Store.GraphStore.GetNeighborsAsync(nodeKey, depth: 1, ct: ct);
+                    foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                    {
+                        entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                    }
+                    if (entities.Count > 0) break;
                 }
             }
             else
             {
-                var traversal = await targetStore.GetNeighborsAsync(normalizedNodeId, depth: 1, ct: ct);
-                foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                foreach (var nodeKey in candidateNodeIds)
                 {
-                    entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                    var traversal = await targetStore.GetNeighborsAsync(nodeKey, depth: 1, ct: ct);
+                    foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                    {
+                        entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                    }
+                    if (entities.Count > 0) break;
                 }
             }
         }
@@ -1037,22 +1071,22 @@ public class GraphController : ControllerBase
         {
             try
             {
+                const int maxFallbackBytes = 96 * 1024;
                 var fileInfo = new FileInfo(path);
                 string sampleText;
-                if (fileInfo.Length <= 512 * 1024)
+                if (fileInfo.Length <= maxFallbackBytes)
                 {
                     sampleText = await TextEncodingAdapter.ReadAllTextWithAutoEncodingAsync(path, ct);
                 }
                 else
                 {
                     await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    var buf = new byte[512 * 1024];
+                    var buf = new byte[maxFallbackBytes];
                     int read = await fs.ReadAsync(buf.AsMemory(0, buf.Length), ct);
                     sampleText = TextEncodingAdapter.DetectAndDecode(buf.AsSpan(0, read));
                 }
 
-                var extractor = new EntityNerExtractor();
-                var rawOut = extractor.ExtractDetailed(sampleText, maxEntities: limit, minFrequency: 2);
+                var rawOut = _fallbackNerExtractor.ExtractDetailed(sampleText, maxEntities: limit, minFrequency: 2);
                 var curated = readerRules != null ? EntityNerExtractor.ApplyCurationRules(rawOut, readerRules) : rawOut;
                 foreach (var ent in curated.Entities)
                 {
