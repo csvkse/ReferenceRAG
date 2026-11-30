@@ -639,15 +639,19 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         const neighborFocusOptions = [
-            { label: '全部邻居', value: 'all' },
-            { label: '仅看章节', value: 'heading' },
-            { label: '仅看人名', value: 'person' },
-            { label: '仅看地名', value: 'location' },
-            { label: '仅看机构', value: 'org' },
-            { label: '仅看术语', value: 'term' },
-            { label: '仅看文档', value: 'document' },
-            { label: '仅看标签', value: 'tag' }
+            { label: '全部邻居', key: 'all', value: 'all' },
+            { label: '仅看章节', key: 'heading', value: 'heading' },
+            { label: '仅看人名', key: 'person', value: 'person' },
+            { label: '仅看地名', key: 'location', value: 'location' },
+            { label: '仅看机构', key: 'org', value: 'org' },
+            { label: '仅看术语', key: 'term', value: 'term' },
+            { label: '仅看文档', key: 'document', value: 'document' },
+            { label: '仅看标签', key: 'tag', value: 'tag' }
         ];
+        const neighborFocusLabel = computed(() => {
+            const found = neighborFocusOptions.find(o => o.value === neighborFocusValue.value);
+            return found ? found.label : '全部邻居';
+        });
         const neighborFocusValue = computed({
             get: () => {
                 const cur = selectedNodeTypes.value || [];
@@ -801,7 +805,7 @@ const component = /*@__PURE__*/ _defineComponent({
             visualNodeCardCollapsed,
             visualMaxNodes, visualMaxNodesOptions, visualEngine, visualActiveEngine, visualEngineOptions,
             visualSizingMode, visualSizingOptions, visualFocusMode, visualFocusDepth, setVisualFocusMode, exitIsolateMode, cycleVisualFocusMode,
-            neighborFocusOptions, neighborFocusValue,
+            neighborFocusOptions, neighborFocusValue, neighborFocusLabel,
             loadVisualGraph, reheatVisualGraph, fitVisualGraph, toggleVisualFullscreen, resetVisualFilters, toggleVisualNodeType, openSelectedVisualNode,
             searching, traversing, statsLoading, rebuilding, rebuildDetail, rebuildStrategy, rebuildStrategyOptions, rebuildTier, rebuildTierOptions, selectedNodeTypes,
             isAllScope, benchmarkExpanded, benchmarkRunning, benchmarkDocId, benchmarkStrategies, benchmarkTier, benchmarkResult, toggleBenchmarkPanel, runStrategyBenchmark,
@@ -1222,15 +1226,22 @@ component.template = `
                 >
                   {{ visualFocusMode !== 'isolate' ? '当前: 全图' : (visualFocusDepth === 1 ? '当前: 1跳' : '当前: 2跳') }}
                 </n-button>
-                <n-select
-                  v-model:value="neighborFocusValue"
+                <n-dropdown
+                  trigger="click"
+                  size="small"
+                  placement="top-start"
                   :options="neighborFocusOptions"
-                  size="tiny"
-                  :consistent-menu-width="false"
-                  :menu-props="{ style: { minWidth: '128px', maxHeight: '340px' } }"
-                  style="width: 108px;"
-                  title="聚焦过滤该实体关联的特定邻居类型（中心实体始终保留）"
-                />
+                  @select="(key) => { neighborFocusValue = key; }"
+                >
+                  <n-button
+                    size="tiny"
+                    :type="neighborFocusValue !== 'all' ? 'info' : 'default'"
+                    secondary
+                    title="聚焦过滤该实体关联的特定邻居类型（中心实体始终保留）"
+                  >
+                    {{ neighborFocusLabel }} ▾
+                  </n-button>
+                </n-dropdown>
                 <n-button size="tiny" type="primary" secondary @click="openSelectedVisualNode">
                   {{ (selectedVisualNode.type === 'document' || selectedVisualNode.type === 'heading') ? '在阅读器中打开' : '遍历邻居' }}
                 </n-button>

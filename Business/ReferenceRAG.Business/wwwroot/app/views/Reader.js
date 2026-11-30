@@ -1439,7 +1439,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 // 流式窗口：Markdown 文件保留渲染/源码当前选择（默认由 loadFile 设为渲染模式），非 Markdown 文件走源码视图
                 if (!isMarkdownFile.value && viewerMode.value === ViewerMode.MARKDOWN) {
-                    viewerMode.value = ViewerMode.CODE;
+                    viewerMode.value = ReaderStrategyFactory.resolveMode(currentPath.value, false);
                 }
                 compileStreamingMarkdownIfNeeded();
                 stateMachine.setReady(totalLines.value);
@@ -1860,7 +1860,8 @@ const component = /*@__PURE__*/ _defineComponent({
                 if (tier === ReaderTier.STREAMING) {
                     // 大文件：自动进入流式滑动窗口模式，Markdown 默认走局部窗口渲染模式
                     isStreamingWindow.value = true;
-                    viewerMode.value = (isMarkdownFile.value && marked) ? ViewerMode.MARKDOWN : ViewerMode.CODE;
+                    const resolvedMode = ReaderStrategyFactory.resolveMode(currentPath.value, meta?.isBinary);
+                    viewerMode.value = (resolvedMode === ViewerMode.MARKDOWN && !marked) ? ViewerMode.CODE : resolvedMode;
                     await loadStreamingWindow(targetLine.value, true);
                 } else {
                     // 小文件：全量加载模式，保留即时 Markdown 富文本与完整行数组
