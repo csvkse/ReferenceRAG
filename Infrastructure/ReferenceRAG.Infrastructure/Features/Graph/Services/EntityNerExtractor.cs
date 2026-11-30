@@ -1,18 +1,22 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.RegularExpressions;
 using JiebaNet.Segmenter.PosSeg;
 
 namespace ReferenceRAG.Infrastructure.Features.Graph.Services;
 
 /// <summary>
-/// 基于 jieba.NET 词性标注的轻量级中文命名实体识别 (NER) 与共现抽取器。
-/// 识别人名 (person: nr/nrfg/nrt)、地名 (location: ns)、机构/门派 (org: nt)、专名/术语 (term: nz)。
+/// 基于 jieba.NET 词性标注 + 领域正则的轻量级命名实体识别 (NER) 与共现抽取器。
+/// 识别人名 (person: nr/nrfg/nrt)、地名 (location: ns)、机构/门派 (org: nt)、专名/技术术语 (term: nz/PascalCase)。
 /// </summary>
-public sealed class EntityNerExtractor
+public sealed partial class EntityNerExtractor
 {
     public sealed record ExtractedEntity(string Name, string Type, int Frequency);
     public sealed record EntityCooccurrence(string SourceName, string SourceType, string TargetName, string TargetType, int Weight);
+
+    [GeneratedRegex(@"\b(?:[A-Z][a-z0-9]+){2,}\b")]
+    private static partial Regex PascalCaseTermRegex();
 
     private static readonly Lazy<PosSegmenter?> _segmenter = new(() =>
     {
@@ -28,12 +32,17 @@ public sealed class EntityNerExtractor
 
     private static readonly HashSet<string> StopEntities = new(StringComparer.Ordinal)
     {
-        "自己", "什么", "怎么", "时候", "地方", "这里", "那里", "大家", "我们", "你们", "他们", "她们",
+        "自己", "什么", "怎么", "时候", "地方", "这里", "那里", "哪里", "大家", "我们", "你们", "他们", "她们",
         "众人", "姑娘", "公子", "先生", "小姐", "少爷", "老爷", "夫人", "大人", "师父", "师兄", "师弟",
-        "师姐", "师妹", "弟子", "长老", "帮主", "教主", "掌门", "皇帝", "皇上", "陛下", "将军", "大人",
+        "师姐", "师妹", "师哥", "弟子", "长老", "帮主", "教主", "掌门", "皇帝", "皇上", "陛下", "将军",
+        "大王", "二人", "三人", "一人", "两人", "国剑士", "吴士", "剑士", "宝剑", "利剑", "长剑", "短剑", "胡子", "山羊",
         "如此", "这般", "那样", "这样", "不知", "只见", "说道", "问道", "笑道", "心想", "暗想", "突然",
-        "忽然", "立刻", "马上", "已经", "虽然", "但是", "不过", "只是", "因为", "所以", "如果", "虽然",
-        "中国", "世界", "天下", "朝廷", "江湖" // 过于宽泛的地名/泛称按需可调整，保留具体地名如大理/襄阳/北京
+        "忽然", "立刻", "马上", "已经", "虽然", "但是", "不过", "只是", "因为", "所以", "如果",
+        "中国", "世界", "天下", "朝廷", "江湖", "入门", "出口", "入口", "基础", "默认", "常见", "主要",
+        "今日", "明日", "昨日", "今年", "明年", "去年", "现在", "如今", "此时", "当时", "刚才", "以后", "以前",
+        "之中", "之上", "之下", "之内", "之外", "左右", "前后", "上下", "东西", "南北",
+        "文档", "文件", "系统", "代码", "服务", "配置", "数据", "模型", "接口", "方法", "参数", "结果",
+        "问题", "方案", "功能", "测试", "环境", "目录", "路径", "内容", "信息", "状态", "类型", "名称", "列表"
     };
 
     public static string? MapPosFlagToEntityType(string flag) => flag switch
@@ -60,8 +69,8 @@ public sealed class EntityNerExtractor
         if (seg == null)
             return (Array.Empty<ExtractedEntity>(), Array.Empty<EntityCooccurrence>());
 
-        // 短文档降门槛为 1，长文档要求 >= minFrequency 以过滤偶发误识别
-        int effectiveMinFreq = text.Length < 800 ? 1 : Math.Max(1, minFrequency);
+        // 短文档降门槛为 1，超长文本提高至 3 以过滤偶发误识别
+        int effectiveMinFreq = text.Length < 800 ? 1 : (text.Length > 10000 ? Math.Max(3, minFrequency) : Math.Max(1, minFrequency));
 
         var counts = new Dictionary<(string Name, string Type), int>();
         var paragraphEntities = new List<List<(string Name, string Type)>>();
@@ -88,6 +97,16 @@ public sealed class EntityNerExtractor
                 if (word.All(c => char.IsDigit(c) || char.IsPunctuation(c) || char.IsWhiteSpace(c))) continue;
 
                 var key = (word, entityType);
+                counts[key] = counts.GetValueOrDefault(key) + 1;
+                inPara.Add(key);
+            }
+
+            // 补充提取技术文档中的 PascalCase 专有名词 (如 ReferenceRAG, GraphRAG, OnnxRuntime)
+            foreach (Match m in PascalCaseTermRegex().Matches(slice))
+            {
+                var term = m.Value;
+                if (term.Length < 4 || term.Length > 32) continue;
+                var key = (term, "term");
                 counts[key] = counts.GetValueOrDefault(key) + 1;
                 inPara.Add(key);
             }

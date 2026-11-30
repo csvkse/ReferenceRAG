@@ -229,4 +229,71 @@ export class ReaderSearchEngine {
 
         return segments;
     }
+
+    /**
+     * 使用 marked.lexer 逐块计算源码行号并注入 id="line-N" 与 data-line="N"，
+     * 使 Markdown 渲染模式与源码行号、TOC 大纲实现精确双向锚定。
+     * @param {Object} markedInstance - marked 库实例
+     * @param {string} content - Markdown 原始文本
+     * @returns {string} 注入行号锚点后的 HTML
+     */
+    static renderMarkdownWithLineAnchors(markedInstance, content = '') {
+        if (!markedInstance || !content) return '';
+        const normalized = String(content).replace(/\r\n/g, '\n');
+        const tokens = markedInstance.lexer(normalized);
+        let lineCursor = 1;
+        const htmlParts = [];
+
+        for (const token of tokens) {
+            const startLine = lineCursor;
+            const raw = token.raw || '';
+            for (let i = 0; i < raw.length; i++) {
+                if (raw.charCodeAt(i) === 10) lineCursor++;
+            }
+            if (token.type === 'space') continue;
+
+            const subTokens = [token];
+            subTokens.links = tokens.links || {};
+            const html = markedInstance.parser(subTokens);
+            if (!html) continue;
+
+            const anchored = html.replace(
+                /^<([a-z0-9]+)/i,
+                (full, tag) => `<${tag} id="line-${startLine}" data-line="${startLine}"`
+            );
+            htmlParts.push(anchored);
+        }
+
+        return htmlParts.join('');
+    }
+
+    /**
+     * 在渲染模式容器内二分查找 <= targetLine 的最近锚点元素（解决行号落在长段落内部时找不到精确 ID 的问题）。
+     * @param {HTMLElement} container
+     * @param {number} targetLine
+     * @returns {HTMLElement|null}
+     */
+    static findNearestMarkdownAnchor(container, targetLine) {
+        if (!container || !targetLine) return null;
+        const exact = container.querySelector(`#line-${targetLine}`);
+        if (exact) return exact;
+
+        const nodes = container.querySelectorAll('[data-line]');
+        if (!nodes || nodes.length === 0) return null;
+
+        let lo = 0;
+        let hi = nodes.length - 1;
+        let best = nodes[0];
+        while (lo <= hi) {
+            const mid = (lo + hi) >> 1;
+            const line = Number(nodes[mid].getAttribute('data-line') || 0);
+            if (line <= targetLine) {
+                best = nodes[mid];
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        return best;
+    }
 }

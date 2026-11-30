@@ -10,7 +10,7 @@ import {
     CloseOutline, OpenOutline, ArrowDownOutline, SearchOutline
 } from '@vicons/ionicons5';
 import { marked } from 'marked';
-import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi } from '/app/api/index.js';
+import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
 import { VirtualListAdapter } from '/app/services/reader/VirtualListAdapter.js';
@@ -33,6 +33,7 @@ const component = /*@__PURE__*/ _defineComponent({
         const themeVars = useThemeVars();
 
         const virtualListRef = ref(null);
+        const markdownContainerRef = ref(null);
         const stateMachine = new ReaderStateMachine();
 
         const currentPath = ref('');
@@ -92,13 +93,32 @@ const component = /*@__PURE__*/ _defineComponent({
             sidebarCollapsed.value = mobile;
         });
 
-        // 沉浸全屏模式 (Zen Mode / Focus Mode)
+        // 沉浸全屏模式 (Zen Mode / Focus Mode + OS Fullscreen)
         const isZenMode = ref(false);
+        const isOsFullscreen = ref(false);
         const toggleZenMode = () => {
             isZenMode.value = !isZenMode.value;
+            if (!isZenMode.value && document.fullscreenElement) {
+                document.exitFullscreen().catch(() => {});
+            }
             nextTick(() => {
                 window.dispatchEvent(new Event('resize'));
             });
+        };
+        const toggleOsFullscreen = async () => {
+            try {
+                if (!document.fullscreenElement) {
+                    isZenMode.value = true;
+                    await document.documentElement.requestFullscreen();
+                } else {
+                    await document.exitFullscreen();
+                }
+            } catch (e) {
+                console.debug('OS 全屏切换受限:', e?.message);
+            }
+        };
+        const handleFullscreenChange = () => {
+            isOsFullscreen.value = Boolean(document.fullscreenElement);
         };
 
         // 页面内关键字搜索浮窗 (In-Reader Find Widget)
@@ -151,31 +171,130 @@ const component = /*@__PURE__*/ _defineComponent({
             findWidgetVisible.value = false;
         };
 
-        // 文档内语义搜索 (In-Document Semantic Search)
+        // 流式大文件跨窗口全局搜索（穿透未载入分块）
+        const globalSearching = ref(false);
+        const handleGlobalStreamingSearch = async () => {
+            const q = findQuery.value.trim();
+            if (!q || !currentPath.value) return;
+            globalSearching.value = true;
+            try {
+                highlightQuery.value = q;
+                isRegexHighlight.value = findIsRegex.value;
+                const res = await fileSystemApi.search({
+                    query: q,
+                    isRegex: findIsRegex.value,
+                    caseSensitive: false,
+                    sourceName: currentSource.value || undefined,
+                    globPattern: fileName.value || '*',
+                    maxFiles: 10,
+                    maxMatchesPerFile: 200
+                });
+                const files = res.data?.files || [];
+                const targetFile = files.find(f => f.fullPath === currentPath.value || f.fileName === fileName.value) || files[0];
+                const matches = targetFile?.matches || [];
+                if (matches.length > 0) {
+                    findHits.value = matches.map(m => ({
+                        line: m.lineNumber,
+                        lineIndex: -1,
+                        matchText: m.text || q,
+                        charOffset: 0
+                    }));
+                    activeHitIndex.value = 0;
+                    await scrollToTargetLine(findHits.value[0].line, true);
+                    message.success(`全局穿透检索命中 ${findHits.value.length} 处`);
+                } else {
+                    message.info('全局文件内未找到匹配项');
+                }
+            } catch (err) {
+                console.warn('流式全局搜索失败:', err);
+                message.warning('全局搜索失败，已保留当前窗口检索');
+            } finally {
+                globalSearching.value = false;
+            }
+        };
+
+        // 文档内语义搜索 (责任链三层降级：语义向量 -> BM25 词法 -> 单文件上下文兜底)
         const semanticQuery = ref('');
         const semanticSearching = ref(false);
         const semanticHits = ref([]);
         const handleSemanticSearch = async () => {
-            if (!semanticQuery.value.trim()) return;
+            const q = semanticQuery.value.trim();
+            if (!q) return;
             semanticSearching.value = true;
+            semanticHits.value = [];
             try {
-                const res = await knowledgeBaseSearchApi.search({
-                    query: semanticQuery.value.trim(),
-                    topK: 6,
-                    mode: 'hybrid',
-                    folders: currentPath.value ? [currentPath.value] : []
-                });
-                const hits = res.data?.hits || [];
-                semanticHits.value = hits.map(h => ({
-                    chunkId: h.chunkId,
-                    startLine: h.startLine || 1,
-                    endLine: h.endLine || (h.startLine || 1),
-                    score: h.score,
-                    text: h.excerpt || h.content || ''
-                }));
-            } catch (err) {
-                console.warn('语义搜索异常，尝试通用检索兜底:', err);
-                message.warning('语义切片索引暂不可用，可在顶栏使用关键字检索');
+                // Tier 1: 语义/混合检索
+                try {
+                    const res = await knowledgeBaseSearchApi.search({
+                        query: q,
+                        topK: 6,
+                        mode: 'hybrid',
+                        folders: currentPath.value ? [currentPath.value] : []
+                    });
+                    const hits = res.data?.hits || [];
+                    if (hits.length > 0) {
+                        semanticHits.value = hits.map(h => ({
+                            chunkId: h.chunkId,
+                            startLine: h.startLine || 1,
+                            endLine: h.endLine || (h.startLine || 1),
+                            score: h.score,
+                            sourceLabel: '语义向量',
+                            text: h.excerpt || h.content || ''
+                        }));
+                        return;
+                    }
+                } catch (vecErr) {
+                    console.debug('[SemanticFallback] 向量检索不可用，降级 BM25:', vecErr?.message);
+                }
+
+                // Tier 2: BM25 词法检索兜底
+                try {
+                    const bmRes = await bm25IndexApi.search(q, 6);
+                    const bmItems = (bmRes.data?.results || []).filter(item =>
+                        !fileName.value || (item.filePath || '').includes(fileName.value)
+                    );
+                    if (bmItems.length > 0) {
+                        semanticHits.value = bmItems.map(item => ({
+                            chunkId: item.chunkId || item.id,
+                            startLine: item.startLine || 1,
+                            endLine: item.endLine || (item.startLine || 1),
+                            score: item.score ? Math.min(1, item.score / 10) : null,
+                            sourceLabel: 'BM25词法',
+                            text: item.content || item.snippet || ''
+                        }));
+                        return;
+                    }
+                } catch (bmErr) {
+                    console.debug('[SemanticFallback] BM25 不可用，降级单文件词法聚合:', bmErr?.message);
+                }
+
+                // Tier 3: 单文件词法上下文聚合（内存 + 空格分词）
+                const terms = q.split(/\s+/).filter(t => t.length >= 1);
+                const lines = fileLines.value || [];
+                const matchedLines = new Set();
+                for (const t of terms) {
+                    const m = ReaderSearchEngine.findKeywordMatches(lines, t, false, 30);
+                    m.forEach(hit => matchedLines.add(hit.line));
+                }
+
+                if (matchedLines.size > 0) {
+                    const sorted = Array.from(matchedLines).sort((a, b) => a - b).slice(0, 6);
+                    semanticHits.value = sorted.map(lineNum => {
+                        const startL = Math.max(1, lineNum - 1);
+                        const endL = Math.min(totalLines.value || lineNum + 2, lineNum + 2);
+                        const snippet = lines.filter(l => l.line >= startL && l.line <= endL).map(l => l.text).join(' ');
+                        return {
+                            chunkId: `local-${lineNum}`,
+                            startLine: startL,
+                            endLine: endL,
+                            score: null,
+                            sourceLabel: '全文兜底',
+                            text: snippet
+                        };
+                    });
+                } else {
+                    message.info('当前文档未匹配到相关段落');
+                }
             } finally {
                 semanticSearching.value = false;
             }
@@ -357,9 +476,16 @@ const component = /*@__PURE__*/ _defineComponent({
                     }
                 }
             } else if (viewerMode.value === ViewerMode.MARKDOWN) {
-                const el = document.getElementById(`line-${lineNum}`);
+                const container = markdownContainerRef.value || document;
+                const el = ReaderSearchEngine.findNearestMarkdownAnchor(container, lineNum) || document.getElementById(`line-${lineNum}`);
                 if (el) {
                     el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                    if (highlight) {
+                        const prevBg = el.style.background;
+                        el.style.transition = 'background 0.4s ease';
+                        el.style.background = 'rgba(255, 220, 40, 0.30)';
+                        setTimeout(() => { el.style.background = prevBg || ''; }, 1400);
+                    }
                 }
             }
 
@@ -810,10 +936,10 @@ const component = /*@__PURE__*/ _defineComponent({
                                 }));
                             }
 
-                            // Markdown 模式富文本编译
+                            // Markdown 模式富文本编译（注入源码行号锚点，支持精确跳转与 TOC 联动）
                             if (isMarkdownFile.value && marked) {
                                 try {
-                                    renderedHtml.value = marked.parse(content);
+                                    renderedHtml.value = ReaderSearchEngine.renderMarkdownWithLineAnchors(marked, content);
                                 } catch (e) {
                                     console.warn('Markdown 解析失败，降级为源码模式:', e);
                                     viewerMode.value = ViewerMode.CODE;
@@ -894,6 +1020,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         onMounted(() => {
             window.addEventListener('keydown', handleKeyDown);
+            document.addEventListener('fullscreenchange', handleFullscreenChange);
             if (route.query?.path) {
                 loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             }
@@ -901,6 +1028,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         onActivated(() => {
             window.addEventListener('keydown', handleKeyDown);
+            document.addEventListener('fullscreenchange', handleFullscreenChange);
             if (route.query?.path && route.query.path !== currentPath.value) {
                 loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             } else {
@@ -910,13 +1038,14 @@ const component = /*@__PURE__*/ _defineComponent({
 
         onUnmounted(() => {
             window.removeEventListener('keydown', handleKeyDown);
+            document.removeEventListener('fullscreenchange', handleFullscreenChange);
             stateMachine.abortPending();
             viewportSentinel.destroy();
         });
 
         const __returned__ = {
             themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments, getLineSegments,
-            virtualListRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
+            virtualListRef, markdownContainerRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
             isMarkdownFile, viewerMode, targetLine, highlightQuery, isRegexHighlight, lineJumpInput,
             isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml,
             headings, siblingFiles, sidebarTab, sidebarCollapsed, mobileDrawerVisible, breadcrumbParts,
@@ -925,9 +1054,10 @@ const component = /*@__PURE__*/ _defineComponent({
             isStreamingWindow, windowStartLine, windowEndLine, loadingMore,
             loadMoreDirection, handleLoadMore, handleVirtualScroll,
             autoLoadEnabled, lastLoadedHint,
-            isZenMode, toggleZenMode,
+            isZenMode, isOsFullscreen, toggleZenMode, toggleOsFullscreen,
             findWidgetVisible, toggleFindWidget, findQuery, findIsRegex, findHits, activeHitIndex,
             executeFindSearch, handleFindNext, handleFindPrev, handleFindClose,
+            globalSearching, handleGlobalStreamingSearch,
             semanticQuery, semanticSearching, semanticHits, handleSemanticSearch, handleSemanticHitClick,
             nerEnabled, nerLoading, knownEntities, searchEntityInDocument, openEntityInGraph,
             readerFontSize, adjustFontSize,
@@ -946,6 +1076,9 @@ const component = /*@__PURE__*/ _defineComponent({
 
 component.template = `
   <div
+    :role="isZenMode ? 'dialog' : undefined"
+    :aria-modal="isZenMode ? 'true' : undefined"
+    :aria-label="isZenMode ? '沉浸阅读模式' : undefined"
     :style="{
       display: 'flex',
       flexDirection: 'column',
@@ -1029,9 +1162,12 @@ component.template = `
             <n-radio-button value="markdown" label="渲染" />
           </n-radio-group>
 
-          <!-- 沉浸全屏模式切换 -->
+          <!-- 沉浸全屏模式与系统全屏切换 -->
           <n-button size="small" :type="isZenMode ? 'warning' : 'default'" secondary @click="toggleZenMode">
             {{ isZenMode ? '退出沉浸' : '沉浸全屏' }}
+          </n-button>
+          <n-button v-if="isZenMode" size="small" :type="isOsFullscreen ? 'info' : 'default'" secondary @click="toggleOsFullscreen">
+            {{ isOsFullscreen ? '退出系统全屏' : '系统全屏' }}
           </n-button>
 
           <!-- 侧边栏折叠/展开或移动端抽屉唤起 -->
@@ -1088,6 +1224,17 @@ component.template = `
       </n-button>
       <n-button size="tiny" secondary :disabled="findHits.length === 0" @click="handleFindNext">
         ↓ 下一个
+      </n-button>
+      <n-button
+        v-if="isStreamingWindow"
+        size="tiny"
+        type="info"
+        secondary
+        :loading="globalSearching"
+        :disabled="!findQuery.trim()"
+        @click="handleGlobalStreamingSearch"
+      >
+        搜全文
       </n-button>
       <n-button size="tiny" text @click="handleFindClose">
         <template #icon><n-icon :component="CloseOutline" /></template>
@@ -1201,7 +1348,10 @@ component.template = `
                 >
                   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
                     <n-tag size="tiny" type="success">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-tag>
-                    <n-tag v-if="hit.score" size="tiny" :bordered="false">{{ (hit.score * 100).toFixed(0) }}%</n-tag>
+                    <n-space align="center" :size="4">
+                      <n-tag v-if="hit.sourceLabel" size="tiny" type="info" :bordered="false">{{ hit.sourceLabel }}</n-tag>
+                      <n-tag v-if="hit.score" size="tiny" :bordered="false">{{ (hit.score * 100).toFixed(0) }}%</n-tag>
+                    </n-space>
                   </div>
                   <div style="font-size: 12px; line-height: 1.4; color: inherit; opacity: 0.85; max-height: 52px; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0">
                     {{ hit.text }}
@@ -1455,6 +1605,7 @@ component.template = `
           <!-- Markdown 富文本渲染模式 -->
           <div
             v-else-if="viewerMode === 'markdown'"
+            ref="markdownContainerRef"
             :style="{
               flex: '1 1 auto',
               minHeight: 0,
@@ -1493,6 +1644,16 @@ component.template = `
           </div>
         </n-spin>
       </n-card>
+    </div>
+
+    <!-- 沉浸模式右下角浮动退出胶囊（方便单手/移动端退出） -->
+    <div
+      v-if="isZenMode"
+      style="position: fixed; right: 20px; bottom: 20px; z-index: 2010; display: flex; gap: 8px"
+    >
+      <n-button size="small" type="warning" round strong @click="toggleZenMode" style="box-shadow: 0 4px 14px rgba(0,0,0,0.25)">
+        退出沉浸 (ESC)
+      </n-button>
     </div>
   </div>
 `;

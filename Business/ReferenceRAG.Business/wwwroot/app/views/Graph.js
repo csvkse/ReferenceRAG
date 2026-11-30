@@ -387,7 +387,7 @@ component.template = `
 
       <n-card :bordered="false" style="padding: 0">
         <n-space justify="space-between" align="center">
-          <n-grid cols="2 s:3 m:6" responsive="screen" :x-gap="12" style="flex: 1">
+          <n-grid cols="2 s:4 m:7" responsive="screen" :x-gap="12" style="flex: 1">
             <n-grid-item>
               <n-statistic label="节点总数" :value="stats.nodeCount">
                 <template #suffix><n-text depth="3" style="font-size: 12px">{{ scopeLabel }}</n-text></template>
@@ -404,6 +404,9 @@ component.template = `
             </n-grid-item>
             <n-grid-item>
               <n-statistic label="外链节点" :value="stats.externalCount" />
+            </n-grid-item>
+            <n-grid-item>
+              <n-statistic label="实体 (NER)" :value="Math.max(0, stats.nodeCount - stats.docCount - stats.tagCount - stats.headingCount - stats.externalCount)" />
             </n-grid-item>
             <n-grid-item>
               <n-statistic label="边数" :value="stats.edgeCount" />
@@ -443,6 +446,15 @@ component.template = `
         <n-text v-else-if="indexStore.isIndexing" type="warning" style="font-size: 12px; margin-top: 4px">
           索引正在进行，完成后将自动刷新…
         </n-text>
+        <n-alert
+          v-if="stats.docCount > 0 && (stats.nodeCount - stats.docCount - stats.tagCount - stats.headingCount - stats.externalCount) <= 0"
+          type="info"
+          closable
+          style="margin-top: 10px"
+          title="可激活人物/地名/机构实体图谱"
+        >
+          检测到当前知识库图谱尚未包含 NER 命名实体节点，点击上方「重建图谱」即可自动抽取所有文档的人物、地名、门派/机构与段落共现关系。
+        </n-alert>
       </n-card>
 
       <n-card title="节点查找与遍历">
