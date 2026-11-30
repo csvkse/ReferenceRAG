@@ -6,6 +6,7 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
 using ModelContextProtocol.Server;
 using ReferenceRAG.ApiHost.Services;
 using ReferenceRAG.Core.Features.Configuration;
@@ -157,7 +158,8 @@ public class OcrMcpTools
                     filePath!,
                     ocrOpts.AllowedExternalImageRoots,
                     allowPdf: false,
-                    ct);
+                    ct,
+                    logger: services.GetService<ILogger<OcrMcpTools>>());
             }
 
             var ocrService = services.GetRequiredService<IOcrService>();

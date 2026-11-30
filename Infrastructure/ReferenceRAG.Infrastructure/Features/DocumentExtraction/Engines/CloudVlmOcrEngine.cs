@@ -180,7 +180,7 @@ public sealed class CloudVlmOcrEngine : IOcrInferenceEngine, IOcrEngineAdapter, 
                 .GetProperty("content")
                 .GetString();
 
-            var recognizedText = content?.Trim() ?? string.Empty;
+            var recognizedText = ReasoningOutputSanitizer.StripReasoningBlocks(content);
             var lines = string.IsNullOrWhiteSpace(recognizedText)
                 ? Array.Empty<OcrLine>()
                 : recognizedText.Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries)

@@ -385,6 +385,68 @@ public class QualityGateContractTests : IDisposable
             "\n提示：严禁连写 .ToList().ToList()、.ToArray().ToArray() 等无意义多次拷贝分配。对于 DTO 属性建议直接声明为 IReadOnlyList<T> 接收只读集合实现零拷贝。");
     }
 
+    // ── 7. 跨平台文件门禁 (G-FS-1)：业务与宿主代码严禁绕过 SafePathGuard 裸查 FileAttributes.ReparsePoint ──
+    [Fact]
+    public void Architecture_BareReparsePointChecks_MustBeConfinedToSafePathGuard()
+    {
+        var solutionRoot = FindSolutionRoot(AppContext.BaseDirectory);
+        Assert.NotNull(solutionRoot);
+
+        var productionDirs = new[]
+        {
+            Path.Combine(solutionRoot, "Infrastructure"),
+            Path.Combine(solutionRoot, "Business"),
+            Path.Combine(solutionRoot, "Host")
+        };
+
+        var violations = new List<string>();
+        foreach (var dir in productionDirs)
+        {
+            foreach (var file in Directory.EnumerateFiles(dir, "*.cs", SearchOption.AllDirectories))
+            {
+                if (file.Contains(Path.DirectorySeparatorChar + "bin" + Path.DirectorySeparatorChar) ||
+                    file.Contains(Path.DirectorySeparatorChar + "obj" + Path.DirectorySeparatorChar) ||
+                    Path.GetFileName(file).Equals("SafePathGuard.cs", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var lines = File.ReadAllLines(file);
+                for (int i = 0; i < lines.Length; i++)
+                {
+                    var trimmed = lines[i].Trim();
+                    if (trimmed.StartsWith("//") || trimmed.StartsWith("/*") || trimmed.StartsWith("*"))
+                        continue;
+
+                    var codeOnly = System.Text.RegularExpressions.Regex.Replace(trimmed, @"""(?:\\.|[^""\\])*""", "\"\"");
+                    if (codeOnly.Contains("ReparsePoint", StringComparison.Ordinal))
+                    {
+                        var relPath = Path.GetRelativePath(solutionRoot, file);
+                        violations.Add($"{relPath}:{i + 1}: {trimmed}");
+                    }
+                }
+            }
+        }
+
+        Assert.True(
+            violations.Count == 0,
+            "严禁在 SafePathGuard.cs 之外直接使用 FileAttributes.ReparsePoint（Linux CIFS 会误报普通文件）：\n" +
+            string.Join("\n", violations));
+    }
+
+    // ── 8. 分层边界门禁 (G-ARCH-6)：SafePathGuard 与 ReasoningOutputSanitizer 必须驻留于 ReferenceRAG.Core ──
+    [Fact]
+    public void Architecture_CoreSecurityAndSanitizerTypes_LiveInCoreAssemblyWithoutReverseDependencies()
+    {
+        var coreAsm = typeof(ReferenceRAG.Core.Features.Security.SafePathGuard).Assembly;
+        Assert.Equal(typeof(ReferenceRAG.Core.Services.ReasoningOutputSanitizer).Assembly, coreAsm);
+
+        var referencedNames = coreAsm.GetReferencedAssemblies().Select(a => a.Name).ToArray();
+        Assert.DoesNotContain("ReferenceRAG.Business", referencedNames);
+        Assert.DoesNotContain("ReferenceRAG.ApiHost", referencedNames);
+        Assert.DoesNotContain("ReferenceRAG.WebHost", referencedNames);
+    }
+
     private static string? FindSolutionRoot(string startDir)
     {
         var dir = new DirectoryInfo(startDir);

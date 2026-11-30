@@ -12,11 +12,15 @@ using System.Threading.Tasks;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.AI;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using ReferenceRAG.ApiHost.Controllers;
 using ReferenceRAG.ApiHost.Services;
+using ReferenceRAG.Business.Features.Chat.Services;
+using ReferenceRAG.Business.Features.Ocr;
 using ReferenceRAG.Core.Features.Configuration;
 using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Features.DocumentExtraction.Engines;
@@ -24,6 +28,7 @@ using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Features.Ocr.Domain;
 using ReferenceRAG.Core.Features.Ocr.Services;
 using ReferenceRAG.Core.Features.Ocr.StateMachine;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -31,7 +36,9 @@ using ReferenceRAG.Infrastructure.Features.Security;
 using ReferenceRAG.Service.Controllers;
 using ReferenceRAG.Service.McpTools;
 using ReferenceRAG.Service.Middleware;
+using ReferenceRAG.Service.Services;
 using SkiaSharp;
+using System.IO.Compression;
 using Xunit;
 
 namespace ReferenceRAG.Host.Tests;
@@ -695,5 +702,216 @@ public sealed class OcrCustomApiAndMcpTests
         Assert.Contains("Lang=en", ocrJson.RootElement.GetProperty("fullText").GetString());
         Assert.Equal("markdown", ocrJson.RootElement.GetProperty("format").GetString());
         Assert.Equal("balanced", ocrJson.RootElement.GetProperty("appliedProfile").GetString());
+    }
+
+    // ───────────────────────── G-FS-3：REST 与 MCP 路径沙箱（CIFS 兼容 + 逃逸链接拦截） ─────────────────────────
+
+    private sealed class MockLinkProbe(Func<string, FileSystemLinkProbeResult> fn) : IFileSystemLinkProbe
+    {
+        public FileSystemLinkProbeResult Inspect(string path) => fn(path);
+    }
+
+    [Fact]
+    public async Task OcrImageInput_And_FileSystemGuards_AllowNonLinkEntries_AndBlockEscapingLinksAcrossMcpAndRest()
+    {
+        var tempRoot = Directory.CreateTempSubdirectory("rrag-ocr-path-").FullName;
+        try
+        {
+            var srcDir = Directory.CreateDirectory(Path.Combine(tempRoot, "cifs-source")).FullName;
+            var imgPath = Path.Combine(srcDir, "probe.png");
+            var pngBytes = CreateTestPng(120, 60);
+            await File.WriteAllBytesAsync(imgPath, pngBytes);
+            var textPath = Path.Combine(srcDir, "note.md");
+            await File.WriteAllTextAsync(textPath, "# Normal CIFS note");
+
+            var outsideDir = Directory.CreateDirectory(Path.Combine(tempRoot, "outside")).FullName;
+            var outsideImg = Path.Combine(outsideDir, "secret.png");
+            await File.WriteAllBytesAsync(outsideImg, pngBytes);
+
+            var catalog = new Mock<ISourceCatalog>();
+            catalog.Setup(c => c.ListAsync(It.IsAny<CancellationToken>()))
+                .ReturnsAsync([new SourceDescriptor("TempCifs", srcDir, true, "SourceConfig", AuthorizationName: "TempCifs")]);
+
+            // 1. 常规实体 (含 CIFS mapposix: ReparsePoint 有但 LinkTarget=null) 可通过 OcrImageInput.ReadPathAsync
+            var cifsProbe = new MockLinkProbe(p =>
+            {
+                var native = NativeFileSystemLinkProbe.Instance.Inspect(p);
+                return native with { LinkTarget = null, FinalTarget = null };
+            });
+            var readOk = await OcrImageInput.ReadPathAsync(
+                catalog.Object,
+                key: null,
+                path: imgPath,
+                extraAllowedRoots: null,
+                allowPdf: false,
+                ct: CancellationToken.None,
+                linkProbe: cifsProbe);
+            Assert.Equal(pngBytes, readOk);
+
+            // 2. 通过模拟指向外部的符号链接，验证 OcrImageInput / SourceScopedFileAccessPolicy / FileSystemController 全部拦截
+            var escapeFilePath = Path.Combine(srcDir, "escape.png");
+            var escapeProbe = new MockLinkProbe(p =>
+            {
+                var norm = Path.TrimEndingDirectorySeparator(Path.GetFullPath(p));
+                if (norm.Equals(Path.TrimEndingDirectorySeparator(srcDir), StringComparison.OrdinalIgnoreCase))
+                    return new FileSystemLinkProbeResult(true, true, null, null, true);
+                if (norm.Equals(Path.GetFullPath(escapeFilePath), StringComparison.OrdinalIgnoreCase))
+                    return new FileSystemLinkProbeResult(true, false, outsideImg, outsideImg, true);
+                return NativeFileSystemLinkProbe.Instance.Inspect(p);
+            });
+
+            await Assert.ThrowsAsync<FileAccessDeniedException>(() =>
+                OcrImageInput.ReadPathAsync(catalog.Object, null, escapeFilePath, null, false, CancellationToken.None, escapeProbe));
+
+            var accessPolicy = new SourceScopedFileAccessPolicy(catalog.Object, escapeProbe);
+            await Assert.ThrowsAsync<FileAccessDeniedException>(() =>
+                accessPolicy.ResolveAsync(escapeFilePath, "TempCifs"));
+
+            var fsController = new FileSystemController(NullLogger<FileSystemController>.Instance, null, null, escapeProbe);
+            var fsReadDenied = Assert.IsType<ObjectResult>(await fsController.ReadText(escapeFilePath, srcDir));
+            Assert.Equal(StatusCodes.Status403Forbidden, fsReadDenied.StatusCode);
+
+            // 3. BuildDirectoryZip 在 CIFS 非链接文件下保留普通文件，在遇到真实链接时仅跳过链接
+            var zipPath = Path.Combine(tempRoot, "cifs.zip");
+            FileSystemController.BuildDirectoryZip(srcDir, zipPath, cifsProbe);
+            using (var archive = ZipFile.OpenRead(zipPath))
+            {
+                Assert.Contains(archive.Entries, e => e.FullName == "probe.png");
+                Assert.Contains(archive.Entries, e => e.FullName == "note.md");
+            }
+
+            // 4. 真实源文件通过 REST POST /api/ocr/recognize JSON { filePath } 与 MCP ocr_recognize_image(filePath) 双向一致成功
+            var hub = new InMemoryConfigHub();
+            var profileStore = new OcrProfileStore(hub);
+            var stubAdapter = new StubAdapter("rapid_ocr", "RapidOCR", OcrEngineKind.LocalCompute, true, (_, _, _) =>
+                Task.FromResult(new OcrEngineOutput("PROBE 7788", 0.99f, "RapidOCR", [new OcrLine("PROBE 7788", 0.99f)])));
+            var ocrService = CreateService(hub, stubAdapter);
+
+            using var sp = new ServiceCollection()
+                .AddLogging()
+                .AddSingleton<IComponentConfigHub>(hub)
+                .AddSingleton<IOcrProfileStore>(profileStore)
+                .AddSingleton<IOcrService>(ocrService)
+                .AddSingleton(catalog.Object)
+                .BuildServiceProvider();
+
+            var mcpTools = new OcrMcpTools(sp);
+            var mcpFilePathRes = McpToolResult.Parse(await mcpTools.OcrRecognizeImage(filePath: imgPath, engine: "rapidocr"));
+            Assert.False(mcpFilePathRes.IsError);
+            Assert.Contains("PROBE 7788", mcpFilePathRes.Text);
+
+            var installer = new OcrPackageInstaller(Mock.Of<IHttpClientFactory>(), Mock.Of<IHostApplicationLifetime>(), NullLogger<OcrPackageInstaller>.Instance);
+            var restController = new OcrController(ocrService, hub, new ConfigManager(), NullLogger<OcrController>.Instance, installer, profileStore);
+            var restPayload = JsonSerializer.Serialize(new OcrRecognizeRequest { FilePath = imgPath });
+            var restHttp = new DefaultHttpContext { RequestServices = sp };
+            restHttp.Request.ContentType = "application/json";
+            restHttp.Request.Body = new MemoryStream(Encoding.UTF8.GetBytes(restPayload));
+            restHttp.Request.ContentLength = restPayload.Length;
+            restController.ControllerContext = new ControllerContext { HttpContext = restHttp };
+
+            var restOk = Assert.IsType<OkObjectResult>((await restController.Recognize(engine: "rapidocr")).Result);
+            var restOcr = Assert.IsType<OcrResult>(restOk.Value);
+            Assert.Equal("PROBE 7788", restOcr.FullText);
+        }
+        finally
+        {
+            if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true);
+        }
+    }
+
+    // ───────────────────────── G-OCR-4：VLM 思维链泄漏防护与源头抑制门禁 ─────────────────────────
+
+    [Fact]
+    public async Task LocalVlmOcrAdapter_CloudVlmOcrEngine_And_OcrService_SuppressThinkingAndStripReasoningBlocks()
+    {
+        var capturedOptions = new List<ChatOptions?>();
+        var cannedReplies = new Queue<ChatResponse>(
+        [
+            // Case 1: 成对多行 <think>...</think>
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "<think>\n正在分析发票行号...\n核对税率...\n</think>\n\nA-77812\n合计 128.50")),
+            // Case 2: Prompt 预填 <think> 导致的孤立 </think> 前导文本 + enableThinking=true 测试
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "内联推理步骤说明\n</think>\nCLEAN-TEXT-2026")),
+            // Case 3: 未闭合截断 <think> 残留 -> 应清空而不漏出推理内容
+            new ChatResponse(new ChatMessage(ChatRole.Assistant, "<think>模型思考超过 MaxTokens 尚未结束")),
+            // Case 4: MEAI TextReasoningContent 与 TextContent 混出
+            new ChatResponse(new ChatMessage(ChatRole.Assistant,
+                [
+                    new TextReasoningContent("这是独立推理轨道内容"),
+                    new TextContent("<thought>夹杂标签</thought>FINAL-LINE")
+                ]))
+        ]);
+
+        var mockClient = new Mock<IChatClient>();
+        mockClient.Setup(c => c.GetResponseAsync(It.IsAny<IEnumerable<ChatMessage>>(), It.IsAny<ChatOptions?>(), It.IsAny<CancellationToken>()))
+            .Callback<IEnumerable<ChatMessage>, ChatOptions?, CancellationToken>((_, opts, _) => capturedOptions.Add(opts))
+            .ReturnsAsync(() => cannedReplies.Dequeue());
+
+        var fakeCaps = new ChatModelCapabilities(
+            SupportsVision: true,
+            SupportsToolCalling: false,
+            ModelName: "Qwen3.5-0.8B-Instruct-Q4",
+            BackendType: "LocalGguf",
+            MaxContextTokens: 8192);
+
+        var localVlm = new LocalVlmOcrAdapter(() => (true, mockClient.Object, fakeCaps));
+        Assert.True(localVlm.IsAvailable);
+
+        var hub = new InMemoryConfigHub();
+        var service = CreateService(hub, localVlm);
+        var frame = new OcrImageFrame(CreateTestPng(80, 80), "image/png", 80, 80, "TESTSHA");
+
+        // 1. OcrService 默认调用 LocalVlm -> EnableThinking 默认关闭 (false)，成对多行思考被剥离，缓存与输出均干净
+        var res1 = await service.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "explicit", PreferredEngine = "local_vlm" },
+            Output = new OcrOutputOptions { UseCache = true }
+        });
+        Assert.True(res1.IsSuccess);
+        Assert.DoesNotContain("<think", res1.FullText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("</think", res1.FullText, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("核对税率", res1.FullText);
+        Assert.Equal(["A-77812", "合计 128.50"], res1.Lines.Select(l => l.Text).ToArray());
+        Assert.Equal(false, capturedOptions[0]!.AdditionalProperties!["EnableThinking"]);
+
+        // 验证二次命中缓存也是清洗后的干净结果
+        var res1Cached = await service.RecognizeAsync(frame.EncodedBytes, new OcrCustomParameters
+        {
+            Engine = new OcrEngineOptionsInput { Strategy = "explicit", PreferredEngine = "local_vlm" },
+            Output = new OcrOutputOptions { UseCache = true }
+        });
+        Assert.True(res1Cached.CacheHit);
+        Assert.DoesNotContain("<think", res1Cached.FullText, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(capturedOptions);
+
+        // 2. 孤立闭合 </think> 与显式 enableThinking=true 开关透传验证
+        var res2 = await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions { EnableThinking = true });
+        Assert.Equal("CLEAN-TEXT-2026", res2.Text);
+        Assert.Equal(true, capturedOptions[1]!.AdditionalProperties!["EnableThinking"]);
+
+        // 3. 未闭合 <think> 截断 -> 清空无泄漏
+        var res3 = await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions());
+        Assert.Empty(res3.Text);
+        Assert.Empty(res3.Lines ?? []);
+
+        // 4. TextReasoningContent + TextContent(<thought>) -> 只留最终 TextContent 正文
+        var res4 = await localVlm.RecognizeAsync(frame, new OcrEffectiveOptions());
+        Assert.Equal("FINAL-LINE", res4.Text);
+        Assert.DoesNotContain("独立推理轨道", res4.Text);
+        Assert.DoesNotContain("夹杂标签", res4.Text);
+
+        // 5. CloudVlmOcrEngine 内联 <think>/<thought> 输出同样必须被净除
+        var cloudHandler = new StubHttpMessageHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "{\"choices\":[{\"message\":{\"content\":\"<think>\\nCloud thinking process\\n</think>\\nCloud Clean Result\"}}]}",
+                Encoding.UTF8,
+                "application/json")
+        });
+        using var cloudHttp = new HttpClient(cloudHandler);
+        using var cloudVlm = new CloudVlmOcrEngine(cloudHttp, "test-token", "https://api.example.invalid/v1", "Qwen/Qwen3-VL-Thinking");
+        var cloudOut = await cloudVlm.RecognizeAsync(frame, new OcrEffectiveOptions());
+        Assert.True(cloudOut.IsSuccess);
+        Assert.Equal("Cloud Clean Result", cloudOut.Text);
+        Assert.Equal("Cloud Clean Result", Assert.Single(cloudOut.Lines!).Text);
     }
 }

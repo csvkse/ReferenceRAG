@@ -7,6 +7,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.AI;
+using ReferenceRAG.Core.Services;
 
 /// <summary>
 /// 本地大模型通用工具调用辅助类（支持 Qwen2.5 / DeepSeek / Llama3 / Phi / ChatML 协议）
@@ -100,6 +101,27 @@ public static class ChatToolCallingHelper
     }
 
     /// <summary>
+    /// 从 ChatOptions 提取思维链启用开关（支持 AdditionalProperties["EnableThinking"] / ["enable_thinking"]，默认 true）。
+    /// </summary>
+    public static bool ShouldEnableThinking(ChatOptions? options)
+    {
+        if (options?.AdditionalProperties != null)
+        {
+            foreach (var kv in options.AdditionalProperties)
+            {
+                if (string.Equals(kv.Key, "EnableThinking", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(kv.Key, "enable_thinking", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (kv.Value is bool b) return b;
+                    if (kv.Value is string s && bool.TryParse(s, out var parsed)) return parsed;
+                }
+            }
+        }
+
+        return true;
+    }
+
+    /// <summary>
     /// 构建 ChatML 完整提示词（注入工具说明与历史对话，包含 Tool 返回结果的无缝对接，并执行严格的上下文预算保护与智能截断）
     /// </summary>
     public static string BuildChatMlPrompt(
@@ -108,7 +130,8 @@ public static class ChatToolCallingHelper
         int maxContextTokens = 0,
         int maxOutputTokens = 4096,
         string? modelName = null,
-        bool supportsVision = false)
+        bool supportsVision = false,
+        bool enableThinking = true)
     {
         bool isPhi = !string.IsNullOrWhiteSpace(modelName) && modelName.Contains("phi", StringComparison.OrdinalIgnoreCase);
         bool isReasoningModel = !string.IsNullOrWhiteSpace(modelName) &&
@@ -177,7 +200,9 @@ public static class ChatToolCallingHelper
         var assistantTrigger = isPhi
             ? "<|assistant|>\n"
             : (isReasoningModel
-                ? "<|im_start|>assistant\n<think>\n"
+                ? (enableThinking
+                    ? "<|im_start|>assistant\n<think>\n"
+                    : "<|im_start|>assistant\n<think>\n\n</think>\n\n")
                 : "<|im_start|>assistant\n");
 
         // 3. 计算留给非系统消息（历史与最新输入）的剩余字符预算
@@ -260,25 +285,7 @@ public static class ChatToolCallingHelper
     /// 确保历史会话送回模型 Prompt 时保持纯净，防止思维链 In-Context 少样本强化及上下文空间无谓浪费。
     /// </summary>
     public static string StripThoughtBlocks(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return string.Empty;
-
-        // 1. 移除成对闭合的 <think>...</think> 或 <thought>...</thought>
-        var cleaned = System.Text.RegularExpressions.Regex.Replace(
-            text,
-            @"<\s*(?:think|thought)\b[^>]*>[\s\S]*?<\s*/(?:think|thought)\s*>",
-            "",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-
-        // 2. 移除可能残余的未闭合 <think> 标签开头至末尾
-        cleaned = System.Text.RegularExpressions.Regex.Replace(
-            cleaned,
-            @"<\s*(?:think|thought)\b[^>]*>[\s\S]*$",
-            "",
-            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
-
-        return cleaned.Trim();
-    }
+        => ReasoningOutputSanitizer.StripReasoningBlocks(text);
 
     private static string FormatSingleMessage(ChatMessage msg, int maxToolChars, int maxUserChars, bool isPhi = false, bool supportsVision = false)
     {

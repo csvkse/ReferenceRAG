@@ -180,7 +180,8 @@ public sealed class LocalOnnxChatClient : IChatClient, IChatModelCapabilityProvi
             8192,
             options?.MaxOutputTokens ?? 4096,
             _modelName,
-            supportsVision: caps.SupportsVision);
+            supportsVision: caps.SupportsVision,
+            enableThinking: ChatToolCallingHelper.ShouldEnableThinking(options));
 
         // 流式生成与工具调用拦截
         var buffer = new StringBuilder();

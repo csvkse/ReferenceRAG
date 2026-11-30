@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using Microsoft.Extensions.DependencyInjection;
 using ReferenceRAG.ApiHost.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
 
@@ -131,8 +132,16 @@ public sealed class FileAccessDeniedException : Exception
 public sealed class SourceScopedFileAccessPolicy : IFileAccessPolicy
 {
     private readonly ISourceCatalog _catalog;
+    private readonly IFileSystemLinkProbe? _linkProbe;
 
-    public SourceScopedFileAccessPolicy(ISourceCatalog catalog) => _catalog = catalog;
+    [ActivatorUtilitiesConstructor]
+    public SourceScopedFileAccessPolicy(ISourceCatalog catalog) : this(catalog, null) { }
+
+    internal SourceScopedFileAccessPolicy(ISourceCatalog catalog, IFileSystemLinkProbe? linkProbe)
+    {
+        _catalog = catalog;
+        _linkProbe = linkProbe;
+    }
 
     public async Task<string> ResolveAsync(string filePath, string? sourceName, CancellationToken ct = default)
     {
@@ -155,17 +164,39 @@ public sealed class SourceScopedFileAccessPolicy : IFileAccessPolicy
 
             if (!FileBrowserPath.IsWithin(candidate, root))
                 throw new FileAccessDeniedException("文件路径超出该数据源允许的沙箱范围");
+
+            var linkCheck = SafePathGuard.ValidatePathWithinRoot(
+                source.Path,
+                candidate,
+                SymlinkGuardMode.ResolveAndContain,
+                _linkProbe,
+                allowMissingLeafOrSegments: true);
+            if (!linkCheck.IsAllowed)
+                throw new FileAccessDeniedException("文件路径超出该数据源允许的沙箱范围或包含越界符号链接");
+
             return candidate;
         }
 
         var normalized = FileBrowserPath.Normalize(filePath);
         var owner = sources
             .Where(s => s.Enabled)
-            .FirstOrDefault(s => FileBrowserPath.IsWithin(normalized, FileBrowserPath.Normalize(s.Path)));
+            .Where(s => FileBrowserPath.IsWithin(normalized, FileBrowserPath.Normalize(s.Path)))
+            .OrderByDescending(s => FileBrowserPath.Normalize(s.Path).Length)
+            .FirstOrDefault();
 
         if (owner == null)
             throw new FileAccessDeniedException(
                 $"路径不在任何已注册数据源内: {normalized}。请先调用 list_sources 选择合法源，或传 sourceName 指定源。");
+
+        var resolvedCheck = SafePathGuard.ValidatePathWithinRoot(
+            owner.Path,
+            normalized,
+            SymlinkGuardMode.ResolveAndContain,
+            _linkProbe,
+            allowMissingLeafOrSegments: true);
+        if (!resolvedCheck.IsAllowed)
+            throw new FileAccessDeniedException(
+                $"路径包含越出已注册数据源沙箱范围的符号链接: {normalized}");
 
         return normalized;
     }

@@ -711,7 +711,8 @@ public class OcrController : ControllerBase
                 filePath,
                 ocrOptions.AllowedExternalImageRoots,
                 allowPdf,
-                ct);
+                ct,
+                logger: _logger);
         }
 
         return Array.Empty<byte>();

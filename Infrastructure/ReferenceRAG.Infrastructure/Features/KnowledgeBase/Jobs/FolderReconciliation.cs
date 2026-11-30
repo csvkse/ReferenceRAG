@@ -3,6 +3,7 @@ using System.Text.Json;
 using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using ReferenceRAG.Core.Features.Security;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 
@@ -216,10 +217,11 @@ internal sealed record FolderReconciliationPlan(
 
     private static bool IsAbsent(string root, string key) => VerifyDiskPath(root, key, expectedRevision: null);
 
-    private static bool VerifyDiskPath(string root, string key, string? expectedRevision)
+    internal static bool VerifyDiskPath(string root, string key, string? expectedRevision, IFileSystemLinkProbe? linkProbe = null)
     {
         // Walk from the verified root. A missing entry proves absence, but a
         // permission failure, symlink or non-directory ancestor does not.
+        var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
         var path = root;
         var entries = key.Split('/');
         for (var i = 0; i < entries.Length; i++)
@@ -227,13 +229,14 @@ internal sealed record FolderReconciliationPlan(
             try
             {
                 path = Path.Combine(path, entries[i]);
-                var attributes = File.GetAttributes(path);
-                if ((attributes & FileAttributes.ReparsePoint) != 0 ||
-                    ((attributes & FileAttributes.Directory) == 0 && i != entries.Length - 1))
+                var entry = probe.Inspect(path);
+                if (!entry.IsAccessible)
+                    return false;
+                if (!entry.ExistsOnDisk)
+                    return expectedRevision == null;
+                if (entry.IsLink || (!entry.IsDirectory && i != entries.Length - 1))
                     return false;
             }
-            catch (FileNotFoundException) { return expectedRevision == null; }
-            catch (DirectoryNotFoundException) { return expectedRevision == null; }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
         }
 

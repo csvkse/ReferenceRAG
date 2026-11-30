@@ -9,6 +9,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -316,20 +317,31 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
             sw.ElapsedMilliseconds, false, [], error);
     }
 
-    private static string? ResolveExactFile(string root, string relativePath)
+    internal static string? ResolveExactFile(string root, string relativePath, IFileSystemLinkProbe? linkProbe = null)
     {
         try
         {
             var segments = relativePath.Split(['/', '\\']);
             if (segments.Any(segment => string.IsNullOrWhiteSpace(segment) || segment is "." or ".." || segment.Contains(':')))
                 return null;
-            var current = Path.GetFullPath(root);
+            var fullRoot = Path.GetFullPath(root);
+            var current = fullRoot;
             foreach (var segment in segments)
             {
                 current = Path.Combine(current, segment);
-                if (File.GetAttributes(current).HasFlag(FileAttributes.ReparsePoint)) return null;
             }
-            return File.Exists(current) ? current : null;
+
+            var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
+            var check = SafePathGuard.ValidatePathWithinRoot(
+                fullRoot,
+                current,
+                SymlinkGuardMode.RejectAnyLink,
+                probe,
+                allowMissingLeafOrSegments: false);
+            if (!check.IsAllowed) return null;
+
+            var leaf = probe.Inspect(current);
+            return leaf.IsAccessible && leaf.ExistsOnDisk && !leaf.IsDirectory && !leaf.IsLink ? current : null;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
@@ -443,6 +455,10 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
                 {
                     var dirName = Path.GetFileName(dir);
                     if (string.IsNullOrEmpty(dirName) || dirName.StartsWith('.') || IgnoredDirectoryNames.Contains(dirName))
+                    {
+                        continue;
+                    }
+                    if (SafePathGuard.IsLinkOrInaccessible(dir, out _))
                     {
                         continue;
                     }

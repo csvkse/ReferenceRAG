@@ -374,13 +374,15 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
         int maxOutputTokens = Math.Clamp(requestedMax, 256, Math.Min(8192, maxSafeBudget));
 
         var caps = GetCapabilities();
+        bool enableThinking = ChatToolCallingHelper.ShouldEnableThinking(options);
         var prompt = ChatToolCallingHelper.BuildChatMlPrompt(
             messageList,
             options?.Tools,
             _contextSize,
             maxOutputTokens,
             _modelName,
-            supportsVision: caps.SupportsVision && (imageBytesList.Count > 0 || _mtmdWeights != null));
+            supportsVision: caps.SupportsVision && (imageBytesList.Count > 0 || _mtmdWeights != null),
+            enableThinking: enableThinking);
 
         float effectiveTemp = options?.Temperature ?? _temperature;
         float effectiveTopP = options?.TopP ?? _topP;
@@ -479,7 +481,7 @@ public sealed class LocalLlamaChatClient : IChatClient, IChatModelCapabilityProv
             RepetitionCircuitBreaker? circuitBreaker = effectiveEnableCircuitBreaker ? new RepetitionCircuitBreaker() : null;
             if (tokenStream != null && overflowErrorMessage == null)
             {
-                if (prompt.EndsWith("<think>\n", StringComparison.OrdinalIgnoreCase))
+                if (prompt.EndsWith("<|im_start|>assistant\n<think>\n", StringComparison.OrdinalIgnoreCase))
                 {
                     yield return new ChatResponseUpdate
                     {

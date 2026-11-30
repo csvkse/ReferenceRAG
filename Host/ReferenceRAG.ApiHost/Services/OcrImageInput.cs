@@ -1,5 +1,7 @@
+using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Features.DocumentExtraction.Guards;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Service.McpTools;
@@ -48,7 +50,9 @@ internal static class OcrImageInput
         string path,
         IReadOnlyList<string>? extraAllowedRoots,
         bool allowPdf,
-        CancellationToken ct)
+        CancellationToken ct,
+        IFileSystemLinkProbe? linkProbe = null,
+        ILogger? logger = null)
     {
         const string denied = "图像路径不在当前调用者可访问的数据源或授权目录内。";
         if (!Path.IsPathFullyQualified(path)) throw new FileAccessDeniedException(denied);
@@ -66,6 +70,7 @@ internal static class OcrImageInput
                 (allowedSources != null && !allowedSources.Contains(owner.AuthorizationName ?? owner.Name, StringComparer.OrdinalIgnoreCase)) ||
                 (allowedKbs != null && (owner.KnowledgeBaseId == null || !allowedKbs.Contains(owner.KnowledgeBaseId, StringComparer.OrdinalIgnoreCase))))
             {
+                logger?.LogWarning("[OcrImageInput] 数据源或知识库作用域拒绝访问: Path={Path}, Owner={Owner}", absolute, owner.Name);
                 throw new FileAccessDeniedException(denied);
             }
             matchedRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(owner.Path));
@@ -75,7 +80,10 @@ internal static class OcrImageInput
             // 仅当显式配置了外部图片白名单目录且当前密钥未做自定义数据源隔离限制时，才允许访问外部白名单目录
             bool isScopeUnrestricted = key == null || string.Equals(key.SourceScopeMode, "all", StringComparison.OrdinalIgnoreCase);
             if (!isScopeUnrestricted)
+            {
+                logger?.LogWarning("[OcrImageInput] 非全量范围 API Key 禁止读取外部图片白名单目录: Path={Path}", absolute);
                 throw new FileAccessDeniedException(denied);
+            }
 
             matchedRoot = extraAllowedRoots
                 .Where(r => !string.IsNullOrWhiteSpace(r) && Path.IsPathFullyQualified(r) && IsInside(r, absolute))
@@ -85,21 +93,32 @@ internal static class OcrImageInput
         }
 
         if (matchedRoot == null)
-            throw new FileAccessDeniedException(denied);
-
-        var current = absolute;
-        while (true)
         {
-            if (File.Exists(current) || Directory.Exists(current))
-            {
-                if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0)
-                    throw new FileAccessDeniedException(denied);
-            }
-            if (string.Equals(current, matchedRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal)) break;
-            current = Path.GetDirectoryName(current) ?? throw new FileAccessDeniedException(denied);
+            logger?.LogWarning("[OcrImageInput] 路径不在任何已注册数据源或授权白名单目录内: Path={Path}", absolute);
+            throw new FileAccessDeniedException(denied);
         }
 
-        await using var stream = File.OpenRead(absolute);
+        var pathCheck = SafePathGuard.ValidatePathWithinRoot(
+            matchedRoot,
+            absolute,
+            SymlinkGuardMode.ResolveAndContain,
+            linkProbe,
+            allowMissingLeafOrSegments: true);
+
+        if (!pathCheck.IsAllowed)
+        {
+            logger?.LogWarning(
+                "[OcrImageInput] 安全路径守卫拒绝访问: Path={Path}, Kind={Kind}, Reason={Reason}",
+                absolute, pathCheck.DenialKind, pathCheck.DiagnosticReason);
+            throw new FileAccessDeniedException(denied);
+        }
+
+        var physicalPath = pathCheck.ResolvedPhysicalPath ?? absolute;
+        if (!File.Exists(physicalPath))
+            throw new FileNotFoundException("图像文件不存在。", physicalPath);
+
+        using var safeHandle = File.OpenHandle(physicalPath, FileMode.Open, FileAccess.Read, FileShare.Read);
+        await using var stream = new FileStream(safeHandle, FileAccess.Read);
         return await ReadStreamAsync(stream, allowPdf, ct);
     }
 

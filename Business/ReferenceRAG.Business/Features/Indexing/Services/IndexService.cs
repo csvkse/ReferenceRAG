@@ -7,6 +7,7 @@ using ReferenceRAG.Business.Features.Indexing.Contracts;
 using ReferenceRAG.Business.Features.Indexing.StateMachine;
 using ReferenceRAG.Business.Features.Indexing.Strategies;
 using ReferenceRAG.Business.Features.Indexing.Services;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -342,20 +343,16 @@ public class IndexService : IHostedService
         return enabled.Count > 0 && enabled.SetEquals(requested);
     }
 
-    internal static bool IsLexicalFileAllowed(string path, SourceFolder source)
+    internal static bool IsLexicalFileAllowed(string path, SourceFolder source, IFileSystemLinkProbe? linkProbe = null)
     {
         if (!IsLexicalPathAllowed(path, source)) return false;
-        var root = Path.GetFullPath(source.Path);
-        var relative = Path.GetRelativePath(root, path);
-        var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        var current = root;
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0) return false;
-        foreach (var part in parts)
-        {
-            current = Path.Combine(current, part);
-            if ((File.GetAttributes(current) & FileAttributes.ReparsePoint) != 0) return false;
-        }
-        return true;
+        var check = SafePathGuard.ValidatePathWithinRoot(
+            source.Path,
+            path,
+            SymlinkGuardMode.RejectAnyLink,
+            linkProbe,
+            allowMissingLeafOrSegments: false);
+        return check.IsAllowed;
     }
 
     internal static bool IsLexicalPathAllowed(string path, SourceFolder source)
@@ -372,11 +369,14 @@ public class IndexService : IHostedService
         return true;
     }
 
-    internal static IEnumerable<string> EnumerateLexicalFiles(SourceFolder source, CancellationToken ct)
+    internal static IEnumerable<string> EnumerateLexicalFiles(SourceFolder source, CancellationToken ct, IFileSystemLinkProbe? linkProbe = null)
     {
+        var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
         var root = Path.GetFullPath(source.Path);
-        if (!Directory.Exists(root)) throw new DirectoryNotFoundException($"索引源不可访问: {root}");
-        if ((File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+        var rootEntry = probe.Inspect(root);
+        if (!rootEntry.ExistsOnDisk || !rootEntry.IsDirectory)
+            throw new DirectoryNotFoundException($"索引源不可访问: {root}");
+        if (!rootEntry.IsAccessible || rootEntry.IsLink)
             throw new IOException($"索引源不能是重解析点: {root}");
         var pending = new Stack<string>();
         pending.Push(root);
@@ -385,10 +385,10 @@ public class IndexService : IHostedService
             foreach (var entry in Directory.EnumerateFileSystemEntries(directory))
             {
                 ct.ThrowIfCancellationRequested();
-                var attributes = File.GetAttributes(entry);
-                if ((attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var probeEntry = probe.Inspect(entry);
+                if (!probeEntry.IsAccessible || !probeEntry.ExistsOnDisk || probeEntry.IsLink) continue;
                 var name = Path.GetFileName(entry);
-                if ((attributes & FileAttributes.Directory) != 0)
+                if (probeEntry.IsDirectory)
                 {
                     if (!(source.ExcludeDirs?.Contains(name, StringComparer.OrdinalIgnoreCase) ?? false)) pending.Push(entry);
                     continue;

@@ -224,6 +224,12 @@ public sealed class OcrVlmOptions
 
     [JsonPropertyName("maxTokens")]
     public int? MaxTokens { get; set; }
+
+    /// <summary>
+    /// 推理型视觉模型（如 Qwen3 / Qwen3.5 / DeepSeek-R1）是否开启思维链；默认 false（关闭思考直接输出转录文本）
+    /// </summary>
+    [JsonPropertyName("enableThinking")]
+    public bool? EnableThinking { get; set; }
 }
 
 public sealed class OcrOutputOptions
@@ -413,6 +419,9 @@ public sealed record OcrEffectiveOptions
 
     [JsonPropertyName("maxTokens")]
     public int MaxTokens { get; init; } = 2048;
+
+    [JsonPropertyName("enableThinking")]
+    public bool? EnableThinking { get; init; }
 
     [JsonPropertyName("outputFormat")]
     public string OutputFormat { get; init; } = "plain_text";

@@ -11,6 +11,7 @@ using ReferenceRAG.Core.Features.Configuration.Options;
 using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 using ReferenceRAG.Core.Features.Ocr.Domain;
 using ReferenceRAG.Core.Features.Ocr.StateMachine;
+using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Core.Features.Ocr.Services;
 
@@ -257,6 +258,18 @@ public sealed class OcrService : IOcrService
         }
 
         fsm.TransitionTo(OcrExecutionPhase.PostProcessing);
+        if (usedAdapter.Capabilities.SupportsPrompt ||
+            ReasoningOutputSanitizer.ContainsReasoningMarker(finalOutput.Text) ||
+            (finalOutput.Lines != null && finalOutput.Lines.Any(l => ReasoningOutputSanitizer.ContainsReasoningMarker(l.Text))))
+        {
+            var rawBeforeSanitize = finalOutput.Text;
+            finalOutput = ReasoningOutputSanitizer.SanitizeOcrOutput(finalOutput);
+            if (!string.IsNullOrWhiteSpace(rawBeforeSanitize) && string.IsNullOrWhiteSpace(finalOutput.Text))
+            {
+                _logger?.LogWarning("[OcrService] 引擎 {Engine} 原始输出仅含未闭合/纯思维链内容，已安全清洗为空。", usedAdapter.EngineId);
+            }
+        }
+
         var filteredLines = FilterLines(finalOutput, effective);
         var (formattedText, orderedLines) = _formatter.Format(filteredLines, finalOutput.Text, effective);
         float avgConf = orderedLines.Count > 0 ? orderedLines.Average(l => l.Confidence) : finalOutput.Confidence;

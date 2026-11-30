@@ -3,8 +3,10 @@ using System.IO.Compression;
 using System.Text;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.ApiHost.Services;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -21,15 +23,27 @@ public sealed class FileSystemController : ControllerBase
     private readonly ILogger<FileSystemController> _logger;
     private readonly IFileReaderService _fileReaderService;
     private readonly IFileSearchEngine? _fileSearchEngine;
+    private readonly IFileSystemLinkProbe _linkProbe;
 
+    [ActivatorUtilitiesConstructor]
     public FileSystemController(
         ILogger<FileSystemController> logger,
         IFileReaderService? fileReaderService = null,
         IFileSearchEngine? fileSearchEngine = null)
+        : this(logger, fileReaderService, fileSearchEngine, null)
+    {
+    }
+
+    internal FileSystemController(
+        ILogger<FileSystemController> logger,
+        IFileReaderService? fileReaderService,
+        IFileSearchEngine? fileSearchEngine,
+        IFileSystemLinkProbe? linkProbe)
     {
         _logger = logger;
         _fileReaderService = fileReaderService ?? new FileReaderService();
         _fileSearchEngine = fileSearchEngine;
+        _linkProbe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
     }
 
     [HttpGet("browse")]
@@ -248,15 +262,8 @@ public sealed class FileSystemController : ControllerBase
         try { normalized = FileBrowserPath.Normalize(path); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-        if (!string.IsNullOrWhiteSpace(sourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(sourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "无权限访问超出指定知识源范围的路径" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, sourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
+            return sandboxErr!;
 
         if (!System.IO.File.Exists(normalized))
             return NotFound(new { error = $"文件不存在: {normalized}" });
@@ -318,15 +325,8 @@ public sealed class FileSystemController : ControllerBase
         try { normalized = FileBrowserPath.Normalize(path); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-        if (!string.IsNullOrWhiteSpace(sourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(sourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "无权限访问超出指定知识源范围的路径" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, sourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
+            return sandboxErr!;
 
         if (!System.IO.File.Exists(normalized))
             return NotFound(new { error = $"文件不存在: {normalized}" });
@@ -354,15 +354,8 @@ public sealed class FileSystemController : ControllerBase
         try { normalized = FileBrowserPath.Normalize(path); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-        if (!string.IsNullOrWhiteSpace(sourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(sourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "无权限访问超出指定知识源范围的路径" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, sourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
+            return sandboxErr!;
 
         if (!System.IO.File.Exists(normalized))
             return NotFound(new { error = $"文件不存在: {normalized}" });
@@ -478,15 +471,8 @@ public sealed class FileSystemController : ControllerBase
         try { normalized = FileBrowserPath.Normalize(request.Path); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-        if (!string.IsNullOrWhiteSpace(request.SourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(request.SourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "无权限在指定知识源范围之外写入文件" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, request.SourcePath, "无权限在指定知识源范围之外写入文件", out var sandboxErr))
+            return sandboxErr!;
 
         var contentBytes = Encoding.UTF8.GetByteCount(request.Content ?? string.Empty);
         if (contentBytes > MaxTextBytes)
@@ -529,12 +515,8 @@ public sealed class FileSystemController : ControllerBase
 
         if (!string.IsNullOrWhiteSpace(request.SandBoxRoot))
         {
-            string normRoot;
-            try { normRoot = FileBrowserPath.Normalize(request.SandBoxRoot); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(from, normRoot))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "源路径越出授权的知识源沙箱范围" });
+            if (!TryAuthorizeSandboxPath(from, request.SandBoxRoot, "源路径越出授权的知识源沙箱范围", out var fromErr))
+                return fromErr!;
 
             if (!string.IsNullOrWhiteSpace(request.TargetPath))
             {
@@ -542,8 +524,8 @@ public sealed class FileSystemController : ControllerBase
                 try { normTarget = FileBrowserPath.Normalize(request.TargetPath); }
                 catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-                if (!FileBrowserPath.IsWithin(normTarget, normRoot))
-                    return StatusCode(StatusCodes.Status403Forbidden, new { error = "目标路径越出授权的知识源沙箱范围" });
+                if (!TryAuthorizeSandboxPath(normTarget, request.SandBoxRoot, "目标路径越出授权的知识源沙箱范围", out var targetErr))
+                    return targetErr!;
             }
         }
 
@@ -621,7 +603,7 @@ public sealed class FileSystemController : ControllerBase
                     {
                         if (Directory.Exists(dest))
                             return Conflict(new { error = "目标位置已存在同名目录" });
-                        CopyDirectoryRecursively(from, dest);
+                        CopyDirectoryRecursively(from, dest, _linkProbe);
                         _logger.LogInformation("目录复制成功: {From} -> {Dest}", from, dest);
                         return Ok(new FileActionResponse(true, "copy", from, dest, "目录复制成功"));
                     }
@@ -653,15 +635,8 @@ public sealed class FileSystemController : ControllerBase
         try { normalized = FileBrowserPath.Normalize(path); }
         catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
 
-        if (!string.IsNullOrWhiteSpace(sourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(sourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "上传目标越出授权的知识源沙箱范围" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, sourcePath, "上传目标越出授权的知识源沙箱范围", out var sandboxErr))
+            return sandboxErr!;
 
         if (!Directory.Exists(normalized))
             return BadRequest(new { error = $"目标目录不存在: {normalized}" });
@@ -708,15 +683,8 @@ public sealed class FileSystemController : ControllerBase
         if (FileBrowserPath.IsRoot(normalized))
             return BadRequest(new { error = "不能下载系统根目录" });
 
-        if (!string.IsNullOrWhiteSpace(sourcePath))
-        {
-            string normSource;
-            try { normSource = FileBrowserPath.Normalize(sourcePath); }
-            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
-
-            if (!FileBrowserPath.IsWithin(normalized, normSource))
-                return StatusCode(StatusCodes.Status403Forbidden, new { error = "下载目标越出授权的知识源沙箱范围" });
-        }
+        if (!TryAuthorizeSandboxPath(normalized, sourcePath, "下载目标越出授权的知识源沙箱范围", out var sandboxErr))
+            return sandboxErr!;
 
         if (System.IO.File.Exists(normalized))
         {
@@ -733,7 +701,7 @@ public sealed class FileSystemController : ControllerBase
             var tempZipPath = Path.Combine(Path.GetTempPath(), $"rrag_dl_{Guid.NewGuid():N}.zip");
             try
             {
-                BuildDirectoryZip(normalized, tempZipPath);
+                BuildDirectoryZip(normalized, tempZipPath, _linkProbe);
             }
             catch (Exception ex)
             {
@@ -748,45 +716,94 @@ public sealed class FileSystemController : ControllerBase
         return NotFound(new { error = $"路径不存在: {normalized}" });
     }
 
-    private static void CopyDirectoryRecursively(string sourceDir, string destinationDir)
+    private bool TryAuthorizeSandboxPath(
+        string normalizedPath,
+        string? rawSandboxRoot,
+        string denialMessage,
+        out IActionResult? errorResult)
     {
+        errorResult = null;
+        if (string.IsNullOrWhiteSpace(rawSandboxRoot))
+            return true;
+
+        string normSource;
+        try { normSource = FileBrowserPath.Normalize(rawSandboxRoot); }
+        catch (ArgumentException ex)
+        {
+            errorResult = BadRequest(new { error = ex.Message });
+            return false;
+        }
+
+        if (!FileBrowserPath.IsWithin(normalizedPath, normSource))
+        {
+            errorResult = StatusCode(StatusCodes.Status403Forbidden, new { error = denialMessage });
+            return false;
+        }
+
+        var check = SafePathGuard.ValidatePathWithinRoot(
+            normSource,
+            normalizedPath,
+            SymlinkGuardMode.ResolveAndContain,
+            _linkProbe,
+            allowMissingLeafOrSegments: true);
+        if (!check.IsAllowed)
+        {
+            _logger.LogWarning(
+                "[FileSystemController] 沙箱链接校验拒绝访问: Path={Path}, Kind={Kind}, Reason={Reason}",
+                normalizedPath, check.DenialKind, check.DiagnosticReason);
+            errorResult = StatusCode(StatusCodes.Status403Forbidden, new { error = denialMessage });
+            return false;
+        }
+
+        return true;
+    }
+
+    private static void CopyDirectoryRecursively(string sourceDir, string destinationDir, IFileSystemLinkProbe? linkProbe = null)
+    {
+        var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
         var dir = new DirectoryInfo(sourceDir);
         if (!dir.Exists)
             throw new DirectoryNotFoundException($"源目录未找到: {dir.FullName}");
 
+        if (SafePathGuard.IsLinkOrInaccessible(dir.FullName, out _, probe)) return;
         Directory.CreateDirectory(destinationDir);
 
         foreach (var file in dir.GetFiles())
         {
+            if (SafePathGuard.IsLinkOrInaccessible(file.FullName, out _, probe)) continue;
             var targetFilePath = Path.Combine(destinationDir, file.Name);
             file.CopyTo(targetFilePath, false);
         }
 
         foreach (var subDir in dir.GetDirectories())
         {
+            if (SafePathGuard.IsLinkOrInaccessible(subDir.FullName, out _, probe)) continue;
             var nextTargetSubDir = Path.Combine(destinationDir, subDir.Name);
-            CopyDirectoryRecursively(subDir.FullName, nextTargetSubDir);
+            CopyDirectoryRecursively(subDir.FullName, nextTargetSubDir, probe);
         }
     }
 
-    private static void BuildDirectoryZip(string rootPath, string zipFilePath)
+    internal static void BuildDirectoryZip(string rootPath, string zipFilePath, IFileSystemLinkProbe? linkProbe = null)
     {
         const int maxFiles = 20000;
         const long maxTotalBytes = 2L * 1024 * 1024 * 1024; // 2GB
 
         int fileCount = 0;
         long totalBytes = 0;
+        var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
 
         using var archive = ZipFile.Open(zipFilePath, ZipArchiveMode.Create, Encoding.UTF8);
         var rootDir = new DirectoryInfo(rootPath);
 
         void AddDirectory(DirectoryInfo currentDir, string relativePath)
         {
-            if ((currentDir.Attributes & FileAttributes.ReparsePoint) != 0) return;
+            var dirEntry = probe.Inspect(currentDir.FullName);
+            if (!dirEntry.IsAccessible || !dirEntry.ExistsOnDisk || !dirEntry.IsDirectory || dirEntry.IsLink) return;
 
             foreach (var subDir in currentDir.EnumerateDirectories())
             {
-                if ((subDir.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var subEntry = probe.Inspect(subDir.FullName);
+                if (!subEntry.IsAccessible || !subEntry.ExistsOnDisk || !subEntry.IsDirectory || subEntry.IsLink) continue;
                 var nextRel = string.IsNullOrEmpty(relativePath) ? subDir.Name : $"{relativePath}/{subDir.Name}";
                 archive.CreateEntry($"{nextRel}/");
                 AddDirectory(subDir, nextRel);
@@ -794,7 +811,8 @@ public sealed class FileSystemController : ControllerBase
 
             foreach (var file in currentDir.EnumerateFiles())
             {
-                if ((file.Attributes & FileAttributes.ReparsePoint) != 0) continue;
+                var fileEntry = probe.Inspect(file.FullName);
+                if (!fileEntry.IsAccessible || !fileEntry.ExistsOnDisk || fileEntry.IsLink) continue;
                 if (++fileCount > maxFiles)
                     throw new InvalidOperationException($"文件夹内文件数量过多（超过 {maxFiles} 个），建议使用命令行打包");
 

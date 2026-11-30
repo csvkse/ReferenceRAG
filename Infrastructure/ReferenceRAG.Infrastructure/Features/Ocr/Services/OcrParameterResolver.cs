@@ -273,6 +273,7 @@ public sealed class OcrParameterResolver
             JsonSchema = !string.IsNullOrWhiteSpace(vlm?.JsonSchema) ? vlm.JsonSchema.Trim() : current.JsonSchema,
             Temperature = vlm?.Temperature ?? current.Temperature,
             MaxTokens = vlm?.MaxTokens ?? current.MaxTokens,
+            EnableThinking = vlm?.EnableThinking ?? current.EnableThinking,
 
             OutputFormat = format,
             LayoutMode = !string.IsNullOrWhiteSpace(outp?.LayoutMode) ? outp.LayoutMode.Trim().ToLowerInvariant() : current.LayoutMode,

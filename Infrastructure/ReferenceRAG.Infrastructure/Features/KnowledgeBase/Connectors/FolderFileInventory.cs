@@ -1,5 +1,6 @@
 using System.IO.Enumeration;
 using System.Security;
+using ReferenceRAG.Core.Features.Security;
 using ReferenceRAG.Core.Services;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
@@ -55,7 +56,16 @@ public static class FolderFileInventory
         string? filePattern,
         Func<string, IEnumerable<string>> enumerateEntries,
         CancellationToken ct = default)
+        => Capture(rootPath, filePattern, enumerateEntries, linkProbe: null, ct);
+
+    internal static FolderFileSnapshot Capture(
+        string rootPath,
+        string? filePattern,
+        Func<string, IEnumerable<string>> enumerateEntries,
+        IFileSystemLinkProbe? linkProbe,
+        CancellationToken ct = default)
     {
+        var probe = linkProbe ?? NativeFileSystemLinkProbe.Instance;
         ct.ThrowIfCancellationRequested();
         var fullRoot = rootPath;
         FilePattern[] patterns;
@@ -63,7 +73,7 @@ public static class FolderFileInventory
         {
             fullRoot = NormalizeRoot(rootPath);
             patterns = SplitPatterns(filePattern).Select(pattern => ParsePattern(fullRoot, pattern)).ToArray();
-            EnsureRootIsRegular(fullRoot);
+            EnsureRootIsRegular(fullRoot, probe);
         }
         catch (Exception ex) when (IsFilesystemError(ex))
         {
@@ -81,7 +91,7 @@ public static class FolderFileInventory
             ct.ThrowIfCancellationRequested();
             try
             {
-                EnsureRegularDirectory(directory);
+                EnsureRegularDirectory(directory, probe);
                 // The enumerator can fail on MoveNext after it has already returned entries.
                 foreach (var path in enumerateEntries(directory))
                 {
@@ -91,10 +101,12 @@ public static class FolderFileInventory
                         if (!string.Equals(Path.GetDirectoryName(path), directory, PathComparison))
                             throw new IOException("枚举项不在当前目录内。");
 
-                        var attributes = File.GetAttributes(path);
-                        if ((attributes & FileAttributes.ReparsePoint) != 0)
+                        var entry = probe.Inspect(path);
+                        if (!entry.IsAccessible)
+                            throw new IOException(entry.DenialReason ?? $"文件系统条目不可访问: {path}");
+                        if (!entry.ExistsOnDisk || entry.IsLink)
                             continue;
-                        if ((attributes & FileAttributes.Directory) != 0)
+                        if (entry.IsDirectory)
                         {
                             pending.Push(path);
                             continue;
@@ -129,21 +141,18 @@ public static class FolderFileInventory
         return new(fullRoot, files, allFiles, errors);
     }
 
-    internal static void EnsureRootIsRegular(string fullRoot)
+    internal static void EnsureRootIsRegular(string fullRoot, IFileSystemLinkProbe? linkProbe = null)
     {
         // Check from the filesystem root down so we never inspect a descendant through an alias.
-        var ancestors = new Stack<string>();
-        for (string? directory = fullRoot; directory != null; directory = Path.GetDirectoryName(directory))
-            ancestors.Push(directory);
-
-        while (ancestors.TryPop(out var directory))
-            EnsureRegularDirectory(directory);
+        var check = SafePathGuard.ValidateAncestorChainIsRegularDirectory(fullRoot, linkProbe);
+        if (!check.IsAllowed)
+            throw new IOException(check.DiagnosticReason ?? $"不是可访问的真实目录，或属于符号链接或重分析点: {fullRoot}");
     }
 
-    private static void EnsureRegularDirectory(string directory)
+    private static void EnsureRegularDirectory(string directory, IFileSystemLinkProbe probe)
     {
-        var attributes = File.GetAttributes(directory);
-        if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != FileAttributes.Directory)
+        var entry = probe.Inspect(directory);
+        if (!entry.IsAccessible || !entry.ExistsOnDisk || !entry.IsDirectory || entry.IsLink)
             throw new IOException($"不是可访问的真实目录，或属于符号链接或重分析点: {directory}");
     }
 

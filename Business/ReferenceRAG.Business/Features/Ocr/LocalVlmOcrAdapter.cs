@@ -3,11 +3,13 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Business.Features.Chat.Services;
 using ReferenceRAG.Core.Features.DocumentExtraction.Engines;
 using ReferenceRAG.Core.Features.DocumentExtraction.Guards;
 using ReferenceRAG.Core.Features.Ocr.Domain;
+using ReferenceRAG.Core.Services;
 using ReferenceRAG.Service.Services;
 
 namespace ReferenceRAG.Business.Features.Ocr;
@@ -18,12 +20,23 @@ namespace ReferenceRAG.Business.Features.Ocr;
 /// </summary>
 public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
 {
-    private readonly MafChatService _chatService;
+    private readonly Func<(bool IsLocalChat, IChatClient? Client, ChatModelCapabilities Capabilities)> _clientAccessor;
     private readonly ILogger<LocalVlmOcrAdapter>? _logger;
 
+    [ActivatorUtilitiesConstructor]
     public LocalVlmOcrAdapter(MafChatService chatService, ILogger<LocalVlmOcrAdapter>? logger = null)
+        : this(
+            () => (chatService.IsConfigured && chatService.IsLocalChat, chatService.Client, chatService.GetCapabilities()),
+            logger)
     {
-        _chatService = chatService ?? throw new ArgumentNullException(nameof(chatService));
+        ArgumentNullException.ThrowIfNull(chatService);
+    }
+
+    internal LocalVlmOcrAdapter(
+        Func<(bool IsLocalChat, IChatClient? Client, ChatModelCapabilities Capabilities)> clientAccessor,
+        ILogger<LocalVlmOcrAdapter>? logger = null)
+    {
+        _clientAccessor = clientAccessor ?? throw new ArgumentNullException(nameof(clientAccessor));
         _logger = logger;
     }
 
@@ -33,7 +46,7 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
     {
         get
         {
-            var caps = _chatService.GetCapabilities();
+            var (_, _, caps) = _clientAccessor();
             return $"本地视觉模型 ({caps.ModelName})";
         }
     }
@@ -51,9 +64,8 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
     {
         get
         {
-            if (!_chatService.IsConfigured || !_chatService.IsLocalChat) return false;
-            var caps = _chatService.GetCapabilities();
-            return caps.SupportsVision;
+            var (isLocal, _, caps) = _clientAccessor();
+            return isLocal && caps.SupportsVision;
         }
     }
 
@@ -64,9 +76,8 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
     {
         ct.ThrowIfCancellationRequested();
 
-        var client = _chatService.Client;
-        var caps = _chatService.GetCapabilities();
-        if (client == null || !_chatService.IsLocalChat || !caps.SupportsVision)
+        var (isLocal, client, caps) = _clientAccessor();
+        if (client == null || !isLocal || !caps.SupportsVision)
         {
             return new OcrEngineOutput(
                 string.Empty,
@@ -90,15 +101,36 @@ public sealed class LocalVlmOcrAdapter : IOcrEngineAdapter
             var chatOptions = new ChatOptions
             {
                 Temperature = Math.Clamp(options.Temperature, 0f, 2f),
-                MaxOutputTokens = Math.Clamp(options.MaxTokens, 64, 8192)
+                MaxOutputTokens = Math.Clamp(options.MaxTokens, 64, 8192),
+                AdditionalProperties = new AdditionalPropertiesDictionary
+                {
+                    ["EnableThinking"] = options.EnableThinking ?? false
+                }
             };
 
             var response = await client.GetResponseAsync([userMessage], chatOptions, ct);
-            var text = response.Text?.Trim() ?? string.Empty;
+            var rawVisibleParts = response.Messages
+                .SelectMany(m => m.Contents)
+                .OfType<TextContent>()
+                .Select(c => c.Text);
+            var rawText = string.Concat(rawVisibleParts);
+            if (string.IsNullOrEmpty(rawText))
+            {
+                rawText = response.Text ?? string.Empty;
+            }
+
+            var text = ReasoningOutputSanitizer.StripReasoningBlocks(rawText);
+            if (!string.IsNullOrWhiteSpace(rawText) && string.IsNullOrWhiteSpace(text))
+            {
+                _logger?.LogWarning("[LocalVlmOcrAdapter] 本地 VLM 输出仅包含思维链内容，清洗后正文为空，模型={Model}", caps.ModelName);
+            }
+
             var lines = string.IsNullOrWhiteSpace(text)
                 ? Array.Empty<OcrLine>()
                 : text.Split(["\r\n", "\r", "\n"], StringSplitOptions.RemoveEmptyEntries)
-                    .Select(l => new OcrLine(l.Trim(), 0.94f))
+                    .Select(l => l.Trim())
+                    .Where(l => l.Length > 0)
+                    .Select(l => new OcrLine(l, 0.94f))
                     .ToArray();
 
             _logger?.LogInformation("[LocalVlmOcrAdapter] 本地 VLM OCR 完成，模型={Model}, 字符={Chars}", caps.ModelName, text.Length);

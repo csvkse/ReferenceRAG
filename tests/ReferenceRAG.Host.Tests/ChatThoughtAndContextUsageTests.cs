@@ -151,4 +151,56 @@ public class ChatThoughtAndContextUsageTests
         Assert.Contains("<|im_start|>user\n请详细分析全部剧情\n<|im_end|>", prompt);
         Assert.EndsWith("<|im_start|>assistant\n", prompt);
     }
+
+    // ── 5. G-OCR-5：Reasoning 模型非思考开关与孤立闭合思维标签隔离门禁 ──
+
+    [Fact]
+    public void BuildChatMlPrompt_EnableThinkingSwitch_ControlsReasoningTriggerCleanly()
+    {
+        var messages = new List<ChatMessage>
+        {
+            new(ChatRole.User, "提取图中编号")
+        };
+
+        // 默认对话保持开启思维链前缀
+        var chatPrompt = ChatToolCallingHelper.BuildChatMlPrompt(
+            messages, tools: null, maxContextTokens: 8192, maxOutputTokens: 1024,
+            modelName: "Qwen3.5-0.8B-Instruct-Q4", supportsVision: true);
+        Assert.EndsWith("<|im_start|>assistant\n<think>\n", chatPrompt);
+
+        // OCR / 非思考模式注入空思考闭合触发器，避免小模型空转思维链
+        var nonThinkingPrompt = ChatToolCallingHelper.BuildChatMlPrompt(
+            messages, tools: null, maxContextTokens: 8192, maxOutputTokens: 1024,
+            modelName: "Qwen3.5-0.8B-Instruct-Q4", supportsVision: true, enableThinking: false);
+        Assert.EndsWith("<|im_start|>assistant\n<think>\n\n</think>\n\n", nonThinkingPrompt);
+    }
+
+    [Fact]
+    public void StripThoughtBlocks_OrphanLeadingClosingTag_StripsLeadingReasoning()
+    {
+        var raw = "分析左上角日期 2026-11-30...\n</think>\n\n最终文本内容";
+        var stripped = ChatToolCallingHelper.StripThoughtBlocks(raw);
+
+        Assert.Equal("最终文本内容", stripped);
+        Assert.DoesNotContain("</think>", stripped);
+    }
+
+    [Fact]
+    public async System.Threading.Tasks.Task LocalLlamaChatClient_EnableThinkingFalse_SimulationMode_DoesNotEmitOpeningThinkTag()
+    {
+        var client = new LocalLlamaChatClient(
+            modelPath: "fake/path/Qwen3.5-0.8B-Instruct-Q4_K_M.gguf",
+            modelName: "Qwen3.5-0.8B-Instruct",
+            gpuLayers: 0,
+            contextSize: 8192,
+            logger: Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+        var chatOptions = new ChatOptions
+        {
+            AdditionalProperties = new AdditionalPropertiesDictionary { ["EnableThinking"] = false }
+        };
+
+        var response = await client.GetResponseAsync([new ChatMessage(ChatRole.User, "你好")], chatOptions);
+        Assert.DoesNotContain("<think>", response.Text ?? string.Empty);
+    }
 }
