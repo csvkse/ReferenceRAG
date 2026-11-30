@@ -3,7 +3,7 @@ import { useRouter, useRoute } from 'vue-router';
 import {
     useMessage, useThemeVars, NSpace, NCard, NInput, NInputNumber, NButton, NIcon, NTag, NText,
     NRadioGroup, NRadioButton, NSpin, NAlert, NEmpty, NTooltip, NBreadcrumb,
-    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch, NDrawer, NDrawerContent, NPopover
+    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch, NDrawer, NDrawerContent, NPopover, NTree
 } from 'naive-ui';
 import {
     BookOutline, FolderOutline, RefreshOutline, DocumentTextOutline,
@@ -38,6 +38,7 @@ import {
     computeTocHitHeatmap,
     shouldAutoSyncCursor
 } from '/app/services/reader/SearchNavigationEngine.js';
+import { adaptSourcesToTreeRoots, adaptBrowseEntriesToChildren } from '/app/services/reader/SourceTreeAdapter.js';
 import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
@@ -501,6 +502,94 @@ const component = /*@__PURE__*/ _defineComponent({
         watch(viewerMode, () => {
             nextTick(() => attachViewportSentinel());
         });
+
+        // 源管理聚合目录树（按需懒加载 + 物理路径去重 + 穿透查找）
+        const sourceTreeData = ref([]);
+        const sourceTreeLoading = ref(false);
+        const sourceTreeError = ref('');
+        const sourceTreeFilterQuery = ref('');
+        const sourceTreeExpandedKeys = ref([]);
+        const sourceTreeFindResults = ref([]);
+        const sourceTreeFindLoading = ref(false);
+        const sourceTreeLoadedCache = new Map();
+
+        const loadSourceTreeRoots = async (forceRefresh = false) => {
+            if (forceRefresh) {
+                sourceTreeLoadedCache.clear();
+                sourceTreeExpandedKeys.value = [];
+                sourceTreeFindResults.value = [];
+            } else if (sourceTreeData.value.length > 0) {
+                return;
+            }
+            sourceTreeLoading.value = true;
+            sourceTreeError.value = '';
+            try {
+                const res = await sourcesApi.getAll();
+                sourceTreeData.value = adaptSourcesToTreeRoots(res.data || []);
+            } catch (err) {
+                sourceTreeError.value = err.response?.data?.error || err.message || '加载数据源目录失败';
+            } finally {
+                sourceTreeLoading.value = false;
+            }
+        };
+
+        const handleSourceTreeLoad = async (node) => {
+            if (!node || !node.path || node.isLeaf) return;
+            if (sourceTreeLoadedCache.has(node.path)) {
+                node.children = sourceTreeLoadedCache.get(node.path);
+                return;
+            }
+            const res = await fileSystemApi.browse(node.path, false);
+            const children = adaptBrowseEntriesToChildren(res.data?.entries || [], node);
+            sourceTreeLoadedCache.set(node.path, children);
+            node.children = children;
+        };
+
+        const openSourceTreeFile = async (filePath, sourceRoot = '') => {
+            if (!filePath) return;
+            await loadFile(filePath, sourceRoot || '', 1);
+            if (headings.value.length > 0) {
+                sidebarTab.value = 'toc';
+            }
+            if (isMobile.value) {
+                mobileDrawerVisible.value = false;
+            }
+        };
+
+        const sourceTreeNodeProps = ({ option }) => ({
+            onClick: () => {
+                if (option.isLeaf) {
+                    openSourceTreeFile(option.path, option.sourceRoot || '');
+                } else {
+                    const keys = sourceTreeExpandedKeys.value;
+                    const idx = keys.indexOf(option.key);
+                    if (idx >= 0) {
+                        sourceTreeExpandedKeys.value = keys.filter(k => k !== option.key);
+                    } else {
+                        sourceTreeExpandedKeys.value = [...keys, option.key];
+                    }
+                }
+            }
+        });
+
+        const handleSourceTreeDeepFind = async () => {
+            const q = sourceTreeFilterQuery.value.trim();
+            if (!q) {
+                sourceTreeFindResults.value = [];
+                return;
+            }
+            sourceTreeFindLoading.value = true;
+            try {
+                const glob = q.includes('*') ? q : `*${q}*`;
+                const res = await fileSystemApi.findFiles(null, glob, 40);
+                const list = res.data?.files || res.data || [];
+                sourceTreeFindResults.value = Array.isArray(list) ? list : [];
+            } catch {
+                sourceTreeFindResults.value = [];
+            } finally {
+                sourceTreeFindLoading.value = false;
+            }
+        };
 
         // 侧边栏折叠与激活 Tab（移动端默认折叠以保证正文视口宽度）
         const { isMobile } = useBreakpoints();
@@ -1526,8 +1615,9 @@ const component = /*@__PURE__*/ _defineComponent({
                 });
                 const prevWindowStart = windowStartLine.value;
                 const prevEndLine = windowEndLine.value;
-                const isLineBased = ReaderStrategyFactory.isLineBasedMode(viewerMode.value);
-                const prevMdScrollHeight = (!isLineBased && markdownContainerRef.value) ? markdownContainerRef.value.scrollHeight : 0;
+                const isPagedMode = paginationMode.value === 'paged';
+                const isLineBased = ReaderStrategyFactory.isLineBasedMode(viewerMode.value) && !isPagedMode;
+                const prevMdScrollHeight = (!isLineBased && !isPagedMode && markdownContainerRef.value) ? markdownContainerRef.value.scrollHeight : 0;
                 const anchor = isLineBased ? viewerAdapter.captureAnchor() : null;
                 const action = resolveContinuationAction({ direction, auto });
                 const firstNewLine = chunkLines[0].line;
@@ -1613,6 +1703,9 @@ const component = /*@__PURE__*/ _defineComponent({
                             );
                             console.warn('[Reader] 锚点未能恢复，已按插入行数估算补偿');
                         }
+                    } else if (isPagedMode) {
+                        await nextTick();
+                        measurePagedLayout({ targetPage: direction === 'next' ? 0 : 'last' });
                     } else if (markdownContainerRef.value) {
                         if (direction === 'prev') {
                             const delta = markdownContainerRef.value.scrollHeight - prevMdScrollHeight;
@@ -2021,7 +2114,10 @@ const component = /*@__PURE__*/ _defineComponent({
             document.addEventListener('fullscreenchange', handleFullscreenChange);
             if (route.query?.path) {
                 loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query), route.query.heading || '');
+            } else {
+                sidebarTab.value = 'sources';
             }
+            loadSourceTreeRoots();
         });
 
         onActivated(() => {
@@ -2084,6 +2180,9 @@ const component = /*@__PURE__*/ _defineComponent({
             isMarkdownFile, viewerMode, targetLine, selectedLine, highlightQuery, isRegexHighlight, lineJumpInput,
             isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml, displayMarkdownHtml,
             headings, activeHeadingIndex, visibleTocHeadings, tocHitHeatmap, tocFilterHitsOnly, siblingFiles, sidebarTab, sidebarCollapsed, mobileDrawerVisible, breadcrumbParts,
+            sourceTreeData, sourceTreeLoading, sourceTreeError, sourceTreeFilterQuery, sourceTreeExpandedKeys,
+            sourceTreeFindResults, sourceTreeFindLoading, loadSourceTreeRoots, handleSourceTreeLoad,
+            sourceTreeNodeProps, handleSourceTreeDeepFind, openSourceTreeFile,
             formatBytes, scrollToTargetLine, handleJumpInputSubmit, handleTOCClick,
             handleSelectSibling, loadFile, handleGoBack, handleDownload,
             isStreamingWindow, windowStartLine, windowEndLine, loadingMore,
@@ -2458,6 +2557,62 @@ component.template = `
         content-style="padding: 8px; display: flex; flex-direction: column; height: 100%"
       >
         <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
+          <n-tab-pane name="sources" tab="源目录">
+            <div style="display: flex; flex-direction: column; gap: 6px; height: calc(100dvh - 240px)">
+              <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
+                <n-input
+                  v-model:value="sourceTreeFilterQuery"
+                  size="tiny"
+                  clearable
+                  placeholder="过滤文件名 (回车穿透查找)"
+                  @keydown.enter="handleSourceTreeDeepFind"
+                  @clear="sourceTreeFindResults = []"
+                />
+                <n-button size="tiny" secondary :loading="sourceTreeFindLoading" @click="handleSourceTreeDeepFind" title="穿透未展开目录查找">
+                  找文件
+                </n-button>
+                <n-button size="tiny" quaternary :loading="sourceTreeLoading" @click="loadSourceTreeRoots(true)" title="刷新源目录">
+                  ↻
+                </n-button>
+              </div>
+              <n-alert v-if="sourceTreeError" type="error" :bordered="false" style="font-size: 11px; padding: 4px 8px">
+                {{ sourceTreeError }}
+              </n-alert>
+              <div v-if="sourceTreeFindResults.length > 0" style="max-height: 150px; overflow-y: auto; border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 4px; flex-shrink: 0">
+                <div style="display: flex; justify-content: space-between; align-items: center; font-size: 11px; opacity: 0.7; padding: 0 4px 4px">
+                  <span>穿透匹配 ({{ sourceTreeFindResults.length }})</span>
+                  <n-button size="tiny" quaternary @click="sourceTreeFindResults = []">清除</n-button>
+                </div>
+                <div
+                  v-for="(fpath, fIdx) in sourceTreeFindResults"
+                  :key="fIdx"
+                  style="padding: 3px 6px; border-radius: 4px; cursor: pointer; font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"
+                  :title="fpath"
+                  @click="openSourceTreeFile(fpath)"
+                >
+                  📄 {{ fpath }}
+                </div>
+              </div>
+              <div style="flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px">
+                <n-spin :show="sourceTreeLoading" size="small">
+                  <n-empty v-if="!sourceTreeLoading && sourceTreeData.length === 0" description="暂无可用数据源" size="small" style="margin-top: 30px" />
+                  <n-tree
+                    v-else
+                    block-line
+                    selectable
+                    :data="sourceTreeData"
+                    :pattern="sourceTreeFilterQuery"
+                    :show-irrelevant-nodes="false"
+                    :selected-keys="currentPath ? [currentPath] : []"
+                    v-model:expanded-keys="sourceTreeExpandedKeys"
+                    :on-load="handleSourceTreeLoad"
+                    :node-props="sourceTreeNodeProps"
+                    style="font-size: 12px"
+                  />
+                </n-spin>
+              </div>
+            </div>
+          </n-tab-pane>
           <n-tab-pane name="toc" tab="大纲 (TOC)">
             <div v-if="findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px 6px; font-size: 11px">
               <n-tag size="tiny" type="warning" :bordered="false">
@@ -2594,6 +2749,45 @@ component.template = `
       <n-drawer v-model:show="mobileDrawerVisible" placement="right" :width="isMobile ? '85%' : 360">
         <n-drawer-content title="文档目录与检索" closable>
           <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
+            <n-tab-pane name="sources" tab="源目录">
+              <div style="display: flex; flex-direction: column; gap: 8px; height: 100%">
+                <div style="display: flex; align-items: center; gap: 4px; flex-shrink: 0">
+                  <n-input
+                    v-model:value="sourceTreeFilterQuery"
+                    size="small"
+                    clearable
+                    placeholder="过滤文件名..."
+                    @keydown.enter="handleSourceTreeDeepFind"
+                    @clear="sourceTreeFindResults = []"
+                  />
+                  <n-button size="small" secondary :loading="sourceTreeFindLoading" @click="handleSourceTreeDeepFind">找文件</n-button>
+                </div>
+                <div v-if="sourceTreeFindResults.length > 0" style="max-height: 150px; overflow-y: auto; border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 4px; flex-shrink: 0">
+                  <div
+                    v-for="(fpath, fIdx) in sourceTreeFindResults"
+                    :key="fIdx"
+                    style="padding: 4px 6px; border-radius: 4px; cursor: pointer; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis"
+                    @click="openSourceTreeFile(fpath)"
+                  >
+                    📄 {{ fpath }}
+                  </div>
+                </div>
+                <div style="flex: 1; min-height: 0; overflow-y: auto">
+                  <n-tree
+                    block-line
+                    selectable
+                    :data="sourceTreeData"
+                    :pattern="sourceTreeFilterQuery"
+                    :show-irrelevant-nodes="false"
+                    :selected-keys="currentPath ? [currentPath] : []"
+                    v-model:expanded-keys="sourceTreeExpandedKeys"
+                    :on-load="handleSourceTreeLoad"
+                    :node-props="sourceTreeNodeProps"
+                    style="font-size: 13px"
+                  />
+                </div>
+              </div>
+            </n-tab-pane>
             <n-tab-pane name="toc" tab="大纲 (TOC)">
               <div style="overflow-y: auto; height: 100%; padding-right: 4px">
                 <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" />
@@ -2813,7 +3007,7 @@ component.template = `
 
           <!-- 空状态 -->
           <div v-if="!currentPath && !loading" style="display: flex; align-items: center; justify-content: center; height: 100%">
-            <n-empty description="请从文本搜索或文件源管理选择文件阅读" />
+            <n-empty description="请从左侧「源目录」点选文档，或从文本搜索 / 源管理进入阅读" />
           </div>
 
           <!-- 仿真整屏翻页模式（CSS Multi-column 自适应排页，支持点击左右热区/键盘/流式跨块翻页） -->
