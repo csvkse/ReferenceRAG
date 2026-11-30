@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -7,8 +8,12 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
+using ReferenceRAG.Core.Features.DocumentExtraction.Extractors;
+using ReferenceRAG.Core.Features.DocumentExtraction.Strategies;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
+using ReferenceRAG.Infrastructure.Features.Storage.Services;
 
 namespace ReferenceRAG.Infrastructure.Features.FileSystem;
 
@@ -18,11 +23,46 @@ public sealed partial class FileReaderService : IFileReaderService
     private const int MaxAllowedReadLines = 2000; // 单次读取最大安全行数
     private readonly IVectorStore? _vectorStore;
     private readonly ILogger<FileReaderService>? _logger;
+    private static readonly ConcurrentDictionary<string, (DateTime ModifiedUtc, string[] Lines)> _structuredDocCache = new(StringComparer.OrdinalIgnoreCase);
 
     public FileReaderService(IVectorStore? vectorStore = null, ILogger<FileReaderService>? logger = null)
     {
         _vectorStore = vectorStore;
         _logger = logger;
+    }
+
+    private static bool IsStructuredRichDocument(string ext)
+        => ext is ".epub" or ".docx" or ".pdf";
+
+    private static async Task<string[]?> TryExtractStructuredLinesAsync(string normalizedPath, FileInfo fileInfo, CancellationToken ct)
+    {
+        var ext = fileInfo.Extension.ToLowerInvariant();
+        if (!IsStructuredRichDocument(ext)) return null;
+
+        if (_structuredDocCache.TryGetValue(normalizedPath, out var cached) && cached.ModifiedUtc == fileInfo.LastWriteTimeUtc)
+        {
+            return cached.Lines;
+        }
+
+        IDocumentContentExtractor extractor = ext switch
+        {
+            ".epub" => new EpubDocumentExtractor(),
+            ".docx" => new DocxDocumentExtractor(),
+            ".pdf" => new PdfPigDocumentExtractor(new GracefulDegradeScannedStrategy()),
+            _ => throw new NotSupportedException()
+        };
+
+        await using var fs = new FileStream(normalizedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+        var result = await extractor.ExtractAsync(fs, normalizedPath, null, ct);
+        if (result.Status != DocumentParseStatus.Success)
+        {
+            return Array.Empty<string>();
+        }
+
+        var lines = (result.ExtractedText ?? string.Empty).Replace("\r\n", "\n").Split('\n');
+        if (_structuredDocCache.Count >= 8) _structuredDocCache.Clear();
+        _structuredDocCache[normalizedPath] = (fileInfo.LastWriteTimeUtc, lines);
+        return lines;
     }
 
     public async Task<FileLineRangeResult> ReadLineRangeAsync(
@@ -38,6 +78,31 @@ public sealed partial class FileReaderService : IFileReaderService
         }
 
         var fileInfo = new FileInfo(normalizedPath);
+        var ext = fileInfo.Extension.ToLowerInvariant();
+        if (IsStructuredRichDocument(ext))
+        {
+            var structuredLines = await TryExtractStructuredLinesAsync(normalizedPath, fileInfo, ct) ?? Array.Empty<string>();
+            var sStart = Math.Max(1, startLine);
+            var sCount = endLine.HasValue && endLine.Value >= sStart
+                ? Math.Min(endLine.Value - sStart + 1, MaxAllowedReadLines)
+                : 200;
+            var slice = structuredLines.Skip(sStart - 1).Take(sCount).ToList();
+            var sHasMore = (sStart - 1 + slice.Count) < structuredLines.Length;
+            return new FileLineRangeResult(
+                Path: normalizedPath,
+                Name: fileInfo.Name,
+                StartLine: sStart,
+                EndLine: sStart + slice.Count - 1,
+                TotalLines: structuredLines.Length,
+                ReturnedLines: slice.Count,
+                HasMore: sHasMore,
+                NextStartLine: sHasMore ? (sStart + slice.Count) : 0,
+                NextByteOffset: 0,
+                Lines: slice,
+                Content: string.Join("\n", slice)
+            );
+        }
+
         if (await IsBinaryFileAsync(normalizedPath, ct))
         {
             throw new InvalidOperationException("检测到二进制文件，无法执行按行流式读取");
@@ -54,6 +119,8 @@ public sealed partial class FileReaderService : IFileReaderService
         var hasMore = false;
         long nextByteOffset = 0;
         var reachedEof = false;
+
+        var detectedEncoding = await TextEncodingAdapter.DetectFileEncodingAsync(normalizedPath, ct);
 
         await using var fs = new FileStream(normalizedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         if (byteOffset > 0 && byteOffset < fs.Length)
@@ -89,7 +156,7 @@ public sealed partial class FileReaderService : IFileReaderService
             }
         }
 
-        using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
+        using var reader = new StreamReader(fs, detectedEncoding, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
 
         while (!ct.IsCancellationRequested)
         {
@@ -147,6 +214,35 @@ public sealed partial class FileReaderService : IFileReaderService
         var fileInfo = new FileInfo(normalizedPath);
         var ext = fileInfo.Extension.ToLowerInvariant();
         var isMarkdown = ext is ".md" or ".markdown" or ".mdown" or ".mkd";
+
+        if (IsStructuredRichDocument(ext))
+        {
+            var structuredLines = await TryExtractStructuredLinesAsync(normalizedPath, fileInfo, ct) ?? Array.Empty<string>();
+            var structuredHeadings = new List<HeadingOutlineItem>();
+            var mdToc = new MarkdownTocStrategy();
+            var novelToc = new NovelChapterTocStrategy();
+            for (int i = 0; i < structuredLines.Length && structuredHeadings.Count < 5000; i++)
+            {
+                var trimmed = structuredLines[i].Trim();
+                var h = mdToc.TryExtractHeading(trimmed, i + 1) ?? novelToc.TryExtractHeading(trimmed, i + 1);
+                if (h != null) structuredHeadings.Add(h);
+            }
+
+            return new FileMetadataResult(
+                Path: normalizedPath,
+                Name: fileInfo.Name,
+                Extension: ext,
+                SizeBytes: fileInfo.Length,
+                TotalLines: structuredLines.Length,
+                LineEnding: "LF",
+                ModifiedUtc: fileInfo.LastWriteTimeUtc,
+                IsBinary: false,
+                IsMarkdown: ext is ".epub" or ".docx",
+                Frontmatter: new Dictionary<string, string>(),
+                Headings: structuredHeadings
+            );
+        }
+
         var isBinary = await IsBinaryFileAsync(normalizedPath, ct);
 
         if (isBinary)
@@ -177,8 +273,12 @@ public sealed partial class FileReaderService : IFileReaderService
         var inFrontmatter = false;
         var inCodeBlock = false;
 
+        var detectedEncoding = await TextEncodingAdapter.DetectFileEncodingAsync(normalizedPath, ct);
+        ITocExtractionStrategy tocStrategy = isMarkdown ? new MarkdownTocStrategy() : new NovelChapterTocStrategy();
+        const int maxHeadings = 5000;
+
         await using var fs = new FileStream(normalizedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-        using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
+        using var reader = new StreamReader(fs, detectedEncoding, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
 
         while (!ct.IsCancellationRequested)
         {
@@ -228,22 +328,13 @@ public sealed partial class FileReaderService : IFileReaderService
                 continue;
             }
 
-            // 4. 正文标题识别 (仅在非代码块中生效)
-            if (isMarkdown && !inCodeBlock && line.StartsWith('#'))
+            // 4. 策略模式提取大纲标题 (Markdown # 标题 或 小说/书籍章节标题)
+            if (!inCodeBlock && headings.Count < maxHeadings)
             {
-                var level = 0;
-                while (level < line.Length && line[level] == '#')
+                var heading = tocStrategy.TryExtractHeading(line.Trim(), totalLines);
+                if (heading != null)
                 {
-                    level++;
-                }
-
-                if (level >= 1 && level <= 6 && level < line.Length && char.IsWhiteSpace(line[level]))
-                {
-                    var title = line[level..].Trim();
-                    if (!string.IsNullOrWhiteSpace(title))
-                    {
-                        headings.Add(new HeadingOutlineItem(level, title, totalLines));
-                    }
+                    headings.Add(heading);
                 }
             }
         }

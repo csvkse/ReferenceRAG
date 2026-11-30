@@ -12,6 +12,8 @@ using ReferenceRAG.Core.Services;
 using ReferenceRAG.Core.Services.Graph;
 using System.Diagnostics;
 using ReferenceRAG.Storage;
+using ReferenceRAG.Infrastructure.Features.Graph.Services;
+using ReferenceRAG.Infrastructure.Features.Storage.Services;
 
 namespace ReferenceRAG.Service.Controllers;
 
@@ -812,7 +814,97 @@ public class GraphController : ControllerBase
         var legacyOk = await _graphStore.DeleteEdgeAsync(fromId, toId, edgeType, ct);
         return Ok(new { success = legacyOk });
     }
+
+    /// <summary>
+    /// 获取指定文档的命名实体列表（人名/地名/机构/术语）。
+    /// 优先从知识图谱读取已索引实体；若图谱尚未构建该文档实体，则对文件实时运行轻量 Jieba NER 抽取兜底。
+    /// </summary>
+    [HttpGet("document-entities")]
+    public async Task<IActionResult> GetDocumentEntities(
+        [FromQuery] string path,
+        [FromQuery] string? kbId = null,
+        [FromQuery] int limit = 80,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+            return BadRequest(new { error = "path 不能为空" });
+
+        limit = Math.Clamp(limit, 1, 200);
+        var normalizedNodeId = path.Replace('\\', '/').TrimStart('/');
+        var entities = new List<DocumentEntityDto>();
+
+        try
+        {
+            IGraphStore targetStore = _graphStore;
+            if (!string.IsNullOrWhiteSpace(kbId) && _kbStorageManager != null)
+            {
+                await using var lease = await _kbStorageManager.AcquireLeaseAsync(kbId, StorageAccess.ReadOnly, ct);
+                var traversal = await lease.Store.GraphStore.GetNeighborsAsync(normalizedNodeId, depth: 1, ct: ct);
+                foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                {
+                    entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                }
+            }
+            else
+            {
+                var traversal = await targetStore.GetNeighborsAsync(normalizedNodeId, depth: 1, ct: ct);
+                foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
+                {
+                    entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "从图谱读取文档实体失败，将回退至实时 NER");
+        }
+
+        // 若图谱中尚无该文档实体，且本地文件可读，实时运行轻量 Jieba NER 兜底
+        if (entities.Count == 0 && System.IO.File.Exists(path))
+        {
+            try
+            {
+                var fileInfo = new FileInfo(path);
+                string sampleText;
+                if (fileInfo.Length <= 512 * 1024)
+                {
+                    sampleText = await TextEncodingAdapter.ReadAllTextWithAutoEncodingAsync(path, ct);
+                }
+                else
+                {
+                    await using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    var buf = new byte[512 * 1024];
+                    int read = await fs.ReadAsync(buf.AsMemory(0, buf.Length), ct);
+                    sampleText = TextEncodingAdapter.DetectAndDecode(buf.AsSpan(0, read));
+                }
+
+                var extractor = new EntityNerExtractor();
+                var (extracted, _) = extractor.Extract(sampleText, maxEntities: limit, minFrequency: 2);
+                foreach (var ent in extracted)
+                {
+                    entities.Add(new DocumentEntityDto(
+                        ent.Name,
+                        ent.Type.ToUpperInvariant(),
+                        ent.Frequency,
+                        $"文档内出现 {ent.Frequency} 次"));
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogDebug(ex, "实时 Jieba NER 抽取失败: {Path}", path);
+            }
+        }
+
+        return Ok(new
+        {
+            path,
+            count = entities.Count,
+            entities = entities.Take(limit).ToList()
+        });
+    }
 }
+
+public sealed record DocumentEntityDto(string Name, string Type, int Frequency, string Description);
 
 public class SubgraphRequest
 {

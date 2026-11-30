@@ -42,7 +42,7 @@ export class CodeViewerStrategy {
     }
 }
 
-export const MARKDOWN_EXTENSIONS = Object.freeze(['.md', '.markdown', '.mdown', '.mkd']);
+export const MARKDOWN_EXTENSIONS = Object.freeze(['.md', '.markdown', '.mdown', '.mkd', '.epub', '.docx']);
 const MARKDOWN_EXT_SET = new Set(MARKDOWN_EXTENSIONS);
 
 export class BinaryViewerStrategy {

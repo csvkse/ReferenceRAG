@@ -3,14 +3,14 @@ import { useRouter, useRoute } from 'vue-router';
 import {
     useMessage, useThemeVars, NSpace, NCard, NInput, NInputNumber, NButton, NIcon, NTag, NText,
     NRadioGroup, NRadioButton, NSpin, NAlert, NEmpty, NTooltip, NBreadcrumb,
-    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch
+    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch, NDrawer, NDrawerContent, NPopover
 } from 'naive-ui';
 import {
     BookOutline, FolderOutline, RefreshOutline, DocumentTextOutline,
-    CloseOutline, OpenOutline, ArrowDownOutline
+    CloseOutline, OpenOutline, ArrowDownOutline, SearchOutline
 } from '@vicons/ionicons5';
 import { marked } from 'marked';
-import { fileSystemApi, sourcesApi } from '/app/api/index.js';
+import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
 import { VirtualListAdapter } from '/app/services/reader/VirtualListAdapter.js';
@@ -20,6 +20,7 @@ import { resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } f
 import { shouldPrefetch } from '/app/services/reader/PrefetchPolicy.js';
 import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from '/app/services/reader/LayoutPreference.js';
 import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '/app/services/reader/TextLayoutStrategy.js';
+import { ReaderSearchEngine, EntityTypeLabels, EntityTrieMatcher, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
 import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
@@ -86,9 +87,193 @@ const component = /*@__PURE__*/ _defineComponent({
         const { isMobile } = useBreakpoints();
         const sidebarTab = ref('toc');
         const sidebarCollapsed = ref(isMobile.value);
+        const mobileDrawerVisible = ref(false);
         watch(isMobile, (mobile) => {
             sidebarCollapsed.value = mobile;
         });
+
+        // 沉浸全屏模式 (Zen Mode / Focus Mode)
+        const isZenMode = ref(false);
+        const toggleZenMode = () => {
+            isZenMode.value = !isZenMode.value;
+            nextTick(() => {
+                window.dispatchEvent(new Event('resize'));
+            });
+        };
+
+        // 页面内关键字搜索浮窗 (In-Reader Find Widget)
+        const findWidgetVisible = ref(false);
+        const findQuery = ref('');
+        const findIsRegex = ref(false);
+        const findHits = ref([]);
+        const activeHitIndex = ref(-1);
+
+        const toggleFindWidget = () => {
+            findWidgetVisible.value = !findWidgetVisible.value;
+            if (findWidgetVisible.value && highlightQuery.value) {
+                findQuery.value = highlightQuery.value;
+                findIsRegex.value = isRegexHighlight.value;
+                executeFindSearch();
+            }
+        };
+
+        const executeFindSearch = () => {
+            if (!findQuery.value.trim()) {
+                findHits.value = [];
+                activeHitIndex.value = -1;
+                highlightQuery.value = '';
+                return;
+            }
+            highlightQuery.value = findQuery.value;
+            isRegexHighlight.value = findIsRegex.value;
+            findHits.value = ReaderSearchEngine.findKeywordMatches(fileLines.value, findQuery.value, findIsRegex.value);
+            if (findHits.value.length > 0) {
+                activeHitIndex.value = 0;
+                scrollToTargetLine(findHits.value[0].line, true);
+            } else {
+                activeHitIndex.value = -1;
+            }
+        };
+
+        const handleFindNext = () => {
+            if (findHits.value.length === 0) return;
+            activeHitIndex.value = (activeHitIndex.value + 1) % findHits.value.length;
+            scrollToTargetLine(findHits.value[activeHitIndex.value].line, true);
+        };
+
+        const handleFindPrev = () => {
+            if (findHits.value.length === 0) return;
+            activeHitIndex.value = (activeHitIndex.value - 1 + findHits.value.length) % findHits.value.length;
+            scrollToTargetLine(findHits.value[activeHitIndex.value].line, true);
+        };
+
+        const handleFindClose = () => {
+            findWidgetVisible.value = false;
+        };
+
+        // 文档内语义搜索 (In-Document Semantic Search)
+        const semanticQuery = ref('');
+        const semanticSearching = ref(false);
+        const semanticHits = ref([]);
+        const handleSemanticSearch = async () => {
+            if (!semanticQuery.value.trim()) return;
+            semanticSearching.value = true;
+            try {
+                const res = await knowledgeBaseSearchApi.search({
+                    query: semanticQuery.value.trim(),
+                    topK: 6,
+                    mode: 'hybrid',
+                    folders: currentPath.value ? [currentPath.value] : []
+                });
+                const hits = res.data?.hits || [];
+                semanticHits.value = hits.map(h => ({
+                    chunkId: h.chunkId,
+                    startLine: h.startLine || 1,
+                    endLine: h.endLine || (h.startLine || 1),
+                    score: h.score,
+                    text: h.excerpt || h.content || ''
+                }));
+            } catch (err) {
+                console.warn('语义搜索异常，尝试通用检索兜底:', err);
+                message.warning('语义切片索引暂不可用，可在顶栏使用关键字检索');
+            } finally {
+                semanticSearching.value = false;
+            }
+        };
+
+        const handleSemanticHitClick = (hit) => {
+            if (hit?.startLine) {
+                scrollToTargetLine(hit.startLine, true);
+                if (isMobile.value) {
+                    mobileDrawerVisible.value = false;
+                }
+            }
+        };
+
+        // 实体识别与标注 (NER & Hover Card - Trie O(N) 匹配 + 图谱/实时抽取)
+        const nerEnabled = ref(false);
+        const nerLoading = ref(false);
+        const knownEntities = ref([]);
+        let nerGeneration = 0;
+
+        const entityTrieMatcher = computed(() => new EntityTrieMatcher(knownEntities.value));
+
+        const loadDocumentEntities = async () => {
+            if (!nerEnabled.value || !currentPath.value) return;
+            const gen = ++nerGeneration;
+            const targetPath = currentPath.value;
+            nerLoading.value = true;
+            try {
+                const res = await graphApi.documentEntities(targetPath, undefined, 80);
+                if (gen !== nerGeneration || targetPath !== currentPath.value) return;
+                const list = res.data?.entities || [];
+                knownEntities.value = list.map(e => {
+                    const name = e.name ?? e.Name ?? '';
+                    const type = e.type ?? e.Type ?? 'TERM';
+                    const frequency = e.frequency ?? e.Frequency ?? 1;
+                    const description = e.description ?? e.Description ?? '文档关联实体';
+                    return {
+                        name,
+                        type,
+                        frequency,
+                        description,
+                        meta: resolveEntityMeta(type)
+                    };
+                }).filter(e => e.name);
+            } catch (e) {
+                console.debug('获取文档实体失败（静默降级）:', e?.message);
+            } finally {
+                if (gen === nerGeneration) nerLoading.value = false;
+            }
+        };
+
+        watch(nerEnabled, (val) => {
+            if (val) {
+                loadDocumentEntities();
+            }
+        });
+
+        watch(currentPath, (newPath, oldPath) => {
+            if (newPath !== oldPath) {
+                knownEntities.value = [];
+                if (nerEnabled.value && newPath) {
+                    loadDocumentEntities();
+                }
+            }
+        });
+
+        const searchEntityInDocument = (name) => {
+            if (!name) return;
+            findWidgetVisible.value = true;
+            findQuery.value = name;
+            findIsRegex.value = false;
+            executeFindSearch();
+        };
+
+        const openEntityInGraph = (name) => {
+            if (!name) return;
+            router.push({ name: 'Graph', query: { q: name } }).catch(() => {});
+        };
+
+        // 书籍/文本阅读字号调节
+        const readerFontSize = ref(14);
+        const adjustFontSize = (delta) => {
+            readerFontSize.value = Math.min(22, Math.max(12, readerFontSize.value + delta));
+        };
+
+        // 增强高亮与实体片段生成器（Trie O(N) 单次线性扫描）
+        const getLineSegments = (text) => {
+            if (!nerEnabled.value || knownEntities.value.length === 0) {
+                return splitHighlightSegments(text, highlightQuery.value, isRegexHighlight.value).map(s => ({
+                    text: s.text,
+                    isKeyword: s.match,
+                    entity: null
+                }));
+            }
+            return ReaderSearchEngine.splitSegmentsWithEntities(
+                text, highlightQuery.value, isRegexHighlight.value, entityTrieMatcher.value
+            );
+        };
 
         // ------------------------------------------------------------------
         // 适配器 / 策略 / 观察者：把视口、数据供给与并发控制从视图层剥离
@@ -691,13 +876,31 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         }, { immediate: true });
 
+        // 键盘快捷键监听：F11 / Ctrl+F / ESC
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                if (findWidgetVisible.value) {
+                    findWidgetVisible.value = false;
+                    e.preventDefault();
+                } else if (isZenMode.value) {
+                    isZenMode.value = false;
+                    e.preventDefault();
+                }
+            } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+                e.preventDefault();
+                toggleFindWidget();
+            }
+        };
+
         onMounted(() => {
+            window.addEventListener('keydown', handleKeyDown);
             if (route.query?.path) {
                 loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             }
         });
 
         onActivated(() => {
+            window.addEventListener('keydown', handleKeyDown);
             if (route.query?.path && route.query.path !== currentPath.value) {
                 loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query));
             } else {
@@ -706,35 +909,55 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         onUnmounted(() => {
+            window.removeEventListener('keydown', handleKeyDown);
             stateMachine.abortPending();
             viewportSentinel.destroy();
         });
 
         const __returned__ = {
-            themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments,
+            themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments, getLineSegments,
             virtualListRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
             isMarkdownFile, viewerMode, targetLine, highlightQuery, isRegexHighlight, lineJumpInput,
             isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml,
-            headings, siblingFiles, sidebarTab, sidebarCollapsed, breadcrumbParts,
+            headings, siblingFiles, sidebarTab, sidebarCollapsed, mobileDrawerVisible, breadcrumbParts,
             formatBytes, scrollToTargetLine, handleJumpInputSubmit, handleTOCClick,
             handleSelectSibling, loadFile, handleGoBack, handleDownload,
             isStreamingWindow, windowStartLine, windowEndLine, loadingMore,
             loadMoreDirection, handleLoadMore, handleVirtualScroll,
             autoLoadEnabled, lastLoadedHint,
+            isZenMode, toggleZenMode,
+            findWidgetVisible, toggleFindWidget, findQuery, findIsRegex, findHits, activeHitIndex,
+            executeFindSearch, handleFindNext, handleFindPrev, handleFindClose,
+            semanticQuery, semanticSearching, semanticHits, handleSemanticSearch, handleSemanticHitClick,
+            nerEnabled, nerLoading, knownEntities, searchEntityInDocument, openEntityInGraph,
+            readerFontSize, adjustFontSize,
             get BookOutline() { return BookOutline; },
             get FolderOutline() { return FolderOutline; },
             get RefreshOutline() { return RefreshOutline; },
             get DocumentTextOutline() { return DocumentTextOutline; },
             get CloseOutline() { return CloseOutline; },
             get OpenOutline() { return OpenOutline; },
-            get ArrowDownOutline() { return ArrowDownOutline; }
+            get ArrowDownOutline() { return ArrowDownOutline; },
+            get SearchOutline() { return SearchOutline; }
         };
         return __returned__;
     }
 });
 
 component.template = `
-  <div style="display: flex; flex-direction: column; height: calc(100dvh - 100px); gap: 12px">
+  <div
+    :style="{
+      display: 'flex',
+      flexDirection: 'column',
+      height: isZenMode ? '100vh' : 'calc(100dvh - 100px)',
+      gap: isZenMode ? '4px' : '12px',
+      position: isZenMode ? 'fixed' : 'relative',
+      inset: isZenMode ? '0' : 'auto',
+      zIndex: isZenMode ? 1999 : 'auto',
+      background: themeVars.bodyColor,
+      padding: isZenMode ? '8px 12px' : '0'
+    }"
+  >
     <!-- 顶部工作台操作与状态栏 -->
     <n-card size="small" style="flex-shrink: 0">
       <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
@@ -752,7 +975,13 @@ component.template = `
         </n-space>
 
         <!-- 行定位控制与视图切换 -->
-        <n-space align="center" :size="12">
+        <n-space align="center" :size="8">
+          <!-- 搜索浮窗切换 -->
+          <n-button size="small" :type="findWidgetVisible ? 'primary' : 'default'" secondary @click="toggleFindWidget">
+            <template #icon><n-icon :component="SearchOutline" /></template>
+            搜索
+          </n-button>
+
           <!-- 行号快速跳转 -->
           <n-space align="center" :size="4">
             <n-text depth="3" style="font-size: 13px">跳转行:</n-text>
@@ -761,7 +990,7 @@ component.template = `
               :min="1"
               :max="totalLines || 1"
               size="small"
-              style="width: 88px"
+              style="width: 84px"
               @keydown.enter="handleJumpInputSubmit"
             />
             <n-button size="small" type="primary" secondary @click="handleJumpInputSubmit">
@@ -769,48 +998,115 @@ component.template = `
             </n-button>
           </n-space>
 
+          <!-- 实体标注开关 -->
+          <n-tooltip trigger="hover">
+            <template #trigger>
+              <n-switch v-model:value="nerEnabled" size="small">
+                <template #checked>实体标注</template>
+                <template #unchecked>实体标注</template>
+              </n-switch>
+            </template>
+            开启知识图谱实体名词（人名、地名、概念）智能高亮与关联卡片
+          </n-tooltip>
+
+          <!-- 字号调节 (书籍/文本阅读舒适度) -->
+          <n-space v-if="viewerMode === 'code' || viewerMode === 'text'" align="center" :size="2">
+            <n-button size="tiny" secondary @click="adjustFontSize(-1)" :disabled="readerFontSize <= 12">A-</n-button>
+            <n-button size="tiny" secondary @click="adjustFontSize(1)" :disabled="readerFontSize >= 22">A+</n-button>
+          </n-space>
+
           <!-- 自动换行切换 -->
           <n-space align="center" :size="4">
             <n-switch v-model:value="wrapLines" size="small">
-              <template #checked>自动换行</template>
-              <template #unchecked>单行不折行</template>
+              <template #checked>折行</template>
+              <template #unchecked>不折行</template>
             </n-switch>
           </n-space>
 
           <!-- 模式切换: 代码源码 / Markdown 富文本 (流式模式下锁定为源码视图) -->
           <n-radio-group v-if="isMarkdownFile && !isStreamingWindow" v-model:value="viewerMode" size="small">
-            <n-radio-button value="code" label="源码模式 (精确行号)" />
-            <n-radio-button value="markdown" label="渲染模式 (富文本)" />
+            <n-radio-button value="code" label="源码" />
+            <n-radio-button value="markdown" label="渲染" />
           </n-radio-group>
 
-          <!-- 侧边栏折叠/展开 -->
-          <n-button size="small" secondary @click="sidebarCollapsed = !sidebarCollapsed">
+          <!-- 沉浸全屏模式切换 -->
+          <n-button size="small" :type="isZenMode ? 'warning' : 'default'" secondary @click="toggleZenMode">
+            {{ isZenMode ? '退出沉浸' : '沉浸全屏' }}
+          </n-button>
+
+          <!-- 侧边栏折叠/展开或移动端抽屉唤起 -->
+          <n-button v-if="!isMobile" size="small" secondary @click="sidebarCollapsed = !sidebarCollapsed">
             {{ sidebarCollapsed ? '展开目录' : '收起目录' }}
+          </n-button>
+          <n-button v-else size="small" type="primary" secondary @click="mobileDrawerVisible = true">
+            大纲/检索
           </n-button>
 
           <!-- 下载文件 -->
           <n-button size="small" text @click="handleDownload" :disabled="!currentPath">
             <template #icon><n-icon :component="OpenOutline" /></template>
-            下载文件
+            下载
           </n-button>
         </n-space>
       </div>
     </n-card>
+
+    <!-- 浮动搜索栏 (Find Widget) -->
+    <div
+      v-if="findWidgetVisible"
+      :style="{
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px',
+        padding: '6px 14px',
+        background: themeVars.cardColor,
+        border: '1px solid ' + themeVars.borderColor,
+        borderRadius: '6px',
+        boxShadow: '0 4px 12px rgba(0,0,0,0.12)',
+        flexShrink: 0
+      }"
+    >
+      <n-icon :component="SearchOutline" size="18" color="#18a058" />
+      <n-input
+        v-model:value="findQuery"
+        placeholder="输入关键字搜索... (回车查找下一个)"
+        size="small"
+        clearable
+        style="width: 240px"
+        @keydown.enter="handleFindNext"
+        @update:value="executeFindSearch"
+      />
+      <n-switch v-model:value="findIsRegex" size="small" @update:value="executeFindSearch">
+        <template #checked>正则</template>
+        <template #unchecked>正则</template>
+      </n-switch>
+      <n-text depth="3" style="font-size: 12px; min-width: 60px">
+        {{ findHits.length > 0 ? (activeHitIndex + 1) + ' / ' + findHits.length : (findQuery ? '无结果' : '') }}
+      </n-text>
+      <n-button size="tiny" secondary :disabled="findHits.length === 0" @click="handleFindPrev">
+        ↑ 上一个
+      </n-button>
+      <n-button size="tiny" secondary :disabled="findHits.length === 0" @click="handleFindNext">
+        ↓ 下一个
+      </n-button>
+      <n-button size="tiny" text @click="handleFindClose">
+        <template #icon><n-icon :component="CloseOutline" /></template>
+      </n-button>
+    </div>
 
     <!-- 错误提示 -->
     <n-alert v-if="errorMessage && !loading" type="error" title="读取文件出错">
       {{ errorMessage }}
     </n-alert>
 
-    <!-- 主工作区：左侧大纲/同级目录 + 右侧虚拟滚动正文 -->
-    <div :style="{ display: 'flex', flexDirection: isMobile ? 'column' : 'row', flex: 1, minHeight: 0, gap: '12px' }">
-      <!-- 左侧边栏 (目录大纲与同级文件) -->
+    <!-- 主工作区：左侧大纲/同级目录/语义检索 + 右侧虚拟滚动正文 -->
+    <div :style="{ display: 'flex', flexDirection: 'row', flex: 1, minHeight: 0, gap: '12px' }">
+      <!-- 桌面端左侧边栏 (目录大纲与同级文件与语义检索) -->
       <n-card
-        v-if="!sidebarCollapsed"
+        v-if="!sidebarCollapsed && !isMobile"
         size="small"
         :style="{
-          width: isMobile ? '100%' : '280px',
-          maxHeight: isMobile ? '220px' : 'none',
+          width: '300px',
           flexShrink: 0,
           display: 'flex',
           flexDirection: 'column',
@@ -819,7 +1115,7 @@ component.template = `
         content-style="padding: 8px; display: flex; flex-direction: column; height: 100%"
       >
         <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
-          <n-tab-pane name="toc" tab="文档大纲 (TOC)">
+          <n-tab-pane name="toc" tab="大纲 (TOC)">
             <div style="overflow-y: auto; height: calc(100dvh - 240px); padding-right: 4px">
               <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" style="margin-top: 30px" />
               <div v-else style="display: flex; flex-direction: column; gap: 4px">
@@ -874,8 +1170,124 @@ component.template = `
               </div>
             </div>
           </n-tab-pane>
+
+          <n-tab-pane name="semantic" tab="语义定位">
+            <div style="display: flex; flex-direction: column; gap: 8px; height: calc(100dvh - 240px); overflow-y: auto; padding-right: 4px">
+              <n-input
+                v-model:value="semanticQuery"
+                placeholder="输入语义问题检索段落..."
+                size="small"
+                @keydown.enter="handleSemanticSearch"
+              >
+                <template #suffix>
+                  <n-button size="tiny" text :loading="semanticSearching" @click="handleSemanticSearch">
+                    检索
+                  </n-button>
+                </template>
+              </n-input>
+              <div v-if="semanticSearching" style="display: flex; justify-content: center; padding: 20px 0">
+                <n-spin size="small" />
+              </div>
+              <div v-else-if="semanticHits.length === 0" style="margin-top: 20px">
+                <n-empty description="输入问题检索当前文件相关切片" size="small" />
+              </div>
+              <div v-else style="display: flex; flex-direction: column; gap: 6px">
+                <div
+                  v-for="(hit, sIdx) in semanticHits"
+                  :key="sIdx"
+                  style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px; cursor: pointer"
+                  :style="{ background: targetLine >= hit.startLine && targetLine <= hit.endLine ? 'rgba(24, 160, 88, 0.08)' : 'transparent' }"
+                  @click="handleSemanticHitClick(hit)"
+                >
+                  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+                    <n-tag size="tiny" type="success">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-tag>
+                    <n-tag v-if="hit.score" size="tiny" :bordered="false">{{ (hit.score * 100).toFixed(0) }}%</n-tag>
+                  </div>
+                  <div style="font-size: 12px; line-height: 1.4; color: inherit; opacity: 0.85; max-height: 52px; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0">
+                    {{ hit.text }}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </n-tab-pane>
         </n-tabs>
       </n-card>
+
+      <!-- 移动端抽屉 (Mobile Drawer) -->
+      <n-drawer v-model:show="mobileDrawerVisible" placement="right" width="85%">
+        <n-drawer-content title="文档目录与检索" closable>
+          <n-tabs v-model:value="sidebarTab" size="small" justify-content="space-evenly">
+            <n-tab-pane name="toc" tab="大纲 (TOC)">
+              <div style="overflow-y: auto; height: 100%; padding-right: 4px">
+                <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" />
+                <div v-else style="display: flex; flex-direction: column; gap: 4px">
+                  <div
+                    v-for="(h, idx) in headings"
+                    :key="idx"
+                    style="padding: 8px; border-radius: 4px; cursor: pointer; font-size: 13px"
+                    @click="handleTOCClick(h); mobileDrawerVisible = false"
+                  >
+                    <span style="opacity: 0.6; font-size: 12px; margin-right: 6px">L{{ h.lineNumber }}</span>
+                    <span>{{ h.title }}</span>
+                  </div>
+                </div>
+              </div>
+            </n-tab-pane>
+            <n-tab-pane name="files" tab="同级文件">
+              <div style="overflow-y: auto; height: 100%; padding-right: 4px">
+                <n-empty v-if="siblingFiles.length === 0" description="未发现同级文件" size="small" />
+                <div v-else style="display: flex; flex-direction: column; gap: 6px">
+                  <div
+                    v-for="sFile in siblingFiles"
+                    :key="sFile.path"
+                    style="padding: 8px; border-radius: 4px; cursor: pointer; font-size: 13px"
+                    @click="handleSelectSibling(sFile); mobileDrawerVisible = false"
+                  >
+                    📄 {{ sFile.name }}
+                  </div>
+                </div>
+              </div>
+            </n-tab-pane>
+            <n-tab-pane name="semantic" tab="语义定位">
+              <div style="display: flex; flex-direction: column; gap: 8px; height: 100%">
+                <n-input
+                  v-model:value="semanticQuery"
+                  placeholder="输入语义问题检索段落..."
+                  size="small"
+                  @keydown.enter="handleSemanticSearch"
+                >
+                  <template #suffix>
+                    <n-button size="tiny" text :loading="semanticSearching" @click="handleSemanticSearch">
+                      检索
+                    </n-button>
+                  </template>
+                </n-input>
+                <div v-if="semanticSearching" style="display: flex; justify-content: center; padding: 20px 0">
+                  <n-spin size="small" />
+                </div>
+                <div v-else-if="semanticHits.length === 0" style="margin-top: 20px">
+                  <n-empty description="输入问题检索当前文件相关切片" size="small" />
+                </div>
+                <div v-else style="display: flex; flex-direction: column; gap: 6px">
+                  <div
+                    v-for="(hit, sIdx) in semanticHits"
+                    :key="sIdx"
+                    style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px; cursor: pointer"
+                    @click="handleSemanticHitClick(hit)"
+                  >
+                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
+                      <n-tag size="tiny" type="success">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-tag>
+                    </div>
+                    <div style="font-size: 12px; line-height: 1.4; opacity: 0.85">
+                      {{ hit.text }}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </n-tab-pane>
+          </n-tabs>
+        </n-drawer-content>
+      </n-drawer>
 
       <!-- 右侧正文视口 -->
       <n-card
@@ -968,8 +1380,8 @@ component.template = `
                   :style="[lineRowBaseStyle, {
                     minHeight: '26px',
                     height: 'auto',
-                    lineHeight: '1.6',
-                    fontSize: viewerMode === 'text' ? '14px' : '13px',
+                    lineHeight: viewerMode === 'text' ? '1.8' : '1.6',
+                    fontSize: readerFontSize + 'px',
                     background: item.line === targetLine && isLinePulsing
                       ? 'rgba(255, 220, 40, 0.35)'
                       : (item.line === targetLine ? 'rgba(24, 160, 88, 0.12)' : 'transparent'),
@@ -993,18 +1405,45 @@ component.template = `
                     {{ item.line }}
                   </div>
 
-                  <!-- 行代码/文本内容（支持安全高亮片段） -->
+                  <!-- 行代码/文本内容（支持安全高亮片段与实体标注） -->
                   <div
                     :style="[lineTextStyle, {
                       padding: '2px 14px',
                       color: themeVars.textColorBase
                     }]"
                   >
-                    <template v-for="(seg, sIdx) in getHighlightSegments(item.text)" :key="sIdx">
+                    <template v-for="(seg, sIdx) in getLineSegments(item.text)" :key="sIdx">
+                      <!-- 搜索关键字命中 -->
                       <mark
-                        v-if="seg.match"
+                        v-if="seg.isKeyword"
                         style="background: rgba(250, 173, 20, 0.38); color: inherit; border-radius: 2px; padding: 0 1px"
                       >{{ seg.text }}</mark>
+                      <!-- 实体标注识别 (按人名/地名/机构/术语着色 + 快捷联动卡片) -->
+                      <n-popover v-else-if="seg.entity" trigger="hover" placement="top">
+                        <template #trigger>
+                          <span
+                            :style="{
+                              borderBottom: '2px dashed ' + (seg.entity.meta?.color || '#18a058'),
+                              background: seg.entity.meta?.bg || 'rgba(24, 160, 88, 0.08)',
+                              borderRadius: '2px',
+                              padding: '0 2px',
+                              cursor: 'pointer'
+                            }"
+                          >{{ seg.text }}</span>
+                        </template>
+                        <div style="font-size: 12px; max-width: 240px">
+                          <div style="display: flex; align-items: center; gap: 6px; margin-bottom: 4px">
+                            <n-tag size="tiny" :type="seg.entity.meta?.tagType || 'success'">{{ seg.entity.meta?.label || seg.entity.type || '实体' }}</n-tag>
+                            <b>{{ seg.entity.name }}</b>
+                          </div>
+                          <div style="opacity: 0.8; margin-bottom: 8px">{{ seg.entity.description }}</div>
+                          <div style="display: flex; gap: 6px">
+                            <n-button size="tiny" secondary @click="searchEntityInDocument(seg.entity.name)">页内定位</n-button>
+                            <n-button size="tiny" type="primary" secondary @click="openEntityInGraph(seg.entity.name)">图谱查看</n-button>
+                          </div>
+                        </div>
+                      </n-popover>
+                      <!-- 常规文本 -->
                       <span v-else>{{ seg.text }}</span>
                     </template>
                   </div>

@@ -33,6 +33,8 @@ public sealed class DocumentExtractorRouter : IDocumentExtractorRouter
             _extractors = new List<IDocumentContentExtractor>
             {
                 new PdfPigDocumentExtractor(new GracefulDegradeScannedStrategy()),
+                new EpubDocumentExtractor(),
+                new DocxDocumentExtractor(),
                 new PlainTextDocumentExtractor(),
                 new UnsupportedBinaryDocumentExtractor()
             };
@@ -47,6 +49,8 @@ public sealed class DocumentExtractorRouter : IDocumentExtractorRouter
         return new DocumentExtractorRouter(new List<IDocumentContentExtractor>
         {
             new PdfPigDocumentExtractor(new GracefulDegradeScannedStrategy(degradeLogger), pdfLogger),
+            new EpubDocumentExtractor(),
+            new DocxDocumentExtractor(),
             new PlainTextDocumentExtractor(),
             new UnsupportedBinaryDocumentExtractor()
         }, logger);

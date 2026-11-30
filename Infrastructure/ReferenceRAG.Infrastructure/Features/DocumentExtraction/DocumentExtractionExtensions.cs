@@ -72,6 +72,8 @@ public static class DocumentExtractionExtensions
                 sp.GetService<ILogger<OnnxOcrScannedStrategy>>(),
                 sp.GetService<ILogger<GracefulDegradeScannedStrategy>>()));
         services.AddSingleton<IDocumentContentExtractor, PdfPigDocumentExtractor>();
+        services.AddSingleton<IDocumentContentExtractor, EpubDocumentExtractor>();
+        services.AddSingleton<IDocumentContentExtractor, DocxDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, ImageDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, PlainTextDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, UnsupportedBinaryDocumentExtractor>();

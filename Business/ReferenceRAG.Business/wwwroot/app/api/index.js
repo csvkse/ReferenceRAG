@@ -306,6 +306,7 @@ export const graphApi = {
     node: (nodeId, kbId) => api.get('/graph/node', { params: { nodeId, kbId } }),
     neighbors: (nodeId, depth = 1, edgeTypes, kbId) => api.get('/graph/neighbors', { params: { nodeId, depth, edgeTypes, kbId } }),
     search: (q, limit = 10, kbId) => api.get('/graph/search', { params: { q, limit, kbId } }),
+    documentEntities: (path, kbId, limit = 80) => api.get('/graph/document-entities', { params: { path, kbId, limit } }),
     subgraph: (rootIds, depth = 1, kbId) => api.post('/graph/subgraph', { rootIds, depth }, { params: { kbId } }),
     rebuild: (kbId) => api.post('/graph/rebuild', null, { params: { kbId } }),
     rebuildStatus: () => api.get('/graph/rebuild/status'),

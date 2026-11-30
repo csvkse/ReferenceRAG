@@ -1,6 +1,8 @@
 using System.Text.RegularExpressions;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
+using ReferenceRAG.Infrastructure.Features.FileSystem;
+using ReferenceRAG.Infrastructure.Features.Graph.Services;
 
 namespace ReferenceRAG.Core.Services.Graph;
 
@@ -8,11 +10,16 @@ internal class GraphIndexingService : IGraphIndexingService
 {
     private readonly IGraphStore _graphStore;
     private readonly WikiLinkExtractor _extractor;
+    private readonly EntityNerExtractor _nerExtractor;
 
-    public GraphIndexingService(IGraphStore graphStore, WikiLinkExtractor extractor)
+    public GraphIndexingService(
+        IGraphStore graphStore,
+        WikiLinkExtractor extractor,
+        EntityNerExtractor? nerExtractor = null)
     {
         _graphStore = graphStore;
         _extractor = extractor;
+        _nerExtractor = nerExtractor ?? new EntityNerExtractor();
     }
 
     /// <summary>
@@ -44,8 +51,23 @@ internal class GraphIndexingService : IGraphIndexingService
         var seenNodeIds = new HashSet<string>();  // 去重，避免同文件多次 upsert 同一 tag
         var edges       = new List<GraphEdge>();
 
-        // heading 节点（主动扫描文档标题）
-        foreach (var (heading, _) in ExtractHeadings(markdownContent))
+        // heading 节点（主动扫描文档标题；若无 Markdown 标题则回退至书籍/小说章节正则提取）
+        var mdHeadings = ExtractHeadings(markdownContent).ToList();
+        if (mdHeadings.Count == 0 && !string.IsNullOrWhiteSpace(markdownContent))
+        {
+            var novelToc = new NovelChapterTocStrategy();
+            var lines = markdownContent.Split('\n');
+            for (int i = 0; i < lines.Length && mdHeadings.Count < 500; i++)
+            {
+                var item = novelToc.TryExtractHeading(lines[i].Trim(), i + 1);
+                if (item != null)
+                {
+                    mdHeadings.Add((item.Title, item.Level));
+                }
+            }
+        }
+
+        foreach (var (heading, _) in mdHeadings)
         {
             var headingNodeId = $"{nodeId}#{heading}";
             if (seenNodeIds.Add(headingNodeId))
@@ -99,6 +121,36 @@ internal class GraphIndexingService : IGraphIndexingService
             }
 
             edges.Add(new GraphEdge { FromId = nodeId, ToId = resolvedId, Type = type, LineNumber = lineNum });
+        }
+
+        // ── 通用命名实体抽取 (NER: 人名/地名/机构/术语) 与段落共现关系 ──
+        var (entities, cooccurrences) = _nerExtractor.Extract(markdownContent, maxEntities: 60, minFrequency: 2);
+        foreach (var ent in entities)
+        {
+            var entityNodeId = $"entity:{ent.Type}:{ent.Name}";
+            if (seenNodeIds.Add(entityNodeId))
+            {
+                var entityChunks = chunkList
+                    .Where(c => c.Content != null && c.Content.Contains(ent.Name, StringComparison.Ordinal))
+                    .Select(c => c.Id)
+                    .Take(20)
+                    .ToList();
+                extraNodes.Add(new GraphNode
+                {
+                    Id = entityNodeId,
+                    Title = ent.Name,
+                    Type = ent.Type,
+                    ChunkIds = entityChunks
+                });
+            }
+            edges.Add(new GraphEdge { FromId = nodeId, ToId = entityNodeId, Type = "mentions", LineNumber = ent.Frequency });
+        }
+
+        foreach (var co in cooccurrences)
+        {
+            var fromEntityId = $"entity:{co.SourceType}:{co.SourceName}";
+            var toEntityId = $"entity:{co.TargetType}:{co.TargetName}";
+            edges.Add(new GraphEdge { FromId = fromEntityId, ToId = toEntityId, Type = "co_occurs", LineNumber = co.Weight });
         }
 
         // ── 单次锁 + 单个事务写入所有图数据 ──

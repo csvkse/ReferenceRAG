@@ -108,4 +108,82 @@ public static class TextEncodingAdapter
             }
         }
     }
+
+    /// <summary>
+    /// 流式采样探测文件编码（仅读取前 64KB 样本），供大文件流式按行读取复用，避免整文件读入内存。
+    /// </summary>
+    public static async Task<Encoding> DetectFileEncodingAsync(string filePath, CancellationToken ct = default)
+    {
+        try
+        {
+            await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            var sampleLen = (int)Math.Min(fs.Length, 65536);
+            if (sampleLen == 0) return Encoding.UTF8;
+
+            var buffer = new byte[sampleLen];
+            int totalRead = 0;
+            while (totalRead < sampleLen)
+            {
+                int n = await fs.ReadAsync(buffer.AsMemory(totalRead, sampleLen - totalRead), ct);
+                if (n == 0) break;
+                totalRead += n;
+            }
+
+            var span = buffer.AsSpan(0, totalRead);
+            if (fs.Length > sampleLen && totalRead > 4)
+            {
+                int trim = 0;
+                while (trim < 3 && (span[totalRead - 1 - trim] & 0xC0) == 0x80)
+                {
+                    trim++;
+                }
+                if (trim > 0 && trim < 4 && (span[totalRead - 1 - trim] & 0x80) != 0)
+                {
+                    span = span.Slice(0, totalRead - 1 - trim);
+                }
+                else if ((span[totalRead - 1] & 0xE0) == 0xC0 || (span[totalRead - 1] & 0xF0) == 0xE0 || (span[totalRead - 1] & 0xF8) == 0xF0)
+                {
+                    span = span.Slice(0, totalRead - 1);
+                }
+            }
+
+            return DetectEncoding(span);
+        }
+        catch
+        {
+            return Encoding.UTF8;
+        }
+    }
+
+    /// <summary>
+    /// 根据字节样本判定 Encoding 实例（BOM -> 严格 UTF-8 -> GB18030）
+    /// </summary>
+    public static Encoding DetectEncoding(ReadOnlySpan<byte> bytes)
+    {
+        if (bytes.IsEmpty) return Encoding.UTF8;
+        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
+            return Encoding.UTF8;
+        if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+            return Encoding.Unicode;
+        if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+            return Encoding.BigEndianUnicode;
+
+        try
+        {
+            var strictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+            strictUtf8.GetCharCount(bytes);
+            return Encoding.UTF8;
+        }
+        catch (DecoderFallbackException)
+        {
+            try
+            {
+                return Encoding.GetEncoding("GB18030");
+            }
+            catch
+            {
+                return Encoding.UTF8;
+            }
+        }
+    }
 }
