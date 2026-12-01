@@ -106,21 +106,33 @@ export class GraphViewAdapter {
         const nodeById = new Map();
         const total = Math.max(1, rawNodes.length);
 
-        // 黄金角螺旋初始分布，避免初始全堆在原点产生爆炸斥力
+        // 语义类型扇区引导角 + 黄金角螺旋初始分布，避免不同类型节点在原点堆叠成毛线球
+        const TYPE_SECTOR_ANGLE = {
+            document: 0,
+            person: (Math.PI * 2) / 6,
+            location: (Math.PI * 4) / 6,
+            organization: (Math.PI * 6) / 6,
+            org: (Math.PI * 6) / 6,
+            concept: (Math.PI * 8) / 6,
+            term: (Math.PI * 8) / 6,
+            tag: (Math.PI * 10) / 6,
+            heading: (Math.PI * 11) / 6
+        };
         const goldenAngle = Math.PI * (3 - Math.sqrt(5));
         for (let i = 0; i < rawNodes.length; i++) {
             const rn = rawNodes[i];
             const degree = Math.max(0, Number(rn.degree ?? rn.Degree ?? 0));
             const weight = Math.max(degree, Number(rn.weight ?? rn.Weight ?? 0));
-            const angle = i * goldenAngle;
-            const spread = 16 * Math.sqrt(i + 1) * (total > 800 ? 0.75 : 1);
+            const baseSector = TYPE_SECTOR_ANGLE[rn.type] ?? 0;
+            const angle = baseSector + (i * goldenAngle) * 0.45;
+            const spread = 24 * Math.sqrt(i + 1) * (total > 800 ? 0.85 : 1);
             const node = {
                 id: rn.id,
                 title: rn.title || rn.id,
                 type: rn.type || 'document',
                 degree,
                 weight,
-                mass: 1 + Math.log2(degree + 1) * 0.55,
+                mass: 1 + Math.sqrt(degree) * 0.75,
                 radius: 5,
                 color: NODE_PALETTE[rn.type] || '#64748b',
                 x: Math.cos(angle) * spread,

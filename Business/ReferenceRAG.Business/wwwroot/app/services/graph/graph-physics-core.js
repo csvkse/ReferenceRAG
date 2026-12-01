@@ -9,15 +9,15 @@
 
 export const PHYSICS_DEFAULTS = Object.freeze({
     theta: 0.85,
-    repulsion: 1600,
-    linkDistance: 85,
-    linkStrength: 0.11,
-    gravity: 0.022,
+    repulsion: 3800,
+    linkDistance: 130,
+    linkStrength: 0.14,
+    gravity: 0.015,
     velocityDecay: 0.80,
-    alphaDecay: 0.978,
+    alphaDecay: 0.982,
     alphaMin: 0.025,
-    pbdIterations: 2,
-    pbdStrength: 0.65
+    pbdIterations: 3,
+    pbdStrength: 0.72
 });
 
 function createQuadNode(cx, cy, half) {
@@ -193,12 +193,16 @@ export function stepGraphPhysics(nodes, edges, edgeWeights, simState, cfg = PHYS
     const repAlpha = cfg.repulsion * alpha;
     const thetaSq = cfg.theta * cfg.theta;
     for (let i = 0; i < nodes.length; i++) {
-        if (!nodes[i].pinned) {
-            applyBarnesHutRepulsion(root, nodes[i], repAlpha, thetaSq);
+        const n = nodes[i];
+        if (!n.pinned) {
+            const deg = n.degree || 0;
+            // ForceAtlas2 度数加权斥力：Hub 节点推开周围集群，度<=1 的叶节点减弱外部斥力以消除外围散点圆环
+            const degScale = deg <= 1 ? 0.45 : (1 + Math.min(3.0, Math.sqrt(deg) * 0.35));
+            applyBarnesHutRepulsion(root, n, repAlpha * degScale, thetaSq);
         }
     }
 
-    // 2. Hub 度数自适应弹簧引力
+    // 2. ForceAtlas2-LinLog 对数弹簧引力 + 叶节点强吸附（消除中心毛线球与外围孤立环）
     const kLink = cfg.linkStrength * alpha;
     const isFlatEdges = ArrayBuffer.isView(edges) || (edges.length > 0 && typeof edges[0] === 'number');
     const edgeCount = isFlatEdges ? (edges.length >> 1) : edges.length;
@@ -211,12 +215,20 @@ export function stepGraphPhysics(nodes, edges, edgeWeights, simState, cfg = PHYS
         const dy = dst.y - src.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
         const w = edgeWeights ? (edgeWeights[i] || 1) : (edges[i]?.weight || 1);
-        const wFactor = 1 + Math.min(1.6, Math.log10(w + 1) * 0.65);
-        const maxDeg = Math.max(src.degree || 0, dst.degree || 0);
-        const targetDist = cfg.linkDistance + Math.sqrt(maxDeg) * 13 + ((src.radius || 5) + (dst.radius || 5)) * 0.6;
-        const diff = (dist - targetDist) / dist;
-        const fx = dx * diff * kLink * wFactor;
-        const fy = dy * diff * kLink * wFactor;
+        const wFactor = 1 + Math.min(1.4, Math.log10(w + 1) * 0.55);
+        const srcDeg = src.degree || 0;
+        const dstDeg = dst.degree || 0;
+        const maxDeg = Math.max(srcDeg, dstDeg);
+        const minDeg = Math.min(srcDeg, dstDeg);
+        const targetDist = cfg.linkDistance + Math.sqrt(maxDeg) * 16 + ((src.radius || 5) + (dst.radius || 5)) * 0.8;
+        // LinLog 平滑引力：远距时按对数增长而非线性暴涨，允许不同社区自然分离成岛屿
+        const rawDiff = dist - targetDist;
+        const diff = rawDiff > 0
+            ? (Math.log(1 + rawDiff) / Math.log(1 + targetDist + 24)) * (targetDist / dist)
+            : (rawDiff / dist);
+        const leafTether = minDeg <= 1 ? 1.75 : 1.0;
+        const fx = dx * diff * kLink * wFactor * leafTether;
+        const fy = dy * diff * kLink * wFactor * leafTether;
         if (!src.pinned) {
             const invM = 1 / (src.mass || 1);
             src.vx += fx * invM;
