@@ -55,10 +55,64 @@ public class IndexJobsController : ControllerBase
         ErrorMessage = job.ErrorMessage,
         Phase = job.StateMachine?.CurrentPhase.ToString() ?? job.Status.ToString(),
         TargetResource = job.Request?.Sources?.Count == 1 ? $"source:{job.Request.Sources[0]}" : "global",
-        JobType = job.Request?.Rechunk == true ? "Rechunk" : (job.Request?.VectorOnly == true ? "VectorOnly" : (job.Request?.Force == true ? "FullRebuild" : "Incremental"))
+        JobType = job.Request?.Rechunk == true ? "重新切片" : (job.Request?.VectorOnly == true ? "向量重构" : (job.Request?.Force == true ? "全量重建" : "增量同步"))
     };
 
-    private static IndexJobResponse MapKbJobToResponse(JobDefinition job)
+    private async Task<(Dictionary<string, string> KbNames, Dictionary<string, string> ConnNames)> BuildTargetLookupAsync()
+    {
+        var kbNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var connNames = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        if (_catalogStore == null) return (kbNames, connNames);
+
+        var kbs = await _catalogStore.ListKnowledgeBasesAsync();
+        foreach (var kb in kbs)
+        {
+            kbNames[kb.Id] = kb.Name;
+            var conns = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(kb.Id);
+            foreach (var c in conns)
+            {
+                var label = !string.IsNullOrWhiteSpace(c.TargetPath)
+                    ? Path.GetFileName(c.TargetPath.TrimEnd('/', '\\'))
+                    : c.Kind;
+                if (string.IsNullOrWhiteSpace(label)) label = c.Id;
+                connNames[c.Id] = label;
+            }
+        }
+        return (kbNames, connNames);
+    }
+
+    private static string ResolveJobTargetLabel(
+        JobDefinition job,
+        IReadOnlyDictionary<string, string>? kbNames,
+        IReadOnlyDictionary<string, string>? connNames)
+    {
+        if (string.IsNullOrWhiteSpace(job.KnowledgeBaseId)) return "全量知识库";
+
+        var kbName = kbNames != null && kbNames.TryGetValue(job.KnowledgeBaseId, out var name)
+            ? name
+            : null;
+
+        string? connName = null;
+        if (!string.IsNullOrWhiteSpace(job.IdempotencyKey) && connNames != null)
+        {
+            var parts = job.IdempotencyKey.Split(':');
+            if (parts.Length >= 2 && connNames.TryGetValue(parts[1], out var cn))
+            {
+                connName = cn;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(kbName) && !string.IsNullOrWhiteSpace(connName))
+            return $"{kbName} · {connName} ({job.KnowledgeBaseId})";
+        if (!string.IsNullOrWhiteSpace(kbName))
+            return $"{kbName} ({job.KnowledgeBaseId})";
+        return job.KnowledgeBaseId;
+    }
+
+    private static IndexJobResponse MapKbJobToResponse(
+        JobDefinition job,
+        IReadOnlyDictionary<string, string>? kbNames = null,
+        IReadOnlyDictionary<string, string>? connNames = null)
     {
         var isFinished = job.Status is JobStatus.Succeeded or JobStatus.PartiallySucceeded or JobStatus.Failed or JobStatus.Cancelled;
         var statusStr = job.Status switch
@@ -107,7 +161,7 @@ public class IndexJobsController : ControllerBase
         {
             JobId = job.Id,
             Status = statusStr,
-            Sources = new List<string> { string.IsNullOrEmpty(job.KnowledgeBaseId) ? "全量知识库" : job.KnowledgeBaseId },
+            Sources = new List<string> { ResolveJobTargetLabel(job, kbNames, connNames) },
             Force = false,
             TotalFiles = job.TotalUnits,
             ProcessedFiles = job.ProcessedUnits,
@@ -153,10 +207,11 @@ public class IndexJobsController : ControllerBase
         var list = _indexService.ActiveJobs.Values.Select(ToResponse).ToList();
         if (_catalogStore != null)
         {
+            var (kbNames, connNames) = await BuildTargetLookupAsync();
             var kbJobs = await _catalogStore.ListJobsAsync();
             var activeKb = kbJobs
                 .Where(j => j.Status is JobStatus.Queued or JobStatus.Running or JobStatus.WaitingForInput or JobStatus.Cancelling)
-                .Select(MapKbJobToResponse);
+                .Select(j => MapKbJobToResponse(j, kbNames, connNames));
             list.AddRange(activeKb);
         }
         return Ok(list);
@@ -170,13 +225,14 @@ public class IndexJobsController : ControllerBase
         var history = _indexService.CompletedJobs.Select(ToResponse).ToList();
         if (_catalogStore != null)
         {
+            var (kbNames, connNames) = await BuildTargetLookupAsync();
             var kbJobs = await _catalogStore.ListJobsAsync();
             active.AddRange(kbJobs
                 .Where(j => j.Status is JobStatus.Queued or JobStatus.Running or JobStatus.WaitingForInput or JobStatus.Cancelling)
-                .Select(MapKbJobToResponse));
+                .Select(j => MapKbJobToResponse(j, kbNames, connNames)));
             history.AddRange(kbJobs
                 .Where(j => j.Status is JobStatus.Succeeded or JobStatus.PartiallySucceeded or JobStatus.Failed or JobStatus.Cancelled)
-                .Select(MapKbJobToResponse));
+                .Select(j => MapKbJobToResponse(j, kbNames, connNames)));
         }
 
         return Ok(new AllJobsResponse
@@ -193,10 +249,11 @@ public class IndexJobsController : ControllerBase
         var history = _indexService.CompletedJobs.Select(ToResponse).ToList();
         if (_catalogStore != null)
         {
+            var (kbNames, connNames) = await BuildTargetLookupAsync();
             var kbJobs = await _catalogStore.ListJobsAsync();
             history.AddRange(kbJobs
                 .Where(j => j.Status is JobStatus.Succeeded or JobStatus.PartiallySucceeded or JobStatus.Failed or JobStatus.Cancelled)
-                .Select(MapKbJobToResponse));
+                .Select(j => MapKbJobToResponse(j, kbNames, connNames)));
         }
         return Ok(history.OrderByDescending(j => j.EndTime ?? j.StartTime).Take(50).ToList());
     }
