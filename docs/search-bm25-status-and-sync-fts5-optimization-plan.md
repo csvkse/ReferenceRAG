@@ -84,3 +84,15 @@
    - **目标**：对已对齐代次的 `SqliteKnowledgeBaseStore` 连续调用两次 `BackfillLexicalIndexAsync`，验证第二次 `processed == 0` 且在 `O(1)` 时间内返回（`< 20 ms`），不触发 `OPTIMIZE`。
 3. **门禁 3：`AIQueryStatus_AggregatesKnowledgeBaseLexicalIndexWhenLegacyBm25Empty`**
    - **目标**：当旧版 `_bm25Store` 为空而 `IKnowledgeBaseStorageManager` 存在已索引词法库时，`/api/ai/status` 必须返回 `Bm25HasIndex = true` 且 `Bm25IndexedDocuments > 0`。
+
+---
+
+## 5. 正式环境部署、清空重建与实测验收
+
+1. **门禁与回归测试**：`SyncAndLexicalStatusGateTests`、`EndpointScopeParityGateTests`、`NerCurationTests` 共 12 项测试全部通过（`0` 失败）。
+2. **正式环境清空与重建**：
+   - 使用 `referencerag:dev-rocm` 镜像重建正式容器 `reference-rag`（端口 `5123`）。
+   - 停止容器并清理全部知识库历史数据（`/app/data/kbs/*/kb.db*`），重启后为「小说」「Notes」「默认知识库」触发全量同步重建。
+3. **实测指标对比**：
+   - **`/api/ai/status`**：`Bm25HasIndex` 从 `false`（`0`）恢复为 `true`（`Bm25IndexedDocuments: 174` 随同步持续增长）。
+   - **同步速度与磁盘体积**：`小说` 首个连接器（`264/264`）约 30 秒完成（`kb.db` `197MB`、`kb.db-wal` `41MB`，彻底消除 11 GB / 1.1 TB I/O 膨胀）；`Notes` 同步速度约 `25 文件/秒`（45 秒内从 `45/6786` 推进至 `1195/6786`）。
