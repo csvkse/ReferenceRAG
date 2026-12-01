@@ -304,6 +304,12 @@ public interface ICatalogStore
 
     Task<bool> DeleteChunkingSpecAsync(string specId, CancellationToken ct = default);
 
+    Task<IReadOnlyDictionary<string, int>> GetChunkingSpecReferenceCountsAsync(CancellationToken ct = default);
+
+    Task<ChunkingSpecDefaults> GetChunkingDefaultsAsync(CancellationToken ct = default);
+
+    Task SaveChunkingDefaultsAsync(ChunkingSpecDefaults defaults, CancellationToken ct = default);
+
     Task<string?> GetComponentConfigAsync(string componentKey, CancellationToken ct = default);
 
     Task SaveComponentConfigAsync(string componentKey, string configJson, CancellationToken ct = default);

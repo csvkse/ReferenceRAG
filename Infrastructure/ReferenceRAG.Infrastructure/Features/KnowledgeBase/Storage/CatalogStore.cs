@@ -79,18 +79,21 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     preserve_code_blocks INTEGER NOT NULL DEFAULT 1,
                     preserve_tables INTEGER NOT NULL DEFAULT 1,
                     preserve_headings INTEGER NOT NULL DEFAULT 1,
+                    display_name TEXT NOT NULL DEFAULT '',
+                    description TEXT NOT NULL DEFAULT '',
+                    is_builtin INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL
                 );
 
-                INSERT OR IGNORE INTO chunking_specs (id, mode, strategy_type, adaptive_level, max_tokens, min_tokens, overlap_tokens, target_window_utilization_percent, preserve_code_blocks, preserve_tables, preserve_headings, created_at)
+                INSERT OR IGNORE INTO chunking_specs (id, mode, strategy_type, adaptive_level, max_tokens, min_tokens, overlap_tokens, target_window_utilization_percent, preserve_code_blocks, preserve_tables, preserve_headings, display_name, description, is_builtin, created_at)
                 VALUES 
-                    ('spec_chunk_default', 'Adaptive', 'Balanced', 'Level2', 512, 50, 50, 70, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_code_first', 'Adaptive', 'CodeFirst', 'Level2', 1024, 60, 80, 75, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_precision_dense', 'Adaptive', 'PrecisionDense', 'Level2', 256, 30, 30, 80, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_narrative', 'Adaptive', 'DeepNarrative', 'Level2', 1500, 100, 150, 70, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_lexical_paragraph', 'Adaptive', 'DiscourseParagraph', 'Level2', 800, 80, 0, 80, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_lexical_dense', 'Adaptive', 'SlidingWindow', 'Level2', 400, 50, 40, 75, 1, 1, 1, datetime('now')),
-                    ('spec_chunk_lexical_code', 'Adaptive', 'CodeFirst', 'Level2', 1200, 100, 0, 85, 1, 1, 1, datetime('now'));
+                    ('spec_chunk_default', 'Adaptive', 'Balanced', 'Level2', 512, 50, 50, 70, 1, 1, 1, '通用平衡 (Balanced)', '兼顾精准命中与上下文完整度，适合绝大多数常规知识库', 1, datetime('now')),
+                    ('spec_chunk_code_first', 'Adaptive', 'CodeFirst', 'Level2', 1024, 60, 80, 75, 1, 1, 1, '代码优先·含重叠 (CodeFirst)', '大窗口保护完整代码块与 Markdown 结构，含 80 tokens 重叠', 1, datetime('now')),
+                    ('spec_chunk_precision_dense', 'Adaptive', 'PrecisionDense', 'Level2', 256, 30, 30, 80, 1, 1, 1, '高密度事实问答 (PrecisionDense)', '细粒度切片与高局部关键词密度，适合短问短答', 1, datetime('now')),
+                    ('spec_chunk_narrative', 'Adaptive', 'DeepNarrative', 'Level2', 1500, 100, 150, 70, 1, 1, 1, '长篇叙事自适应 (DeepNarrative)', '大段落连续上下文与剧情连贯保护，适合长篇小说与长文', 1, datetime('now')),
+                    ('spec_chunk_lexical_paragraph', 'Adaptive', 'DiscourseParagraph', 'Level2', 800, 80, 0, 80, 1, 1, 1, '段落自然凝聚 (DiscourseParagraph)', '按自然段边界聚合到 800 tokens，零重叠无冗余（纯词法推荐）', 1, datetime('now')),
+                    ('spec_chunk_lexical_dense', 'Adaptive', 'SlidingWindow', 'Level2', 400, 50, 40, 75, 1, 1, 1, '紧凑滑动窗口 (SlidingWindow)', '400 tokens 紧凑窗口配合 40 tokens 重叠，适合笔记与中等文档', 1, datetime('now')),
+                    ('spec_chunk_lexical_code', 'Adaptive', 'CodeFirst', 'Level2', 1200, 100, 0, 85, 1, 1, 1, '代码优先·无重叠 (CodeFirst)', '1200 tokens 大窗口保护代码结构且零重叠，降低纯词法存储膨胀', 1, datetime('now'));
 
                 CREATE TABLE IF NOT EXISTS connectors (
                     id TEXT PRIMARY KEY,
@@ -174,6 +177,37 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                 await alterCmd.ExecuteNonQueryAsync(ct);
             }
             catch (SqliteException) { /* column exists */ }
+
+            foreach (var colSql in new[]
+            {
+                "ALTER TABLE chunking_specs ADD COLUMN display_name TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE chunking_specs ADD COLUMN description TEXT NOT NULL DEFAULT '';",
+                "ALTER TABLE chunking_specs ADD COLUMN is_builtin INTEGER NOT NULL DEFAULT 0;"
+            })
+            {
+                try
+                {
+                    using var alterSpecCmd = conn.CreateCommand();
+                    alterSpecCmd.CommandText = colSql;
+                    await alterSpecCmd.ExecuteNonQueryAsync(ct);
+                }
+                catch (SqliteException) { /* column exists */ }
+            }
+
+            // 回填内置预设的展示元数据（幂等）
+            using (var seedMetaCmd = conn.CreateCommand())
+            {
+                seedMetaCmd.CommandText = @"
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '通用平衡 (Balanced)', description = '兼顾精准命中与上下文完整度，适合绝大多数常规知识库' WHERE id = 'spec_chunk_default' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '代码优先·含重叠 (CodeFirst)', description = '大窗口保护完整代码块与 Markdown 结构，含 80 tokens 重叠' WHERE id = 'spec_chunk_code_first' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '高密度事实问答 (PrecisionDense)', description = '细粒度切片与高局部关键词密度，适合短问短答' WHERE id = 'spec_chunk_precision_dense' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '长篇叙事自适应 (DeepNarrative)', description = '大段落连续上下文与剧情连贯保护，适合长篇小说与长文' WHERE id = 'spec_chunk_narrative' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '段落自然凝聚 (DiscourseParagraph)', description = '按自然段边界聚合到 800 tokens，零重叠无冗余（纯词法推荐）' WHERE id = 'spec_chunk_lexical_paragraph' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '紧凑滑动窗口 (SlidingWindow)', description = '400 tokens 紧凑窗口配合 40 tokens 重叠，适合笔记与中等文档' WHERE id = 'spec_chunk_lexical_dense' AND (display_name = '' OR is_builtin = 0);
+                    UPDATE chunking_specs SET is_builtin = 1, display_name = '代码优先·无重叠 (CodeFirst)', description = '1200 tokens 大窗口保护代码结构且零重叠，降低纯词法存储膨胀' WHERE id = 'spec_chunk_lexical_code' AND (display_name = '' OR is_builtin = 0);
+                ";
+                await seedMetaCmd.ExecuteNonQueryAsync(ct);
+            }
 
             // 连接器路径唯一性：允许同一物理路径挂到多个知识库，但同一知识库内路径唯一。
             // path_key = 统一斜杠 + 去尾斜杠 + 小写，作为去重键。
@@ -849,11 +883,12 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                 INSERT INTO chunking_specs (
                     id, mode, strategy_type, adaptive_level, max_tokens, min_tokens,
                     overlap_tokens, target_window_utilization_percent, preserve_code_blocks,
-                    preserve_tables, preserve_headings, created_at
+                    preserve_tables, preserve_headings, display_name, description, is_builtin, created_at
                 )
                 VALUES (
                     @id, @mode, @strategy_type, @adaptive_level, @max_tokens, @min_tokens,
-                    @overlap_tokens, @util_pct, @code_blocks, @tables, @headings, datetime('now')
+                    @overlap_tokens, @util_pct, @code_blocks, @tables, @headings,
+                    @display_name, @description, @is_builtin, datetime('now')
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     mode = excluded.mode,
@@ -865,7 +900,9 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     target_window_utilization_percent = excluded.target_window_utilization_percent,
                     preserve_code_blocks = excluded.preserve_code_blocks,
                     preserve_tables = excluded.preserve_tables,
-                    preserve_headings = excluded.preserve_headings;
+                    preserve_headings = excluded.preserve_headings,
+                    display_name = CASE WHEN excluded.display_name <> '' THEN excluded.display_name ELSE chunking_specs.display_name END,
+                    description = CASE WHEN excluded.description <> '' THEN excluded.description ELSE chunking_specs.description END;
             ";
             cmd.Parameters.AddWithValue("@id", spec.Id);
             cmd.Parameters.AddWithValue("@mode", spec.Mode);
@@ -878,6 +915,9 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.Parameters.AddWithValue("@code_blocks", spec.PreserveCodeBlocks ? 1 : 0);
             cmd.Parameters.AddWithValue("@tables", spec.PreserveTables ? 1 : 0);
             cmd.Parameters.AddWithValue("@headings", spec.PreserveHeadings ? 1 : 0);
+            cmd.Parameters.AddWithValue("@display_name", spec.DisplayName ?? string.Empty);
+            cmd.Parameters.AddWithValue("@description", spec.Description ?? string.Empty);
+            cmd.Parameters.AddWithValue("@is_builtin", spec.IsBuiltin ? 1 : 0);
             await cmd.ExecuteNonQueryAsync(ct);
         }
         finally
@@ -885,6 +925,22 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             _gate.Release();
         }
     }
+
+    private static ChunkingSpec ReadChunkingSpec(SqliteDataReader reader) => new(
+        Id: reader.GetString(0),
+        Mode: reader.GetString(1),
+        StrategyType: reader.GetString(2),
+        AdaptiveLevel: reader.GetString(3),
+        MaxTokens: reader.GetInt32(4),
+        MinTokens: reader.GetInt32(5),
+        OverlapTokens: reader.GetInt32(6),
+        TargetWindowUtilizationPercent: reader.GetInt32(7),
+        PreserveCodeBlocks: reader.GetInt32(8) == 1,
+        PreserveTables: reader.GetInt32(9) == 1,
+        PreserveHeadings: reader.GetInt32(10) == 1,
+        DisplayName: reader.IsDBNull(11) ? string.Empty : reader.GetString(11),
+        Description: reader.IsDBNull(12) ? string.Empty : reader.GetString(12),
+        IsBuiltin: !reader.IsDBNull(13) && reader.GetInt32(13) == 1);
 
     public async Task<ChunkingSpec?> GetChunkingSpecAsync(string id, CancellationToken ct = default)
     {
@@ -894,29 +950,13 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         cmd.CommandText = @"
             SELECT id, mode, strategy_type, adaptive_level, max_tokens, min_tokens,
                    overlap_tokens, target_window_utilization_percent, preserve_code_blocks,
-                   preserve_tables, preserve_headings
+                   preserve_tables, preserve_headings, display_name, description, is_builtin
             FROM chunking_specs
             WHERE id = @id;
         ";
         cmd.Parameters.AddWithValue("@id", id);
         using var reader = await cmd.ExecuteReaderAsync(ct);
-        if (await reader.ReadAsync(ct))
-        {
-            return new ChunkingSpec(
-                Id: reader.GetString(0),
-                Mode: reader.GetString(1),
-                StrategyType: reader.GetString(2),
-                AdaptiveLevel: reader.GetString(3),
-                MaxTokens: reader.GetInt32(4),
-                MinTokens: reader.GetInt32(5),
-                OverlapTokens: reader.GetInt32(6),
-                TargetWindowUtilizationPercent: reader.GetInt32(7),
-                PreserveCodeBlocks: reader.GetInt32(8) == 1,
-                PreserveTables: reader.GetInt32(9) == 1,
-                PreserveHeadings: reader.GetInt32(10) == 1
-            );
-        }
-        return null;
+        return await reader.ReadAsync(ct) ? ReadChunkingSpec(reader) : null;
     }
 
     public async Task<IReadOnlyList<ChunkingSpec>> ListChunkingSpecsAsync(CancellationToken ct = default)
@@ -927,29 +967,67 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         cmd.CommandText = @"
             SELECT id, mode, strategy_type, adaptive_level, max_tokens, min_tokens,
                    overlap_tokens, target_window_utilization_percent, preserve_code_blocks,
-                   preserve_tables, preserve_headings
+                   preserve_tables, preserve_headings, display_name, description, is_builtin
             FROM chunking_specs
-            ORDER BY id ASC;
+            ORDER BY is_builtin DESC, max_tokens ASC, id ASC;
         ";
         using var reader = await cmd.ExecuteReaderAsync(ct);
         var list = new List<ChunkingSpec>();
         while (await reader.ReadAsync(ct))
         {
-            list.Add(new ChunkingSpec(
-                Id: reader.GetString(0),
-                Mode: reader.GetString(1),
-                StrategyType: reader.GetString(2),
-                AdaptiveLevel: reader.GetString(3),
-                MaxTokens: reader.GetInt32(4),
-                MinTokens: reader.GetInt32(5),
-                OverlapTokens: reader.GetInt32(6),
-                TargetWindowUtilizationPercent: reader.GetInt32(7),
-                PreserveCodeBlocks: reader.GetInt32(8) == 1,
-                PreserveTables: reader.GetInt32(9) == 1,
-                PreserveHeadings: reader.GetInt32(10) == 1
-            ));
+            list.Add(ReadChunkingSpec(reader));
         }
         return list;
+    }
+
+    public async Task<IReadOnlyDictionary<string, int>> GetChunkingSpecReferenceCountsAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT chunking_spec_id, COUNT(*)
+            FROM knowledge_bases
+            GROUP BY chunking_spec_id;
+        ";
+        var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            if (!reader.IsDBNull(0))
+                counts[reader.GetString(0)] = reader.GetInt32(1);
+        }
+        return counts;
+    }
+
+    private const string ChunkingDefaultsComponentKey = "chunking.defaults";
+
+    public async Task<ChunkingSpecDefaults> GetChunkingDefaultsAsync(CancellationToken ct = default)
+    {
+        var json = await GetComponentConfigAsync(ChunkingDefaultsComponentKey, ct);
+        if (!string.IsNullOrWhiteSpace(json))
+        {
+            try
+            {
+                var parsed = System.Text.Json.JsonSerializer.Deserialize<ChunkingSpecDefaults>(json);
+                if (parsed != null)
+                {
+                    return new ChunkingSpecDefaults(
+                        string.IsNullOrWhiteSpace(parsed.DefaultDenseSpecId) ? "spec_chunk_default" : parsed.DefaultDenseSpecId,
+                        string.IsNullOrWhiteSpace(parsed.DefaultLexicalSpecId) ? "spec_chunk_lexical_paragraph" : parsed.DefaultLexicalSpecId);
+                }
+            }
+            catch { /* fallback to built-in defaults */ }
+        }
+        return new ChunkingSpecDefaults();
+    }
+
+    public Task SaveChunkingDefaultsAsync(ChunkingSpecDefaults defaults, CancellationToken ct = default)
+    {
+        var normalized = new ChunkingSpecDefaults(
+            string.IsNullOrWhiteSpace(defaults.DefaultDenseSpecId) ? "spec_chunk_default" : defaults.DefaultDenseSpecId.Trim(),
+            string.IsNullOrWhiteSpace(defaults.DefaultLexicalSpecId) ? "spec_chunk_lexical_paragraph" : defaults.DefaultLexicalSpecId.Trim());
+        return SaveComponentConfigAsync(ChunkingDefaultsComponentKey, System.Text.Json.JsonSerializer.Serialize(normalized), ct);
     }
 
     public async Task<bool> DeleteChunkingSpecAsync(string specId, CancellationToken ct = default)

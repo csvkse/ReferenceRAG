@@ -346,10 +346,36 @@ public class KnowledgeBasesController : ControllerBase
 
     // ==================== ChunkingSpec 分段规格管理 ====================
     [HttpGet("chunking-specs")]
-    public async Task<ActionResult<IReadOnlyList<ChunkingSpec>>> ListChunkingSpecs(CancellationToken ct)
+    public async Task<ActionResult<IReadOnlyList<ChunkingSpecView>>> ListChunkingSpecs(
+        [FromQuery] bool includeLegacy = false,
+        CancellationToken ct = default)
     {
-        var list = await _kbService.ListChunkingSpecsAsync(ct);
+        var list = await _kbService.ListChunkingSpecViewsAsync(includeLegacy, ct);
         return Ok(list);
+    }
+
+    [HttpGet("chunking-specs/defaults")]
+    public async Task<ActionResult<ChunkingSpecDefaults>> GetChunkingDefaults(CancellationToken ct)
+    {
+        var defaults = await _kbService.GetChunkingDefaultsAsync(ct);
+        return Ok(defaults);
+    }
+
+    [RequireScope("sources:write", "Execute")]
+    [HttpPut("chunking-specs/defaults")]
+    public async Task<ActionResult<ChunkingSpecDefaults>> SaveChunkingDefaults(
+        [FromBody] ChunkingSpecDefaults defaults,
+        CancellationToken ct)
+    {
+        try
+        {
+            var saved = await _kbService.SaveChunkingDefaultsAsync(defaults, ct);
+            return Ok(saved);
+        }
+        catch (KeyNotFoundException ex)
+        {
+            return NotFound(new { message = ex.Message });
+        }
     }
 
     [HttpGet("chunking-specs/{specId}")]
@@ -369,9 +395,16 @@ public class KnowledgeBasesController : ControllerBase
         if (string.IsNullOrWhiteSpace(spec.StrategyType))
             return BadRequest(new { message = "StrategyType 不能为空" });
         var id = string.IsNullOrWhiteSpace(spec.Id) ? $"spec_chunk_{Guid.NewGuid():N}"[..18] : spec.Id.Trim();
-        var target = spec with { Id = id };
-        await _kbService.SaveChunkingSpecAsync(target, ct);
-        return Ok(target);
+        var target = spec with { Id = id, IsBuiltin = false };
+        try
+        {
+            await _kbService.SaveChunkingSpecAsync(target, ct);
+            return Ok(target);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [RequireScope("sources:write", "Execute")]
@@ -382,8 +415,15 @@ public class KnowledgeBasesController : ControllerBase
         CancellationToken ct)
     {
         var target = spec with { Id = specId };
-        await _kbService.SaveChunkingSpecAsync(target, ct);
-        return Ok(target);
+        try
+        {
+            await _kbService.SaveChunkingSpecAsync(target, ct);
+            return Ok(target);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
     }
 
     [RequireScope("sources:write", "Dangerous")]
@@ -392,9 +432,16 @@ public class KnowledgeBasesController : ControllerBase
         string specId,
         CancellationToken ct)
     {
-        var success = await _kbService.DeleteChunkingSpecAsync(specId, ct);
-        if (!success) return NotFound(new { message = $"分段规格不存在: {specId}" });
-        return NoContent();
+        try
+        {
+            var success = await _kbService.DeleteChunkingSpecAsync(specId, ct);
+            if (!success) return NotFound(new { message = $"分段规格不存在: {specId}" });
+            return NoContent();
+        }
+        catch (KnowledgeBaseJobConflictException ex)
+        {
+            return Conflict(new { message = ex.Message });
+        }
     }
 
     // ==================== 词法倒排索引状态与手动补齐 ====================

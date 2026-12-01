@@ -61,7 +61,32 @@ public sealed record ChunkingSpec(
     int TargetWindowUtilizationPercent = 70,
     bool PreserveCodeBlocks = true,
     bool PreserveTables = true,
-    bool PreserveHeadings = true);
+    bool PreserveHeadings = true,
+    string DisplayName = "",
+    string Description = "",
+    bool IsBuiltin = false);
+
+public sealed record ChunkingSpecDefaults(
+    string DefaultDenseSpecId = "spec_chunk_default",
+    string DefaultLexicalSpecId = "spec_chunk_lexical_paragraph");
+
+public sealed record ChunkingSpecView(
+    string Id,
+    string DisplayName,
+    string Description,
+    string Mode,
+    string StrategyType,
+    string AdaptiveLevel,
+    int MaxTokens,
+    int MinTokens,
+    int OverlapTokens,
+    int TargetWindowUtilizationPercent,
+    bool PreserveCodeBlocks,
+    bool PreserveTables,
+    bool PreserveHeadings,
+    bool IsBuiltin,
+    bool IsLegacySnapshot,
+    int ReferencedKbCount);
 
 /// <summary>
 /// 知识库配置偏离状态

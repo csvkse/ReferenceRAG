@@ -35,11 +35,17 @@ public interface IKnowledgeBaseService
 
     Task<IReadOnlyList<ChunkingSpec>> ListChunkingSpecsAsync(CancellationToken ct = default);
 
+    Task<IReadOnlyList<ChunkingSpecView>> ListChunkingSpecViewsAsync(bool includeLegacy = false, CancellationToken ct = default);
+
     Task<ChunkingSpec?> GetChunkingSpecAsync(string id, CancellationToken ct = default);
 
     Task SaveChunkingSpecAsync(ChunkingSpec spec, CancellationToken ct = default);
 
     Task<bool> DeleteChunkingSpecAsync(string specId, CancellationToken ct = default);
+
+    Task<ChunkingSpecDefaults> GetChunkingDefaultsAsync(CancellationToken ct = default);
+
+    Task<ChunkingSpecDefaults> SaveChunkingDefaultsAsync(ChunkingSpecDefaults defaults, CancellationToken ct = default);
 
     Task<ConfigDriftResult> CheckConfigDriftAsync(string knowledgeBaseId, CancellationToken ct = default);
 

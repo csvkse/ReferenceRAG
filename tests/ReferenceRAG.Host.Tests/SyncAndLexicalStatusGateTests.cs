@@ -239,4 +239,61 @@ public sealed class SyncAndLexicalStatusGateTests
             root, "Business", "ReferenceRAG.Business", "Features", "KnowledgeBase", "Services", "JobRecoveryService.cs"));
         Assert.Contains("TriggerSyncJobAsync", recoverySource);
     }
+
+    [Fact]
+    public async Task Gate_UnifiedChunkingSpecsAndDefaults_EnforceMetadataAndDeleteGuards()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "refrg_chunk_spec_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var catalog = new ReferenceRAG.Core.Features.KnowledgeBase.Storage.CatalogStore(
+                Path.Combine(tempDir, "catalog.db"));
+            await catalog.InitializeAsync();
+
+            var specs = await catalog.ListChunkingSpecsAsync();
+            Assert.True(specs.Count >= 7);
+            Assert.All(specs.Where(s => s.IsBuiltin), s =>
+            {
+                Assert.False(string.IsNullOrWhiteSpace(s.DisplayName));
+                Assert.False(string.IsNullOrWhiteSpace(s.Description));
+            });
+
+            var defaults = await catalog.GetChunkingDefaultsAsync();
+            Assert.Equal("spec_chunk_default", defaults.DefaultDenseSpecId);
+            Assert.Equal("spec_chunk_lexical_paragraph", defaults.DefaultLexicalSpecId);
+
+            await catalog.SaveChunkingDefaultsAsync(new ChunkingSpecDefaults("spec_chunk_code_first", "spec_chunk_narrative"));
+            var updatedDefaults = await catalog.GetChunkingDefaultsAsync();
+            Assert.Equal("spec_chunk_code_first", updatedDefaults.DefaultDenseSpecId);
+            Assert.Equal("spec_chunk_narrative", updatedDefaults.DefaultLexicalSpecId);
+
+            // 自定义规格 CRUD
+            var custom = new ChunkingSpec(
+                Id: "spec_chunk_custom_test",
+                Mode: "Adaptive",
+                StrategyType: "DeepNarrative",
+                AdaptiveLevel: "Level2",
+                MaxTokens: 1200,
+                MinTokens: 100,
+                OverlapTokens: 0,
+                TargetWindowUtilizationPercent: 80,
+                PreserveCodeBlocks: true,
+                PreserveTables: true,
+                PreserveHeadings: true,
+                DisplayName: "自定义测试规格",
+                Description: "用于单测验证",
+                IsBuiltin: false);
+            await catalog.SaveChunkingSpecAsync(custom);
+            var loaded = await catalog.GetChunkingSpecAsync("spec_chunk_custom_test");
+            Assert.NotNull(loaded);
+            Assert.Equal("自定义测试规格", loaded!.DisplayName);
+            Assert.False(loaded.IsBuiltin);
+            Assert.True(await catalog.DeleteChunkingSpecAsync("spec_chunk_custom_test"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

@@ -10,6 +10,7 @@ import { JobCenter } from '/core/jobs/JobCenter.js';
 import { useAsyncJob } from '/core/jobs/useAsyncJob.js';
 import { createReindexDrawerMachine } from '/core/jobs/ReindexDrawerMachine.js';
 import { normalizeReindexJob, toReindexShape, isTerminalStatus } from '/core/jobs/reindex-model.js';
+import { normalizeChunkingSpec, formatChunkingSpecOptionLabel, formatChunkingSpecSummary, findChunkingSpec } from '/shared/chunking-spec.js';
 import FolderPickerModal from '/app/components/FolderPickerModal.js';
 import FolderReconciliationModal from '/app/components/FolderReconciliationModal.js';
 
@@ -288,17 +289,17 @@ const component = /*@__PURE__*/ _defineComponent({
         const chunkingSpecOptions = computed(() => {
             if (chunkingSpecs.value.length === 0) {
                 return [
-                    { label: '段落自然凝聚 (DiscourseParagraph)', value: 'spec_chunk_lexical_paragraph' },
-                    { label: '均衡自适应 (Balanced) - 默认推荐', value: 'spec_chunk_default' },
-                    { label: '代码优先自适应 (CodeFirst) - 保护 Markdown 与代码块', value: 'spec_chunk_code_first' },
-                    { label: '高密度自适应 (PrecisionDense) - 细粒度事实问答', value: 'spec_chunk_precision_dense' },
-                    { label: '细粒度滑动窗口 (SlidingWindow)', value: 'spec_chunk_lexical_dense' },
-                    { label: '长篇叙事自适应 (DeepNarrative) - 大段落连续上下文', value: 'spec_chunk_narrative' }
+                    { label: '段落自然凝聚 (DiscourseParagraph) · 800 tokens / 重叠 0 / Level2', value: 'spec_chunk_lexical_paragraph' },
+                    { label: '通用平衡 (Balanced) · 512 tokens / 重叠 50 / Level2', value: 'spec_chunk_default' },
+                    { label: '代码优先·含重叠 (CodeFirst) · 1024 tokens / 重叠 80 / Level2', value: 'spec_chunk_code_first' },
+                    { label: '高密度事实问答 (PrecisionDense) · 256 tokens / 重叠 30 / Level2', value: 'spec_chunk_precision_dense' },
+                    { label: '紧凑滑动窗口 (SlidingWindow) · 400 tokens / 重叠 40 / Level2', value: 'spec_chunk_lexical_dense' },
+                    { label: '长篇叙事自适应 (DeepNarrative) · 1500 tokens / 重叠 150 / Level2', value: 'spec_chunk_narrative' },
+                    { label: '代码优先·无重叠 (CodeFirst) · 1200 tokens / 重叠 0 / Level2', value: 'spec_chunk_lexical_code' }
                 ];
             }
-            // 下拉标签同样只呈现策略身份；内部 spec id 交由 tooltip/详情承载。
             return chunkingSpecs.value.map(s => ({
-                label: `${s.strategyType || s.StrategyType || s.id} (${s.mode || s.Mode})`,
+                label: formatChunkingSpecOptionLabel(s),
                 value: s.id || s.Id
             }));
         });
@@ -370,18 +371,20 @@ const component = /*@__PURE__*/ _defineComponent({
             return name ? `${name}${dim ? ` (${dim}d)` : ''}` : '当前全局默认嵌入模型';
         });
 
-        // 分段策略同样存在自动快照（spec_chunk_<kbId>），主标签显示策略名而非裸 ID。
+        const allChunkingSpecs = ref([]);
+        const chunkingDefaults = ref({ defaultDenseSpecId: 'spec_chunk_default', defaultLexicalSpecId: 'spec_chunk_lexical_paragraph' });
+
+        // 统一从规格库解析可读名称与完整参数摘要（兼容存量 spec_chunk_<kbId> 快照）。
         const chunkingSpecLabel = (kb) => {
             const id = kb.chunkingSpecId || 'spec_chunk_default';
-            const spec = chunkingSpecs.value.find(s => (s.id || s.Id) === id);
-            return (spec?.strategyType || spec?.StrategyType) || id;
+            const spec = findChunkingSpec(allChunkingSpecs.value, id) || findChunkingSpec(chunkingSpecs.value, id);
+            return spec?.displayName || id;
         };
 
         const chunkingSpecHint = (kb) => {
             const id = kb.chunkingSpecId || 'spec_chunk_default';
-            const spec = chunkingSpecs.value.find(s => (s.id || s.Id) === id);
-            const max = spec?.maxTokens || spec?.MaxTokens;
-            return max ? `规格 ID：${id} · 上限 ${max} tokens` : `规格 ID：${id}`;
+            const spec = findChunkingSpec(allChunkingSpecs.value, id) || findChunkingSpec(chunkingSpecs.value, id);
+            return spec ? `${formatChunkingSpecSummary(spec)}（${id}）` : `规格 ID：${id}`;
         };
 
         const localSpecs = computed(() => {
@@ -557,11 +560,22 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
-        // 加载分段策略规范
+        // 加载分段策略规范（含历史快照用于存量库详情展示，下拉列表默认过滤历史快照）
         const loadChunkingSpecs = async () => {
             try {
-                const res = await knowledgeBasesApi.getChunkingSpecs();
-                chunkingSpecs.value = res.data || [];
+                const [specsRes, defaultsRes] = await Promise.all([
+                    knowledgeBasesApi.getChunkingSpecs(true),
+                    knowledgeBasesApi.getChunkingDefaults().catch(() => null)
+                ]);
+                const normalized = (specsRes.data || []).map(normalizeChunkingSpec).filter(Boolean);
+                allChunkingSpecs.value = normalized;
+                chunkingSpecs.value = normalized.filter(s => !s.isLegacySnapshot);
+                if (defaultsRes?.data) {
+                    chunkingDefaults.value = {
+                        defaultDenseSpecId: defaultsRes.data.defaultDenseSpecId || defaultsRes.data.DefaultDenseSpecId || 'spec_chunk_default',
+                        defaultLexicalSpecId: defaultsRes.data.defaultLexicalSpecId || defaultsRes.data.DefaultLexicalSpecId || 'spec_chunk_lexical_paragraph'
+                    };
+                }
             } catch (err) {
                 console.warn('获取分段策略失败:', err);
             }
@@ -723,7 +737,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 if (createForm.value.bindingMode === 'lexical') {
                     payload.embeddingSpecId = 'spec_lexical_only';
-                    payload.chunkingSpecId = createForm.value.chunkingSpecId || 'spec_chunk_lexical_paragraph';
+                    payload.chunkingSpecId = createForm.value.chunkingSpecId || chunkingDefaults.value.defaultLexicalSpecId || 'spec_chunk_lexical_paragraph';
                 } else if (createForm.value.bindingMode === 'local') {
                     if (!createForm.value.localSpecId) {
                         message.warning('请选择已就绪的本地模型');
@@ -743,8 +757,8 @@ const component = /*@__PURE__*/ _defineComponent({
                     payload.embeddingSpecId = 'default-spec';
                 }
 
-                // 注入独立分段策略规格
-                payload.chunkingSpecId = payload.chunkingSpecId || createForm.value.chunkingSpecId || 'spec_chunk_default';
+                // 注入独立分段策略规格（使用全局默认指派）
+                payload.chunkingSpecId = payload.chunkingSpecId || createForm.value.chunkingSpecId || chunkingDefaults.value.defaultDenseSpecId || 'spec_chunk_default';
 
                 const res = await knowledgeBasesApi.create(payload);
                 const newKb = res.data;
@@ -946,6 +960,16 @@ const component = /*@__PURE__*/ _defineComponent({
         const rechunkTargetKb = ref(null);
         const selectedRechunkSpecId = ref('');
         const rechunking = ref(false);
+
+        const rechunkCurrentSpec = computed(() => {
+            const id = rechunkTargetKb.value?.chunkingSpecId || 'spec_chunk_default';
+            return findChunkingSpec(allChunkingSpecs.value, id) || findChunkingSpec(chunkingSpecs.value, id);
+        });
+
+        const rechunkTargetSpec = computed(() => {
+            const id = selectedRechunkSpecId.value || 'spec_chunk_default';
+            return findChunkingSpec(allChunkingSpecs.value, id) || findChunkingSpec(chunkingSpecs.value, id);
+        });
 
         const openRechunkModal = (kb) => {
             rechunkTargetKb.value = kb;
@@ -1724,6 +1748,7 @@ const component = /*@__PURE__*/ _defineComponent({
             ocrDocId, handleOcrDoc, isOcrSupportedDoc,
             bindingModeOptions, specById, kbModelLabel, kbModelHint, defaultTemplateModelLabel,
             chunkingSpecLabel, chunkingSpecHint, currentGlobalModel, loadCurrentGlobalModel,
+            rechunkCurrentSpec, rechunkTargetSpec, formatChunkingSpecSummary, chunkingDefaults,
             showCreateModal, creating, fetchingModels, probingDimension, remoteModelOptions, createForm,
             showConnectorDrawer, currentKb, currentConnectors, loadingConnectors, newConnectorPath, newConnectorPattern,
             showFolderPicker, folderPickerTarget, handleFolderSelected, selectInitialDirectory, selectConnectorDirectory,
@@ -2325,13 +2350,28 @@ component.template = `
             </n-tag>
           </n-descriptions-item>
           <n-descriptions-item label="当前分段规格">
-            <n-tag size="small" type="info">{{ rechunkTargetKb?.chunkingSpecId || 'spec_chunk_default' }}</n-tag>
+            <n-space vertical :size="4">
+              <n-space align="center" :size="6">
+                <n-tag size="small" type="info">{{ rechunkCurrentSpec?.displayName || rechunkTargetKb?.chunkingSpecId || 'spec_chunk_default' }}</n-tag>
+                <n-text depth="3" style="font-size: 12px">{{ rechunkTargetKb?.chunkingSpecId || 'spec_chunk_default' }}</n-text>
+              </n-space>
+              <n-text v-if="rechunkCurrentSpec" depth="3" style="font-size: 12px">
+                {{ formatChunkingSpecSummary(rechunkCurrentSpec) }}
+              </n-text>
+            </n-space>
           </n-descriptions-item>
         </n-descriptions>
         <n-form label-placement="top">
           <n-form-item label="目标分段策略预设 (Target Chunking Strategy)" required>
             <n-select v-model:value="selectedRechunkSpecId" :options="chunkingSpecOptions" placeholder="请选择目标分段策略" />
           </n-form-item>
+          <n-card v-if="rechunkTargetSpec" size="small" embedded style="margin-top: 4px;">
+            <n-space vertical :size="4">
+              <n-text strong style="font-size: 12px">{{ rechunkTargetSpec.displayName }}（{{ rechunkTargetSpec.id }}）</n-text>
+              <n-text depth="3" style="font-size: 12px">{{ rechunkTargetSpec.description }}</n-text>
+              <n-text depth="2" style="font-size: 12px">{{ formatChunkingSpecSummary(rechunkTargetSpec) }}</n-text>
+            </n-space>
+          </n-card>
         </n-form>
       </n-space>
       <template #footer>
@@ -2688,7 +2728,11 @@ component.template = `
               <n-list-item v-for="cs in chunkingSpecs" :key="cs.id">
                 <n-space justify="space-between" align="center" style="width: 100%;">
                   <div>
-                    <strong>{{ cs.id }}</strong>
+                    <strong>{{ cs.displayName || cs.id }}</strong>
+                    <n-tag v-if="cs.isBuiltin" size="tiny" type="info" style="margin-left: 6px;">内置</n-tag>
+                    <n-tag v-if="cs.referencedKbCount > 0" size="tiny" type="success" style="margin-left: 4px;">引用 {{ cs.referencedKbCount }}</n-tag>
+                    <n-text depth="3" style="margin-left: 8px; font-size: 12px;">{{ formatChunkingSpecSummary(cs) }}</n-text>
+                  </div>
                     <n-tag size="tiny" type="info" style="margin-left: 6px;">{{ cs.mode }} / {{ cs.strategyType }}</n-tag>
                     <n-text depth="3" style="font-size: 12px; margin-left: 6px;">{{ cs.minTokens }}~{{ cs.maxTokens }} tokens (overlap {{ cs.overlapTokens }})</n-text>
                   </div>

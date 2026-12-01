@@ -138,42 +138,23 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             }
         }
 
-        // 2. 处理 ChunkingSpec 固化快照
+        // 2. 处理 ChunkingSpec 统一绑定（Clean-Break：不再从全局配置生成 spec_chunk_<kbId> 匿名快照）
         string finalChunkingSpecId;
         if (customChunkingSpec != null)
         {
             await _catalog.SaveChunkingSpecAsync(customChunkingSpec, ct);
             finalChunkingSpecId = customChunkingSpec.Id;
         }
-        else if (string.Equals(finalEmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase) &&
-                 (string.IsNullOrWhiteSpace(chunkingSpecId) || chunkingSpecId == "spec_chunk_default"))
+        else if (!string.IsNullOrWhiteSpace(chunkingSpecId))
         {
-            finalChunkingSpecId = "spec_chunk_lexical_paragraph";
-        }
-        else if (!string.IsNullOrWhiteSpace(chunkingSpecId) && chunkingSpecId != "spec_chunk_default")
-        {
-            finalChunkingSpecId = chunkingSpecId;
+            finalChunkingSpecId = chunkingSpecId.Trim();
         }
         else
         {
-            // 原型快照：从全局当前自适应分块配置固化
-            var globalChunk = _configManager?.Load()?.Chunking;
-            var snapshotChunkId = $"spec_chunk_{id}";
-            var snapshotChunkSpec = new ChunkingSpec(
-                Id: snapshotChunkId,
-                Mode: globalChunk?.Mode ?? "Adaptive",
-                StrategyType: globalChunk?.AdaptiveStrategyType ?? "Balanced",
-                AdaptiveLevel: globalChunk?.AdaptiveLevel ?? "Level2",
-                MaxTokens: globalChunk?.MaxTokens > 0 ? globalChunk.MaxTokens : 512,
-                MinTokens: globalChunk?.MinTokens > 0 ? globalChunk.MinTokens : 50,
-                OverlapTokens: globalChunk?.OverlapTokens > 0 ? globalChunk.OverlapTokens : 50,
-                TargetWindowUtilizationPercent: globalChunk?.TargetWindowUtilizationPercent > 0 ? globalChunk.TargetWindowUtilizationPercent : 70,
-                PreserveCodeBlocks: globalChunk?.PreserveCodeBlocks ?? true,
-                PreserveTables: true,
-                PreserveHeadings: globalChunk?.PreserveHeadings ?? true
-            );
-            await _catalog.SaveChunkingSpecAsync(snapshotChunkSpec, ct);
-            finalChunkingSpecId = snapshotChunkId;
+            var defaults = await _catalog.GetChunkingDefaultsAsync(ct);
+            finalChunkingSpecId = string.Equals(finalEmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase)
+                ? defaults.DefaultLexicalSpecId
+                : defaults.DefaultDenseSpecId;
         }
 
         // 校验 ChunkingSpec 与 EmbeddingSpec 的相容性（模型刚性物理上限守卫）
@@ -1566,23 +1547,134 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         return _catalog.ListChunkingSpecsAsync(ct);
     }
 
+    public async Task<IReadOnlyList<ChunkingSpecView>> ListChunkingSpecViewsAsync(bool includeLegacy = false, CancellationToken ct = default)
+    {
+        var specs = await _catalog.ListChunkingSpecsAsync(ct);
+        var refCounts = await _catalog.GetChunkingSpecReferenceCountsAsync(ct);
+        var kbs = await _catalog.ListKnowledgeBasesAsync(ct);
+        var kbIdSet = kbs.Select(k => k.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+        var views = new List<ChunkingSpecView>(specs.Count);
+        foreach (var spec in specs)
+        {
+            var isLegacy = !spec.IsBuiltin
+                && spec.Id.StartsWith("spec_chunk_", StringComparison.OrdinalIgnoreCase)
+                && kbIdSet.Contains(spec.Id["spec_chunk_".Length..]);
+
+            if (!includeLegacy && isLegacy) continue;
+
+            var displayName = !string.IsNullOrWhiteSpace(spec.DisplayName)
+                ? spec.DisplayName
+                : (isLegacy ? $"历史快照 ({spec.StrategyType})" : $"{spec.StrategyType} ({spec.Mode})");
+            var description = !string.IsNullOrWhiteSpace(spec.Description)
+                ? spec.Description
+                : $"Max {spec.MaxTokens} / Min {spec.MinTokens} / 重叠 {spec.OverlapTokens} tokens";
+
+            views.Add(new ChunkingSpecView(
+                Id: spec.Id,
+                DisplayName: displayName,
+                Description: description,
+                Mode: spec.Mode,
+                StrategyType: spec.StrategyType,
+                AdaptiveLevel: spec.AdaptiveLevel,
+                MaxTokens: spec.MaxTokens,
+                MinTokens: spec.MinTokens,
+                OverlapTokens: spec.OverlapTokens,
+                TargetWindowUtilizationPercent: spec.TargetWindowUtilizationPercent,
+                PreserveCodeBlocks: spec.PreserveCodeBlocks,
+                PreserveTables: spec.PreserveTables,
+                PreserveHeadings: spec.PreserveHeadings,
+                IsBuiltin: spec.IsBuiltin,
+                IsLegacySnapshot: isLegacy,
+                ReferencedKbCount: refCounts.TryGetValue(spec.Id, out var count) ? count : 0));
+        }
+
+        return views;
+    }
+
     public Task<ChunkingSpec?> GetChunkingSpecAsync(string id, CancellationToken ct = default)
     {
         return _catalog.GetChunkingSpecAsync(id, ct);
     }
 
-    public Task SaveChunkingSpecAsync(ChunkingSpec spec, CancellationToken ct = default)
+    public async Task SaveChunkingSpecAsync(ChunkingSpec spec, CancellationToken ct = default)
     {
         if (spec.MaxTokens <= 0)
             throw new ArgumentException("分段最大Token数必须大于0", nameof(spec.MaxTokens));
         if (spec.MinTokens < 0 || spec.MinTokens >= spec.MaxTokens)
             throw new ArgumentException("分段最小Token数不能小于0且必须小于最大Token数", nameof(spec.MinTokens));
-        return _catalog.SaveChunkingSpecAsync(spec, ct);
+        if (spec.OverlapTokens < 0 || spec.OverlapTokens >= spec.MaxTokens)
+            throw new ArgumentException("分段重叠Token数不能小于0且必须小于最大Token数", nameof(spec.OverlapTokens));
+
+        var existing = await _catalog.GetChunkingSpecAsync(spec.Id, ct);
+        var normalized = existing != null
+            ? spec with { IsBuiltin = existing.IsBuiltin }
+            : spec with { IsBuiltin = false };
+
+        await _catalog.SaveChunkingSpecAsync(normalized, ct);
+
+        if (existing != null && HasChunkingParameterChange(existing, normalized))
+        {
+            var kbs = await _catalog.ListKnowledgeBasesAsync(ct);
+            foreach (var kb in kbs.Where(k => string.Equals(k.ChunkingSpecId, normalized.Id, StringComparison.OrdinalIgnoreCase)))
+            {
+                await _catalog.SaveKnowledgeBaseAsync(kb with
+                {
+                    DesiredConfigRevision = kb.DesiredConfigRevision + 1,
+                    UpdatedAt = DateTime.UtcNow
+                }, ct);
+            }
+        }
     }
 
-    public Task<bool> DeleteChunkingSpecAsync(string specId, CancellationToken ct = default)
+    private static bool HasChunkingParameterChange(ChunkingSpec a, ChunkingSpec b) =>
+        !string.Equals(a.Mode, b.Mode, StringComparison.OrdinalIgnoreCase)
+        || !string.Equals(a.StrategyType, b.StrategyType, StringComparison.OrdinalIgnoreCase)
+        || !string.Equals(a.AdaptiveLevel, b.AdaptiveLevel, StringComparison.OrdinalIgnoreCase)
+        || a.MaxTokens != b.MaxTokens
+        || a.MinTokens != b.MinTokens
+        || a.OverlapTokens != b.OverlapTokens
+        || a.TargetWindowUtilizationPercent != b.TargetWindowUtilizationPercent
+        || a.PreserveCodeBlocks != b.PreserveCodeBlocks
+        || a.PreserveTables != b.PreserveTables
+        || a.PreserveHeadings != b.PreserveHeadings;
+
+    public async Task<bool> DeleteChunkingSpecAsync(string specId, CancellationToken ct = default)
     {
-        return _catalog.DeleteChunkingSpecAsync(specId, ct);
+        var spec = await _catalog.GetChunkingSpecAsync(specId, ct);
+        if (spec == null) return false;
+        if (spec.IsBuiltin)
+            throw new KnowledgeBaseJobConflictException($"内置分段预设 [{spec.DisplayName}] 不允许删除。");
+
+        var refCounts = await _catalog.GetChunkingSpecReferenceCountsAsync(ct);
+        if (refCounts.TryGetValue(specId, out var count) && count > 0)
+            throw new KnowledgeBaseJobConflictException($"分段规格 [{specId}] 正在被 {count} 个知识库引用，请先切换目标规格后再删除。");
+
+        var defaults = await _catalog.GetChunkingDefaultsAsync(ct);
+        if (string.Equals(defaults.DefaultDenseSpecId, specId, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(defaults.DefaultLexicalSpecId, specId, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new KnowledgeBaseJobConflictException($"分段规格 [{specId}] 当前被设为全局默认规格，请先在设置页更换默认指派后再删除。");
+        }
+
+        return await _catalog.DeleteChunkingSpecAsync(specId, ct);
+    }
+
+    public Task<ChunkingSpecDefaults> GetChunkingDefaultsAsync(CancellationToken ct = default)
+    {
+        return _catalog.GetChunkingDefaultsAsync(ct);
+    }
+
+    public async Task<ChunkingSpecDefaults> SaveChunkingDefaultsAsync(ChunkingSpecDefaults defaults, CancellationToken ct = default)
+    {
+        var denseSpec = await _catalog.GetChunkingSpecAsync(defaults.DefaultDenseSpecId, ct)
+            ?? throw new KeyNotFoundException($"默认向量分段规格不存在: {defaults.DefaultDenseSpecId}");
+        var lexicalSpec = await _catalog.GetChunkingSpecAsync(defaults.DefaultLexicalSpecId, ct)
+            ?? throw new KeyNotFoundException($"默认纯词法分段规格不存在: {defaults.DefaultLexicalSpecId}");
+
+        var normalized = new ChunkingSpecDefaults(denseSpec.Id, lexicalSpec.Id);
+        await _catalog.SaveChunkingDefaultsAsync(normalized, ct);
+        return normalized;
     }
 
     // ==================== 配置漂移与升级诊断 ====================
