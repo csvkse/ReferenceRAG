@@ -669,7 +669,7 @@ const component = /*@__PURE__*/ _defineComponent({
             selectedEncoding.value = val || 'auto';
             windowStrategy.reset();
             const anchorLine = Math.max(1, Number(lineJumpInput.value || targetLine.value || windowStartLine.value || 1));
-            await loadWindow(anchorLine);
+            await loadStreamingWindow(anchorLine, true);
         };
         const desktopSourceScrollRef = ref(null);
         const desktopTocScrollRef = ref(null);
