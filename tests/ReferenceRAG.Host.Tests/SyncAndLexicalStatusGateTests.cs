@@ -116,6 +116,9 @@ public sealed class SyncAndLexicalStatusGateTests
 
                 cmd.CommandText = "SELECT COUNT(*) FROM fts_chunks_lexical;";
                 Assert.True(Convert.ToInt64(await cmd.ExecuteScalarAsync()) > 0);
+
+                cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE name='fts_chunks_lexical_content';";
+                Assert.Equal(0, Convert.ToInt64(await cmd.ExecuteScalarAsync()));
             }
 
             // 2. 验证 CreateChunkAsync 在 embeddingText == text 时存 NULL

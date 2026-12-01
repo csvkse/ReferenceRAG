@@ -351,11 +351,11 @@ public class LexicalBudgetAndCoverageGuardTests
     [Fact]
     public void G8_RecallJoinOrder_MustPinFtsSubqueryAsOuterLoop()
     {
-        const string scoreExpr = "bm25(fts_chunks_lexical, 0.0, 0.0, 5.0, 2.5, 1.0)";
+        const string scoreExpr = "bm25(fts_chunks_lexical, 5.0, 2.5, 1.0)";
         var sql = SqliteKnowledgeBaseStore.BuildLexicalRecallSql(scoreExpr, "fts_chunks_lexical", "", "");
 
         // ① f 与 chunks 之间必须是 CROSS JOIN（顺序约束）；普通 JOIN 会被规划器重排
-        Assert.Contains("CROSS JOIN chunks c ON c.id = f.chunk_id", sql, StringComparison.Ordinal);
+        Assert.Contains("CROSS JOIN chunks c ON c.rowid = f.fts_rowid", sql, StringComparison.Ordinal);
 
         // ② 两阶段形状不能被改回去：候选窗口必须在子查询内部收口
         Assert.Contains("LIMIT @candidates", sql, StringComparison.Ordinal);

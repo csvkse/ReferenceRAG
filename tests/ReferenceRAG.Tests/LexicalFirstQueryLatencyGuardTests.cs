@@ -126,9 +126,9 @@ public class LexicalFirstQueryLatencyGuardTests
             Assert.Equal(0, result.Indexed);   // 快路径：一行都不需要重新分词
 
             Assert.Equal(LexicalIndexStatus.Ready, (await store.GetLexicalIndexStatusAsync()).Status);
-            // 关键：不得产生重复行（FTS5 无唯一约束，重复插入会让检索结果出现同一分块多次）
+            // 关键：不得产生重复行（rowid 与 chunks.rowid 一一对应）
             Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical"));
-            Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical"));
+            Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT rowid) FROM fts_chunks_lexical"));
         }
         finally
         {
@@ -193,17 +193,16 @@ public class LexicalFirstQueryLatencyGuardTests
             await CommitAsync(store, "doc1.md", "chunk_d1", "强制重建应清理历史重复行");
             await CommitAsync(store, "doc2.md", "chunk_d2", "FTS5 无唯一约束容易产生重复");
 
-            // 模拟历史缺陷留下的重复行（同一 chunk_id 出现两次）
+            // 模拟历史残留孤儿行（rowid 指向不存在的分块）
             await ExecuteSqlAsync(dbPath,
-                "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) " +
-                "SELECT chunk_id, document_id, title, heading, text FROM fts_chunks_lexical");
+                "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(9999998, 'ghost', '', '残留'), (9999999, 'ghost', '', '孤儿')");
             Assert.Equal(4, await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical"));
 
             var result = await store.BackfillLexicalIndexAsync(500, null, default, force: true);
             Assert.True(result.Completed, result.Message);
             Assert.Equal(2, result.Indexed);
             Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical"));
-            Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical"));
+            Assert.Equal(2, await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT rowid) FROM fts_chunks_lexical"));
             Assert.Equal(LexicalIndexStatus.Ready, (await store.GetLexicalIndexStatusAsync()).Status);
         }
         finally

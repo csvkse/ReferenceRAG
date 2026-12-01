@@ -359,7 +359,7 @@ public class LexicalQueryDegenerationGuardTests
                 b.BackfillLexicalIndexAsync(500));
 
             var rows = await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical");
-            var distinct = await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical");
+            var distinct = await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT rowid) FROM fts_chunks_lexical");
             var chunks = await ScalarAsync(dbPath, "SELECT COUNT(*) FROM chunks");
 
             Assert.Equal(chunks, rows);
@@ -381,26 +381,23 @@ public class LexicalQueryDegenerationGuardTests
             await store.InitializeAsync();
             await SeedFunctionWordHeavyCorpusAsync(store, 40);
 
-            // 复刻生产形态：整表复制一遍（rowid 偏移一个批次），再塞一条孤儿行
+            // 插入一条孤儿行（rowid 在 chunks 中不存在）
             await ExecuteSqlAsync(dbPath,
-                "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) " +
-                "SELECT chunk_id, document_id, title, heading, text FROM fts_chunks_lexical");
-            await ExecuteSqlAsync(dbPath,
-                "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) " +
-                "VALUES('ghost_chunk','ghost_doc','','','孤儿行')");
+                "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) " +
+                "VALUES(9999999,'ghost','','孤儿行')");
 
             var before = await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical");
-            Assert.Equal(81, before);
+            Assert.Equal(41, before);
 
             var removed = await store.RepairLexicalIndexAsync();
-            Assert.Equal(41, removed);
+            Assert.Equal(1, removed);
 
             var after = await ScalarAsync(dbPath, "SELECT COUNT(*) FROM fts_chunks_lexical");
-            var distinct = await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical");
+            var distinct = await ScalarAsync(dbPath, "SELECT COUNT(DISTINCT rowid) FROM fts_chunks_lexical");
             Assert.Equal(40, after);
             Assert.Equal(after, distinct);
             Assert.Equal(0, await ScalarAsync(dbPath,
-                "SELECT COUNT(*) FROM fts_chunks_lexical WHERE chunk_id = 'ghost_chunk'"));
+                "SELECT COUNT(*) FROM fts_chunks_lexical WHERE rowid = 9999999"));
         }
         finally { Cleanup(dir); }
     }

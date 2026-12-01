@@ -160,11 +160,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
                 -- 词法倒排索引：与 chunks 配合使用，已停写冗余旧表 fts_chunks，避免双写与双倍存储放大。
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
-                    chunk_id UNINDEXED,
-                    document_id UNINDEXED,
                     title,
                     heading,
-                    text
+                    text,
+                    content='',
+                    contentless_delete=1,
+                    detail=column
                 );
 
                 -- 更激进的自动段合并（默认 4）：本表按 200 块/批写入，默认值来不及合并，
@@ -540,7 +541,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             using (var conn = CreateConnection(readOnly: true))
             using (var i = conn.CreateCommand())
             {
-                i.CommandText = "SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical";
+                i.CommandText = "SELECT COUNT(*), COUNT(*) FROM fts_chunks_lexical";
                 using var r = await i.ExecuteReaderAsync(ct);
                 if (await r.ReadAsync(ct))
                 {
@@ -674,7 +675,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             using var cmd = conn.CreateCommand();
             cmd.CommandText = @"
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
-                    chunk_id UNINDEXED, document_id UNINDEXED, title, heading, text
+                    title,
+                    heading,
+                    text,
+                    content='',
+                    contentless_delete=1,
+                    detail=column
                 );
                 INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('automerge', 8);
                 INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('crisismerge', 32);";
@@ -814,17 +820,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             using (var insert = conn.CreateCommand())
             {
                 insert.Transaction = tx;
-                insert.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@c,@d,@t,@h,@x)";
-                var pc = insert.Parameters.Add("@c", SqliteType.Text);
-                var pd = insert.Parameters.Add("@d", SqliteType.Text);
+                insert.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@r,@t,@h,@x)";
+                var pr = insert.Parameters.Add("@r", SqliteType.Integer);
                 var pt = insert.Parameters.Add("@t", SqliteType.Text);
                 var ph = insert.Parameters.Add("@h", SqliteType.Text);
                 var px = insert.Parameters.Add("@x", SqliteType.Text);
                 for (int i = 0; i < rows.Count; i++)
                 {
                     ct.ThrowIfCancellationRequested();
-                    pc.Value = rows[i].ChunkId;
-                    pd.Value = rows[i].DocumentId;
+                    pr.Value = rows[i].RowId;
                     pt.Value = tokenized[i].Title;
                     ph.Value = tokenized[i].Heading;
                     px.Value = tokenized[i].Text;
@@ -870,7 +874,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     }
 
     /// <summary>分词器版本号：写入 manifest，版本漂移时触发后台重建，防止索引/查询词项不一致。</summary>
-    private const string LexicalTokenizerVersion = "jieba-0.42.2/search-v2-contentless";
+    private const string LexicalTokenizerVersion = "jieba-0.42.2/search-v3-rowid-contentless";
 
     private static object NormalizeStoredEmbeddingText(string text, string? embeddingText) =>
         string.IsNullOrWhiteSpace(embeddingText) || string.Equals(text, embeddingText, StringComparison.Ordinal)
@@ -881,7 +885,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     {
         using var conn = CreateConnection(readOnly: true);
         using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT COUNT(*), COUNT(DISTINCT chunk_id) FROM fts_chunks_lexical";
+        cmd.CommandText = "SELECT COUNT(*), COUNT(*) FROM fts_chunks_lexical";
         using var r = await cmd.ExecuteReaderAsync(ct);
         if (await r.ReadAsync(ct))
         {
@@ -907,37 +911,13 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             using var tx = conn.BeginTransaction();
             int removed = 0;
 
-            // 每个 chunk_id 只保留最小 rowid（首次写入的那一行）
-            using (var keep = conn.CreateCommand())
-            {
-                keep.Transaction = tx;
-                keep.CommandText = @"
-                    DROP TABLE IF EXISTS temp.kb_lex_keep;
-                    CREATE TEMP TABLE kb_lex_keep(rowid INTEGER PRIMARY KEY);
-                    INSERT INTO kb_lex_keep(rowid) SELECT MIN(rowid) FROM fts_chunks_lexical GROUP BY chunk_id;";
-                await keep.ExecuteNonQueryAsync(ct);
-            }
-
-            using (var del = conn.CreateCommand())
-            {
-                del.Transaction = tx;
-                del.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid NOT IN (SELECT rowid FROM temp.kb_lex_keep)";
-                removed += await del.ExecuteNonQueryAsync(ct);
-            }
-
+            // rowid 关联模式下 rowid 本身唯一，无需按 chunk_id 去重；直接清理孤儿行即可。
             // 孤儿行：chunks 已被删除但词法表还留着（文档删除/重分块的历史残留）
             using (var orphan = conn.CreateCommand())
             {
                 orphan.Transaction = tx;
-                orphan.CommandText = "DELETE FROM fts_chunks_lexical WHERE chunk_id NOT IN (SELECT id FROM chunks)";
+                orphan.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid NOT IN (SELECT rowid FROM chunks)";
                 removed += await orphan.ExecuteNonQueryAsync(ct);
-            }
-
-            using (var drop = conn.CreateCommand())
-            {
-                drop.Transaction = tx;
-                drop.CommandText = "DROP TABLE IF EXISTS temp.kb_lex_keep";
-                await drop.ExecuteNonQueryAsync(ct);
             }
 
             tx.Commit();
@@ -1276,17 +1256,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var tokenized = TokenizeBatch(rows);
             using var insert = conn.CreateCommand();
             insert.Transaction = tx;
-            insert.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@chunk, @doc, @title, @heading, @text)";
-            var chunk = insert.Parameters.Add("@chunk", SqliteType.Text);
-            var document = insert.Parameters.Add("@doc", SqliteType.Text);
+            insert.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@rowid, @title, @heading, @text)";
+            var rowIdParam = insert.Parameters.Add("@rowid", SqliteType.Integer);
             var titleParam = insert.Parameters.Add("@title", SqliteType.Text);
             var headingParam = insert.Parameters.Add("@heading", SqliteType.Text);
             var text = insert.Parameters.Add("@text", SqliteType.Text);
             for (int i = 0; i < rows.Count; i++)
             {
                 ct.ThrowIfCancellationRequested();
-                chunk.Value = rows[i].ChunkId;
-                document.Value = rows[i].DocumentId;
+                rowIdParam.Value = rows[i].RowId;
                 titleParam.Value = tokenized[i].Title;
                 headingParam.Value = tokenized[i].Heading;
                 text.Value = tokenized[i].Text;
@@ -1385,7 +1363,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 await upsertCmd.ExecuteNonQueryAsync(ct);
             }
 
-            // 4. 清除文档历史分块、FTS 与向量
+            // 4. 清除文档历史分块、FTS 与向量（contentless FTS5 依赖 chunks.rowid，必须在 DELETE FROM chunks 之前删除）
+            {
+                using var cleanLexical = conn.CreateCommand();
+                cleanLexical.Transaction = tx;
+                cleanLexical.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid IN (SELECT rowid FROM chunks WHERE document_id = @id);";
+                cleanLexical.Parameters.AddWithValue("@id", docId);
+                await cleanLexical.ExecuteNonQueryAsync(ct);
+            }
             using (var cleanCmd = conn.CreateCommand())
             {
                 cleanCmd.Transaction = tx;
@@ -1398,55 +1383,49 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 await cleanCmd.ExecuteNonQueryAsync(ct);
             }
             await InvalidateShadowRowsAsync(conn, tx, chunkId: null, documentId: docId, connectorId: null, ct);
-            // 无条件维护词法倒排索引：InitializeAsync 已保证表存在；
-            // 历史上这里用 if (hasLexicalIndex) 条件跳过，导致"索引永远缺一段，直到首次查询现场构建 16 秒"。
-            {
-                using var cleanLexical = conn.CreateCommand();
-                cleanLexical.Transaction = tx;
-                cleanLexical.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id=@id";
-                cleanLexical.Parameters.AddWithValue("@id", docId);
-                await cleanLexical.ExecuteNonQueryAsync(ct);
-            }
 
             // 5. 插入新 Chunks、FTS 与可选向量
             for (int i = 0; i < batch.Chunks.Count; i++)
             {
                 var chunk = batch.Chunks[i];
                 var (storedText, storedBlob) = ChunkTextCodec.Encode(chunk.Text);
-                using var insertChunkCmd = conn.CreateCommand();
-                insertChunkCmd.Transaction = tx;
-                insertChunkCmd.CommandText = @"
-                    INSERT INTO chunks (
-                        id, document_id, document_version, ordinal,
-                        text, text_blob, token_count, embedding_text,
-                        start_line, end_line, heading_path
-                    ) VALUES (
-                        @id, @doc_id, @ver, @ordinal,
-                        @text, @text_blob, @tokens, @emb_text,
-                        @start_line, @end_line, @heading_path
-                    );
-                ";
-                insertChunkCmd.Parameters.AddWithValue("@id", chunk.ChunkId);
-                insertChunkCmd.Parameters.AddWithValue("@doc_id", docId);
-                insertChunkCmd.Parameters.AddWithValue("@ver", nextDocVersion);
-                insertChunkCmd.Parameters.AddWithValue("@ordinal", chunk.Ordinal);
-                insertChunkCmd.Parameters.AddWithValue("@text", storedText);
-                insertChunkCmd.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
-                insertChunkCmd.Parameters.AddWithValue("@tokens", chunk.TokenCount);
-                insertChunkCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(chunk.Text, chunk.EmbeddingText));
-                insertChunkCmd.Parameters.AddWithValue("@start_line", chunk.StartLine);
-                insertChunkCmd.Parameters.AddWithValue("@end_line", chunk.EndLine);
-                insertChunkCmd.Parameters.AddWithValue("@heading_path", (object?)chunk.HeadingPath ?? DBNull.Value);
-                await insertChunkCmd.ExecuteNonQueryAsync(ct);
+                long chunkRowId;
+                using (var insertChunkCmd = conn.CreateCommand())
+                {
+                    insertChunkCmd.Transaction = tx;
+                    insertChunkCmd.CommandText = @"
+                        INSERT INTO chunks (
+                            id, document_id, document_version, ordinal,
+                            text, text_blob, token_count, embedding_text,
+                            start_line, end_line, heading_path
+                        ) VALUES (
+                            @id, @doc_id, @ver, @ordinal,
+                            @text, @text_blob, @tokens, @emb_text,
+                            @start_line, @end_line, @heading_path
+                        )
+                        RETURNING rowid;
+                    ";
+                    insertChunkCmd.Parameters.AddWithValue("@id", chunk.ChunkId);
+                    insertChunkCmd.Parameters.AddWithValue("@doc_id", docId);
+                    insertChunkCmd.Parameters.AddWithValue("@ver", nextDocVersion);
+                    insertChunkCmd.Parameters.AddWithValue("@ordinal", chunk.Ordinal);
+                    insertChunkCmd.Parameters.AddWithValue("@text", storedText);
+                    insertChunkCmd.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
+                    insertChunkCmd.Parameters.AddWithValue("@tokens", chunk.TokenCount);
+                    insertChunkCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(chunk.Text, chunk.EmbeddingText));
+                    insertChunkCmd.Parameters.AddWithValue("@start_line", chunk.StartLine);
+                    insertChunkCmd.Parameters.AddWithValue("@end_line", chunk.EndLine);
+                    insertChunkCmd.Parameters.AddWithValue("@heading_path", (object?)chunk.HeadingPath ?? DBNull.Value);
+                    chunkRowId = Convert.ToInt64(await insertChunkCmd.ExecuteScalarAsync(ct));
+                }
 
                 {
                     var title = ExtractTitle(batch.SourceKey, chunk.Text);
                     var heading = ExtractHeading(chunk.Text);
                     using var lexical = conn.CreateCommand();
                     lexical.Transaction = tx;
-                    lexical.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
-                    lexical.Parameters.AddWithValue("@id", chunk.ChunkId);
-                    lexical.Parameters.AddWithValue("@doc", docId);
+                    lexical.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@rowid, @title, @heading, @text);";
+                    lexical.Parameters.AddWithValue("@rowid", chunkRowId);
                     var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
                     lexical.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
                     lexical.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
@@ -1744,7 +1723,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             var scoreExpr = table == "fts_chunks_lexical"
-                ? "bm25(fts_chunks_lexical, 0.0, 0.0, 5.0, 2.5, 1.0)"
+                ? "bm25(fts_chunks_lexical, 5.0, 2.5, 1.0)"
                 : $"bm25({table})";
             var topK = Math.Clamp(request.TopK, 1, 100);
 
@@ -1790,12 +1769,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 {
                     using var cmd = conn.CreateCommand();
                     cmd.Transaction = tx;
+                    var joinCond = table == "fts_chunks_lexical"
+                        ? $"c.rowid = {table}.rowid"
+                        : $"c.id = {table}.chunk_id";
                     cmd.CommandText = documentScoped
                         ? $@"SELECT c.id, c.document_id, d.source_key, c.text,
                                     c.document_version, d.connector_id, d.locator,
                                     c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score, c.text_blob
                              FROM {table}
-                             JOIN chunks c ON c.id = {table}.chunk_id
+                             JOIN chunks c ON {joinCond}
                              JOIN documents d ON d.id = c.document_id
                              WHERE {table} MATCH @match AND c.enabled = 1 {scopeClause}
                              ORDER BY score, c.id LIMIT @topK"
@@ -1882,24 +1864,30 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     /// </para>
     /// </summary>
     internal static string BuildLexicalRecallSql(
-        string scoreExpr, string table, string scopeClause, string folderClause) => $@"
+        string scoreExpr, string table, string scopeClause, string folderClause)
+    {
+        var isLexical = table == "fts_chunks_lexical";
+        var keyCol = isLexical ? "rowid AS fts_rowid" : "chunk_id";
+        var joinCond = isLexical ? "c.rowid = f.fts_rowid" : "c.id = f.chunk_id";
+        return $@"
                         SELECT c.id, c.document_id, d.source_key, c.text,
                                c.document_version, d.connector_id, d.locator,
                                c.start_line, c.end_line, c.heading_path,
                                f.score, c.text_blob
                         FROM (
-                            SELECT chunk_id, {scoreExpr} AS score
+                            SELECT {keyCol}, {scoreExpr} AS score
                             FROM {table}
                             WHERE {table} MATCH @match
                             ORDER BY score ASC
                             LIMIT @candidates
                         ) f
-                        CROSS JOIN chunks c ON c.id = f.chunk_id
+                        CROSS JOIN chunks c ON {joinCond}
                         JOIN documents d ON d.id = c.document_id
                         WHERE c.enabled = 1 AND (@connector IS NULL OR d.connector_id=@connector) {scopeClause} {folderClause}
                         ORDER BY f.score ASC
                         LIMIT @topK;
                     ";
+    }
 
     /// <summary>
     /// 退化查询的有界预取：FTS5 的 <c>bm25()</c> 必须对**全部命中行**打分再排序，
@@ -1928,32 +1916,45 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         CancellationToken ct)
     {
         var items = new List<RecallItem>(Math.Min(window, 256));
-        var ids = new List<string>(Math.Min(window, 256));
+        var isLexical = table == "fts_chunks_lexical";
+        var rowIds = isLexical ? new List<long>(Math.Min(window, 256)) : null;
+        var ids = isLexical ? null : new List<string>(Math.Min(window, 256));
 
         using (var probe = conn.CreateCommand())
         {
             probe.Transaction = tx;
-            probe.CommandText = $"SELECT chunk_id FROM {table} WHERE {table} MATCH @match LIMIT @lim";
+            probe.CommandText = isLexical
+                ? $"SELECT rowid FROM {table} WHERE {table} MATCH @match LIMIT @lim"
+                : $"SELECT chunk_id FROM {table} WHERE {table} MATCH @match LIMIT @lim";
             probe.Parameters.AddWithValue("@match", ftsQuery);
             probe.Parameters.AddWithValue("@lim", window);
             using var reader = await probe.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
                 if (reader.IsDBNull(0)) continue;
-                var id = reader.GetString(0);
-                if (seenChunkIds.Contains(id) || !localSeen.Add(id)) continue;
-                ids.Add(id);
+                if (isLexical)
+                {
+                    rowIds!.Add(reader.GetInt64(0));
+                }
+                else
+                {
+                    var id = reader.GetString(0);
+                    if (seenChunkIds.Contains(id) || !localSeen.Add(id)) continue;
+                    ids!.Add(id);
+                }
             }
         }
 
-        if (ids.Count == 0) return items;
+        var count = isLexical ? rowIds!.Count : ids!.Count;
+        if (count == 0) return items;
 
         // ⚠️ 必须用参数化 IN，不能用 `id IN (SELECT value FROM json_each(@ids))`：
         // 后者 SQLite 无法把它下推成 chunks.id 的主键查找，退化为全表扫描 57k 行，
         // 实测 80 个候选回表要 134ms（比 bm25 全量打分还慢）。
-        var idNames = new string[ids.Count];
-        for (int i = 0; i < ids.Count; i++) idNames[i] = $"@id{i}";
+        var idNames = new string[count];
+        for (int i = 0; i < count; i++) idNames[i] = $"@id{i}";
 
+        var keyExpr = isLexical ? "c.rowid" : "c.id";
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = $@"
@@ -1963,9 +1964,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.enabled = 1
-              AND c.id IN ({string.Join(",", idNames)})
+              AND {keyExpr} IN ({string.Join(",", idNames)})
               AND (@connector IS NULL OR d.connector_id=@connector) {scopeClause} {folderClause}";
-        for (int i = 0; i < ids.Count; i++) cmd.Parameters.AddWithValue(idNames[i], ids[i]);
+        for (int i = 0; i < count; i++)
+        {
+            cmd.Parameters.AddWithValue(idNames[i], isLexical ? (object)rowIds![i] : ids![i]);
+        }
         cmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
         foreach (var p in folderParams)
         {
@@ -1975,6 +1979,11 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var rows = await cmd.ExecuteReaderAsync(ct);
         while (await rows.ReadAsync(ct))
         {
+            if (isLexical)
+            {
+                var chunkId = rows.GetString(0);
+                if (seenChunkIds.Contains(chunkId) || !localSeen.Add(chunkId)) continue;
+            }
             // 预取路径没有 bm25 分数：Score 先置 0，随后由覆盖率重排覆盖为 coverage。
             items.Add(ReadRecallItem(rows, 0.0, ScoreKind.BM25));
         }
@@ -2650,7 +2659,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         {
             using var lexicalDelete = conn.CreateCommand();
             lexicalDelete.Transaction = tx;
-            lexicalDelete.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id = @doc_id;";
+            lexicalDelete.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid IN (SELECT rowid FROM chunks WHERE document_id = @doc_id);";
             lexicalDelete.Parameters.AddWithValue("@doc_id", docId);
             await lexicalDelete.ExecuteNonQueryAsync(ct);
         }
@@ -3564,6 +3573,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
             await InvalidateShadowRowsAsync(conn, tx, chunkId: null, documentId: documentId, connectorId: null, ct);
 
+            if (hasLexical)
+            {
+                using var cleanLex = conn.CreateCommand();
+                cleanLex.Transaction = tx;
+                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid IN (SELECT rowid FROM chunks WHERE document_id = @doc_id);";
+                cleanLex.Parameters.AddWithValue("@doc_id", documentId);
+                await cleanLex.ExecuteNonQueryAsync(ct);
+            }
+
             using var cleanCmd = conn.CreateCommand();
             cleanCmd.Transaction = tx;
             cleanCmd.CommandText = @"
@@ -3574,15 +3592,6 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             ";
             cleanCmd.Parameters.AddWithValue("@doc_id", documentId);
             var affected = await cleanCmd.ExecuteNonQueryAsync(ct);
-
-            if (hasLexical)
-            {
-                using var cleanLex = conn.CreateCommand();
-                cleanLex.Transaction = tx;
-                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id = @doc_id;";
-                cleanLex.Parameters.AddWithValue("@doc_id", documentId);
-                await cleanLex.ExecuteNonQueryAsync(ct);
-            }
 
             using var bumpCmd = conn.CreateCommand();
             bumpCmd.Transaction = tx;
@@ -3621,7 +3630,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             {
                 using var cleanLex = conn.CreateCommand();
                 cleanLex.Transaction = tx;
-                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE document_id IN (SELECT id FROM documents WHERE connector_id = @c_id);";
+                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid IN (SELECT c.rowid FROM chunks c JOIN documents d ON d.id = c.document_id WHERE d.connector_id = @c_id);";
                 cleanLex.Parameters.AddWithValue("@c_id", connectorId);
                 await cleanLex.ExecuteNonQueryAsync(ct);
             }
@@ -3896,22 +3905,26 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             {
                 var chunkId = Guid.NewGuid().ToString("N");
                 var (storedText, storedBlob) = ChunkTextCodec.Encode(chunkText);
-                using var insertChunk = conn.CreateCommand();
-                insertChunk.Transaction = tx;
-                insertChunk.CommandText = @"
-                    INSERT INTO chunks (id, document_id, document_version, ordinal, text, text_blob, token_count, enabled, start_line, end_line, heading_path)
-                    VALUES (@id, @doc_id, 1, @ord, @text, @text_blob, @tokens, 1, @s_line, @e_line, @h_path);
-                ";
-                insertChunk.Parameters.AddWithValue("@id", chunkId);
-                insertChunk.Parameters.AddWithValue("@doc_id", docId);
-                insertChunk.Parameters.AddWithValue("@ord", ordinal++);
-                insertChunk.Parameters.AddWithValue("@text", storedText);
-                insertChunk.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
-                insertChunk.Parameters.AddWithValue("@tokens", chunkText.Length);
-                insertChunk.Parameters.AddWithValue("@s_line", sLine);
-                insertChunk.Parameters.AddWithValue("@e_line", eLine);
-                insertChunk.Parameters.AddWithValue("@h_path", (object?)hPath ?? DBNull.Value);
-                await insertChunk.ExecuteNonQueryAsync(ct);
+                long chunkRowId;
+                using (var insertChunk = conn.CreateCommand())
+                {
+                    insertChunk.Transaction = tx;
+                    insertChunk.CommandText = @"
+                        INSERT INTO chunks (id, document_id, document_version, ordinal, text, text_blob, token_count, enabled, start_line, end_line, heading_path)
+                        VALUES (@id, @doc_id, 1, @ord, @text, @text_blob, @tokens, 1, @s_line, @e_line, @h_path)
+                        RETURNING rowid;
+                    ";
+                    insertChunk.Parameters.AddWithValue("@id", chunkId);
+                    insertChunk.Parameters.AddWithValue("@doc_id", docId);
+                    insertChunk.Parameters.AddWithValue("@ord", ordinal++);
+                    insertChunk.Parameters.AddWithValue("@text", storedText);
+                    insertChunk.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
+                    insertChunk.Parameters.AddWithValue("@tokens", chunkText.Length);
+                    insertChunk.Parameters.AddWithValue("@s_line", sLine);
+                    insertChunk.Parameters.AddWithValue("@e_line", eLine);
+                    insertChunk.Parameters.AddWithValue("@h_path", (object?)hPath ?? DBNull.Value);
+                    chunkRowId = Convert.ToInt64(await insertChunk.ExecuteScalarAsync(ct));
+                }
 
                 if (hasLexical)
                 {
@@ -3919,9 +3932,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     var heading = hPath ?? ExtractHeading(chunkText);
                     using var insertLex = conn.CreateCommand();
                     insertLex.Transaction = tx;
-                    insertLex.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
-                    insertLex.Parameters.AddWithValue("@id", chunkId);
-                    insertLex.Parameters.AddWithValue("@doc", docId);
+                    insertLex.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@rowid, @title, @heading, @text);";
+                    insertLex.Parameters.AddWithValue("@rowid", chunkRowId);
                     var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
                     insertLex.Parameters.AddWithValue("@title", TokenizeLexical(docTitle, ftsRules));
                     insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
@@ -4146,12 +4158,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var tokenCount = text.Length;
 
             var (storedText, storedBlob) = ChunkTextCodec.Encode(text);
+            long chunkRowId;
             using (var insertChunk = conn.CreateCommand())
             {
                 insertChunk.Transaction = tx;
                 insertChunk.CommandText = @"
                     INSERT INTO chunks (id, document_id, document_version, ordinal, text, text_blob, token_count, embedding_text, enabled)
-                    VALUES (@id, @doc_id, 1, @ordinal, @text, @text_blob, @tokens, @emb_text, 1);
+                    VALUES (@id, @doc_id, 1, @ordinal, @text, @text_blob, @tokens, @emb_text, 1)
+                    RETURNING rowid;
                 ";
                 insertChunk.Parameters.AddWithValue("@id", chunkId);
                 insertChunk.Parameters.AddWithValue("@doc_id", documentId);
@@ -4160,7 +4174,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertChunk.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 insertChunk.Parameters.AddWithValue("@tokens", tokenCount);
                 insertChunk.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(text, embeddingText));
-                await insertChunk.ExecuteNonQueryAsync(ct);
+                chunkRowId = Convert.ToInt64(await insertChunk.ExecuteScalarAsync(ct));
             }
 
             if (hasLexical)
@@ -4169,9 +4183,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 var heading = ExtractHeading(text);
                 using var insertLex = conn.CreateCommand();
                 insertLex.Transaction = tx;
-                insertLex.CommandText = "INSERT INTO fts_chunks_lexical(chunk_id, document_id, title, heading, text) VALUES(@id, @doc, @title, @heading, @text);";
-                insertLex.Parameters.AddWithValue("@id", chunkId);
-                insertLex.Parameters.AddWithValue("@doc", documentId);
+                insertLex.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@rowid, @title, @heading, @text);";
+                insertLex.Parameters.AddWithValue("@rowid", chunkRowId);
                 var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, documentId);
                 insertLex.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
                 insertLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
@@ -4273,6 +4286,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var tokenCount = newText.Length;
 
             // 1. 更新 chunks
+            long chunkRowId;
             using (var uCmd = conn.CreateCommand())
             {
                 var (storedText, storedBlob) = ChunkTextCodec.Encode(newText);
@@ -4283,14 +4297,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         text_blob = @text_blob,
                         token_count = @tokens,
                         embedding_text = @emb_text
-                    WHERE id = @id;
+                    WHERE id = @id
+                    RETURNING rowid;
                 ";
                 uCmd.Parameters.AddWithValue("@text", storedText);
                 uCmd.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 uCmd.Parameters.AddWithValue("@tokens", tokenCount);
                 uCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(newText, embeddingText));
                 uCmd.Parameters.AddWithValue("@id", chunkId);
-                await uCmd.ExecuteNonQueryAsync(ct);
+                chunkRowId = Convert.ToInt64(await uCmd.ExecuteScalarAsync(ct));
             }
 
             // 2. 更新词法 FTS（已停写冗余 fts_chunks，仅保留清理以兼容旧库）
@@ -4309,11 +4324,10 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 using var cleanLex = conn.CreateCommand();
                 cleanLex.Transaction = tx;
                 cleanLex.CommandText = @"
-                    DELETE FROM fts_chunks_lexical WHERE chunk_id = @id;
-                    INSERT INTO fts_chunks_lexical (chunk_id, document_id, title, heading, text) VALUES (@id, @doc_id, @title, @heading, @text);
+                    DELETE FROM fts_chunks_lexical WHERE rowid = @rowid;
+                    INSERT INTO fts_chunks_lexical (rowid, title, heading, text) VALUES (@rowid, @title, @heading, @text);
                 ";
-                cleanLex.Parameters.AddWithValue("@id", chunkId);
-                cleanLex.Parameters.AddWithValue("@doc_id", docId);
+                cleanLex.Parameters.AddWithValue("@rowid", chunkRowId);
                 var ftsRules = TryGetCurationRules(ReferenceRAG.Infrastructure.Features.Graph.Curation.CurationChannel.Fts, docId);
                 cleanLex.Parameters.AddWithValue("@title", TokenizeLexical(title, ftsRules));
                 cleanLex.Parameters.AddWithValue("@heading", TokenizeLexical(heading, ftsRules));
@@ -4430,6 +4444,15 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
             await InvalidateShadowRowsAsync(conn, tx, chunkId: chunkId, documentId: null, connectorId: null, ct);
 
+            if (hasLexical)
+            {
+                using var cleanLex = conn.CreateCommand();
+                cleanLex.Transaction = tx;
+                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE rowid = (SELECT rowid FROM chunks WHERE id = @id);";
+                cleanLex.Parameters.AddWithValue("@id", chunkId);
+                await cleanLex.ExecuteNonQueryAsync(ct);
+            }
+
             using var cleanCmd = conn.CreateCommand();
             cleanCmd.Transaction = tx;
             cleanCmd.CommandText = @"
@@ -4439,15 +4462,6 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             ";
             cleanCmd.Parameters.AddWithValue("@id", chunkId);
             var affected = await cleanCmd.ExecuteNonQueryAsync(ct);
-
-            if (hasLexical)
-            {
-                using var cleanLex = conn.CreateCommand();
-                cleanLex.Transaction = tx;
-                cleanLex.CommandText = "DELETE FROM fts_chunks_lexical WHERE chunk_id = @id;";
-                cleanLex.Parameters.AddWithValue("@id", chunkId);
-                await cleanLex.ExecuteNonQueryAsync(ct);
-            }
 
             using var bumpCmd = conn.CreateCommand();
             bumpCmd.Transaction = tx;
