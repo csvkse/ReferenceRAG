@@ -508,6 +508,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
         int processed = 0, batchNo = 0;
 
+        if (!force && total == 0)
+        {
+            return new LexicalIndexBackfillResult(
+                KnowledgeBaseId, 0, 0, sw.ElapsedMilliseconds, true, false, "知识库暂无切片，无需补齐");
+        }
+
         // ── 升级兼容快路径 ────────────────────────────────────────────────
         // 历史库可能早已存在完整词法索引，只是 manifest 的 lexical_generation 列是本次新增的（初值 0）。
         // 这种情况下若直接按 checkpoint=0 重建，会对 5w+ 块重复分词，并因 FTS5 无唯一约束产生重复行。
@@ -598,21 +604,29 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             // 完成后对齐代次（内容未变更时即等价于"索引与内容一致"）
             await MarkLexicalGenerationAsync(ct);
 
-            // 自愈：历史并发补齐可能留下重复行/孤儿行，补齐收尾时一次性核对并清理。
-            var (rows_, distinct) = await GetLexicalRowCountsAsync(ct);
-            if (rows_ != distinct || rows_ != total)
+            // 自愈：仅当本次确实写入了新批次、或强制重建、或检测到行数不一致时才核对修复与优化
+            bool repairedAny = false;
+            if (processed > 0 || force)
             {
-                var removed = await RepairLexicalIndexAsync(ct);
-                span.SetDetail($"补齐 {processed}/{total} 块，{batchNo} 批；自愈清理 {removed} 行（{rows_}→{rows_ - removed}）");
+                var (rows_, distinct) = await GetLexicalRowCountsAsync(ct);
+                if (rows_ != distinct || rows_ != total)
+                {
+                    var removed = await RepairLexicalIndexAsync(ct);
+                    repairedAny = removed > 0;
+                    span.SetDetail($"补齐 {processed}/{total} 块，{batchNo} 批；自愈清理 {removed} 行（{rows_}→{rows_ - removed}）");
+                }
+                else
+                {
+                    span.SetDetail($"补齐 {processed}/{total} 块，{batchNo} 批");
+                }
+
+                // 段合并：仅在真正发生批量补齐或强制重建时执行一次 FTS5 optimize，空操作禁止触发！
+                await OptimizeLexicalIndexAsync(ct);
             }
             else
             {
-                span.SetDetail($"补齐 {processed}/{total} 块，{batchNo} 批");
+                span.SetDetail($"快路径跳过：检查点 {checkpoint} 已覆盖全部 {total} 块（0 写入，跳过 optimize）");
             }
-
-            // 段合并：数百次 commit 会留下数百个 segment，"词不存在"的查询要在每个 segment
-            // 的 term 索引里各查一次（实测 230ms vs 有命中 4ms）。补齐收尾一次性合并。
-            await OptimizeLexicalIndexAsync(ct);
 
             span.SetOutput(processed);
             _logger?.LogInformation(

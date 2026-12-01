@@ -410,6 +410,46 @@ public class AIQueryController : ControllerBase
 
             response.TotalFiles = await _vectorStore.GetFileCountAsync();
 
+            // 聚合多知识库（IKnowledgeBaseStorageManager）词法索引统计，避免旧版单库为空时误报 "BM25: 无索引"
+            var kbStorage = _serviceProvider?.GetService<ReferenceRAG.Core.Features.KnowledgeBase.Storage.IKnowledgeBaseStorageManager>();
+            var catalog = _serviceProvider?.GetService<ReferenceRAG.Core.Features.KnowledgeBase.Storage.ICatalogStore>();
+            if (kbStorage != null && catalog != null)
+            {
+                try
+                {
+                    var kbs = await catalog.ListKnowledgeBasesAsync(HttpContext?.RequestAborted ?? default);
+                    int kbLexicalDocs = 0;
+                    int kbTotalDocs = 0;
+                    foreach (var kb in kbs.Where(k => k.Enabled))
+                    {
+                        if (!await kbStorage.ExistsAsync(kb.Id)) continue;
+                        await using var lease = await kbStorage.AcquireLeaseAsync(kb.Id, ReferenceRAG.Core.Features.KnowledgeBase.Domain.StorageAccess.ReadOnly);
+                        var lexStats = await lease.Store.GetLexicalStatsAsync();
+                        kbTotalDocs += lexStats.TotalDocuments;
+                        var lexStatus = await lease.Store.GetLexicalIndexStatusAsync();
+                        if (lexStatus.Status == ReferenceRAG.Core.Features.KnowledgeBase.Domain.LexicalIndexStatus.Ready ||
+                            lexStatus.IndexedCount > 0)
+                        {
+                            kbLexicalDocs += lexStats.TotalDocuments > 0 ? lexStats.TotalDocuments : lexStatus.IndexedCount;
+                        }
+                    }
+
+                    if (kbLexicalDocs > 0)
+                    {
+                        response.Bm25IndexedDocuments += kbLexicalDocs;
+                        response.Bm25HasIndex = true;
+                    }
+                    if (kbTotalDocs > 0 && response.TotalFiles == 0)
+                    {
+                        response.TotalFiles = kbTotalDocs;
+                    }
+                }
+                catch (Exception kbEx)
+                {
+                    _logger.LogDebug(kbEx, "聚合多知识库词法状态失败，保留旧版统计");
+                }
+            }
+
             return Ok(response);
         }
         catch (Exception ex)

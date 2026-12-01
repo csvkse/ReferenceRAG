@@ -1,0 +1,94 @@
+using System;
+using System.IO;
+using System.Linq;
+using System.Threading.Tasks;
+using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using Xunit;
+
+namespace ReferenceRAG.Host.Tests;
+
+public sealed class SyncAndLexicalStatusGateTests
+{
+    private static string FindRepoRoot()
+    {
+        var dir = new DirectoryInfo(AppContext.BaseDirectory);
+        while (dir != null)
+        {
+            if (File.Exists(Path.Combine(dir.FullName, "ReferenceRAG.slnx")) ||
+                Directory.Exists(Path.Combine(dir.FullName, "Host")))
+            {
+                return dir.FullName;
+            }
+            dir = dir.Parent;
+        }
+        throw new DirectoryNotFoundException("Could not locate repository root.");
+    }
+
+    [Fact]
+    public void Gate_SyncWorkerMustNotCallEnsureLexicalIndexInsideDocumentLoop()
+    {
+        var root = FindRepoRoot();
+        var workerPath = Path.Combine(
+            root,
+            "Infrastructure", "ReferenceRAG.Infrastructure", "Features", "KnowledgeBase", "Jobs", "KnowledgeBaseSyncWorker.cs");
+        var source = File.ReadAllText(workerPath);
+
+        int loopIdx = source.IndexOf("foreach (var change in changes)", StringComparison.Ordinal);
+        int publishIdx = source.IndexOf("await stateMachine.TransitionToAsync(OperationPhase.Publishing", StringComparison.Ordinal);
+        Assert.True(loopIdx > 0 && publishIdx > loopIdx, "Could not locate foreach(changes) and Publishing phase");
+
+        var loopBody = source[loopIdx..publishIdx];
+        Assert.DoesNotContain("EnsureLexicalIndexAsync", loopBody);
+        Assert.DoesNotContain("BackfillLexicalIndexAsync", loopBody);
+        Assert.DoesNotContain("OptimizeLexicalIndexAsync", loopBody);
+    }
+
+    [Fact]
+    public async Task Gate_BackfillLexicalIndex_NoOpDoesNotRewriteOrThrowWhenEmptyOrReady()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "refrg_lex_gate_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "kb.db");
+            using var store = new SqliteKnowledgeBaseStore("kb_gate", dbPath);
+            await store.InitializeAsync();
+
+            var emptyRes = await store.BackfillLexicalIndexAsync();
+            Assert.True(emptyRes.Completed);
+            Assert.Equal(0, emptyRes.Indexed);
+
+            await store.CreateDocumentAsync("conn_1", "sample.txt", "示例", "张三丰在武当山创立了太极拳。");
+
+            var firstRes = await store.BackfillLexicalIndexAsync();
+            Assert.True(firstRes.Completed);
+
+            var secondRes = await store.BackfillLexicalIndexAsync();
+            Assert.True(secondRes.Completed);
+            Assert.Equal(0, secondRes.Indexed);
+            Assert.False(secondRes.Rebuilt);
+            Assert.True(secondRes.DurationMs < 2000, $"Expected O(1) no-op backfill, took {secondRes.DurationMs}ms");
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void Gate_AIQueryControllerStatusAggregatesMultiKbLexicalIndexes()
+    {
+        var root = FindRepoRoot();
+        var controllerPath = Path.Combine(root, "Host", "ReferenceRAG.ApiHost", "Controllers", "AIQueryController.cs");
+        var source = File.ReadAllText(controllerPath);
+
+        int getStatusIdx = source.IndexOf("public async Task<ActionResult<SearchStatusResponse>> GetSearchStatus()", StringComparison.Ordinal);
+        Assert.True(getStatusIdx >= 0, "Could not locate AIQueryController.GetSearchStatus()");
+        var body = source[getStatusIdx..];
+
+        Assert.Contains("IKnowledgeBaseStorageManager", body);
+        Assert.Contains("GetLexicalIndexStatusAsync", body);
+        Assert.Contains("Bm25HasIndex = true", body);
+    }
+}

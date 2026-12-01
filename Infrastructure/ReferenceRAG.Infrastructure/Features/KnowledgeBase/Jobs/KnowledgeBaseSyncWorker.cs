@@ -171,10 +171,22 @@ public sealed class KnowledgeBaseSyncWorker
 
             await stateMachine.UpdateProgressAsync(0, changes.Count + (plan?.Deletes.Count ?? 0), ct);
 
-            // 2. 依次处理并分块提交
+            // 2. 依次处理并分块提交（先在循环外检查一次词法表/历史缺口，严禁在逐文件循环内全库 backfill + optimize）
             await stateMachine.TransitionToAsync(OperationPhase.Chunking, ct: ct);
 
+            var isPureLexicalJob = !_enableEmbedding || string.Equals(specId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase);
+            if (isPureLexicalJob && changes.Count > 0)
+            {
+                await using var preLease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
+                var lexStatus = await preLease.Store.GetLexicalIndexStatusAsync(ct);
+                if (lexStatus.Status != LexicalIndexStatus.Ready && lexStatus.Status != LexicalIndexStatus.Empty)
+                {
+                    await preLease.Store.EnsureLexicalIndexAsync(ct);
+                }
+            }
+
             int processed = 0;
+            int committedDocs = 0;
             int errors = 0;
             var failureExamples = new List<string>(3);
             void RecordFailure(string path, string? diagnostic)
@@ -200,10 +212,9 @@ public sealed class KnowledgeBaseSyncWorker
                 if (change.Kind == ChangeKind.Delete)
                 {
                     await using var lease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
-                    if (!_enableEmbedding || string.Equals(specId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase))
-                        await lease.Store.EnsureLexicalIndexAsync(ct);
                     await lease.Store.DeleteDocumentAsync(connector.Id, change.SourceKey, ct);
                     await lease.Store.GraphStore.DeleteNodeAsync(change.SourceKey, ct);
+                    committedDocs++;
                     processed++;
                     await stateMachine.UpdateProgressAsync(processed, ct: ct);
                     continue;
@@ -212,9 +223,11 @@ public sealed class KnowledgeBaseSyncWorker
                 try
                 {
                     DocumentExtractResult extractResult;
-                    await using (var stream = await connector.OpenReadAsync(change, ct))
+                    using var extractTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    extractTimeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
+                    await using (var stream = await connector.OpenReadAsync(change, extractTimeoutCts.Token))
                     {
-                        extractResult = await _extractorRouter.ExtractAsync(stream, change.SourceKey, ct);
+                        extractResult = await _extractorRouter.ExtractAsync(stream, change.SourceKey, extractTimeoutCts.Token);
                     }
 
                     if (extractResult.Status != DocumentParseStatus.Success)
@@ -241,8 +254,6 @@ public sealed class KnowledgeBaseSyncWorker
                         }
 
                         await using var cleanLease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
-                        if (!_enableEmbedding || string.Equals(specId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase))
-                            await cleanLease.Store.EnsureLexicalIndexAsync(ct);
 
                         var emptyBatch = new IndexBatch(
                             KnowledgeBaseId: job.KnowledgeBaseId,
@@ -329,7 +340,6 @@ public sealed class KnowledgeBaseSyncWorker
 
                     await using var lease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
 
-                    if (!_enableEmbedding || isPureLexical) await lease.Store.EnsureLexicalIndexAsync(ct);
                     Func<CancellationToken, Task<bool>>? validateCommit = null;
                     if (plan is { } currentPlan)
                         validateCommit = async token =>
@@ -365,10 +375,12 @@ public sealed class KnowledgeBaseSyncWorker
                     }
                     else if (plan != null)
                     {
+                        committedDocs++;
                         nextReadRevision = commitResult.PublishedReadRevision;
                     }
                     else
                     {
+                        committedDocs++;
                         try
                         {
                             var graph = BuildFileGraph(change.SourceKey, textContent, chunks);
@@ -391,6 +403,11 @@ public sealed class KnowledgeBaseSyncWorker
             }
 
             await stateMachine.TransitionToAsync(OperationPhase.Publishing, ct: ct);
+            if (committedDocs > 0 && isPureLexicalJob)
+            {
+                await using var optLease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
+                await optLease.Store.OptimizeLexicalIndexAsync(ct);
+            }
             if (plan != null && errors == 0)
                 await ApplyFolderCleanupAsync(job.Id, plan, nextReadRevision, stateMachine, processed, ct);
 
