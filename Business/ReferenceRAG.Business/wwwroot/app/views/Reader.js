@@ -652,6 +652,36 @@ const component = /*@__PURE__*/ _defineComponent({
         const hitJumpIndexInput = ref(1);
         const hitJumpLineInput = ref(1);
         const tocFilterHitsOnly = ref(false);
+        const desktopSourceScrollRef = ref(null);
+        const desktopTocScrollRef = ref(null);
+        const mobileSourceScrollRef = ref(null);
+        const mobileTocScrollRef = ref(null);
+        const sourceTreeScrollTop = ref(0);
+        const tocScrollTop = ref(0);
+        const onSourceTreeScroll = (e) => {
+            if (e?.target) sourceTreeScrollTop.value = e.target.scrollTop;
+        };
+        const onTocScroll = (e) => {
+            if (e?.target) tocScrollTop.value = e.target.scrollTop;
+        };
+        const restoreSidebarScroll = () => {
+            nextTick(() => {
+                requestAnimationFrame(() => {
+                    const sVal = sourceTreeScrollTop.value;
+                    const tVal = tocScrollTop.value;
+                    if (sidebarTab.value === 'sources' && sVal > 0) {
+                        if (desktopSourceScrollRef.value) desktopSourceScrollRef.value.scrollTop = sVal;
+                        if (mobileSourceScrollRef.value) mobileSourceScrollRef.value.scrollTop = sVal;
+                    }
+                    if (sidebarTab.value === 'toc' && tVal > 0) {
+                        if (desktopTocScrollRef.value) desktopTocScrollRef.value.scrollTop = tVal;
+                        if (mobileTocScrollRef.value) mobileTocScrollRef.value.scrollTop = tVal;
+                    }
+                });
+            });
+        };
+        watch([sidebarTab, mobileDrawerVisible, sidebarCollapsed], () => restoreSidebarScroll());
+        watch(currentPath, () => { tocScrollTop.value = 0; });
 
         // O(M + H) 仅依赖 [headings, findHits]，翻页/步进零重算
         const tocHitHeatmap = computed(() => computeTocHitHeatmap(headings.value, findHits.value));
@@ -2300,6 +2330,8 @@ const component = /*@__PURE__*/ _defineComponent({
             entityHoverDetails, hoveredEntityCard, ensureEntityHoverDetails,
             handleMarkdownEntityMouseOver, handleMarkdownEntityMouseOut, cancelEntityHoverClose, scheduleEntityHoverClose,
             readerFontSize, adjustFontSize,
+            desktopSourceScrollRef, desktopTocScrollRef, mobileSourceScrollRef, mobileTocScrollRef,
+            onSourceTreeScroll, onTocScroll,
             get BookOutline() { return BookOutline; },
             get FolderOutline() { return FolderOutline; },
             get RefreshOutline() { return RefreshOutline; },
@@ -2684,7 +2716,7 @@ component.template = `
                   📄 {{ fpath }}
                 </div>
               </div>
-              <div style="flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px">
+              <div ref="desktopSourceScrollRef" @scroll="onSourceTreeScroll" style="flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px">
                 <n-spin :show="sourceTreeLoading" size="small">
                   <n-empty v-if="!sourceTreeLoading && sourceTreeData.length === 0" description="暂无可用数据源" size="small" style="margin-top: 30px" />
                   <n-tree
@@ -2718,7 +2750,7 @@ component.template = `
                 {{ tocFilterHitsOnly ? '显示全部' : '仅命中章' }}
               </n-button>
             </div>
-            <div :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100dvh - 270px)' : 'calc(100dvh - 240px)', paddingRight: '4px' }">
+            <div ref="desktopTocScrollRef" @scroll="onTocScroll" :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100dvh - 270px)' : 'calc(100dvh - 240px)', paddingRight: '4px' }">
               <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" style="margin-top: 30px" />
               <div v-else style="display: flex; flex-direction: column; gap: 4px">
                 <div
@@ -2863,7 +2895,7 @@ component.template = `
                     📄 {{ fpath }}
                   </div>
                 </div>
-                <div style="flex: 1; min-height: 0; overflow-y: auto">
+                <div ref="mobileSourceScrollRef" @scroll="onSourceTreeScroll" style="flex: 1; min-height: 0; overflow-y: auto">
                   <n-tree
                     block-line
                     selectable
@@ -2893,7 +2925,7 @@ component.template = `
                   {{ tocFilterHitsOnly ? '显示全部' : '仅命中章' }}
                 </n-button>
               </div>
-              <div :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100% - 38px)' : '100%', paddingRight: '4px' }">
+              <div ref="mobileTocScrollRef" @scroll="onTocScroll" :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100% - 38px)' : '100%', paddingRight: '4px' }">
                 <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" />
                 <div v-else style="display: flex; flex-direction: column; gap: 4px">
                   <div
