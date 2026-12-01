@@ -328,7 +328,8 @@ public sealed class GraphBuildPipeline
         CancellationToken ct = default,
         IReadOnlyDictionary<string, string>? existingHashes = null,
         string? tier = "auto",
-        Func<string, CompiledCurationRuleSet?>? curationRulesResolver = null)
+        Func<string, CompiledCurationRuleSet?>? curationRulesResolver = null,
+        int? maxDegreeOfParallelism = null)
     {
         stateMachine.BeginBuild(items.Count);
         if (items.Count == 0)
@@ -344,7 +345,10 @@ public sealed class GraphBuildPipeline
         var tierKey = GraphQuotaPolicy.ToKey(quotaTier);
         var sharedLexicon = new ConcurrentDictionary<string, (string Type, int Score)>(StringComparer.OrdinalIgnoreCase);
         int cpu = Math.Max(2, Environment.ProcessorCount);
-        int workers = items.Count >= cpu ? Math.Clamp(cpu, 2, 8) : Math.Clamp(items.Count, 1, cpu);
+        int defaultWorkers = items.Count >= cpu ? Math.Clamp(cpu, 2, 8) : Math.Clamp(items.Count, 1, cpu);
+        int workers = maxDegreeOfParallelism.HasValue
+            ? Math.Clamp(maxDegreeOfParallelism.Value, 1, Math.Max(1, items.Count))
+            : defaultWorkers;
         int innerWorkers = Math.Max(1, cpu / workers);
         bool skipDelete = existingHashes == null;
         if (skipDelete)
@@ -391,6 +395,9 @@ public sealed class GraphBuildPipeline
                 {
                     await onProgress(stateMachine.GetSnapshot());
                 }
+
+                // 释放写锁后主动让渡执行权，避免后台大批量落库饿死前景 Sync / 检索请求
+                await Task.Yield();
             }
 
             await foreach (var payload in channel.Reader.ReadAllAsync(ct))

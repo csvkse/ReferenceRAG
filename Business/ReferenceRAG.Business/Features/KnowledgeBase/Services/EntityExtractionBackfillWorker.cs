@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -16,16 +17,36 @@ using ReferenceRAG.Infrastructure.Features.Graph.Services;
 namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
 
 /// <summary>
+/// 实体抽取后台调度器状态机（State Machine Pattern）
+/// </summary>
+public enum EntityBackfillSchedulerState
+{
+    Idle = 0,
+    SelectingNextKb = 1,
+    PreemptedBySync = 2,
+    RunningWindow = 3,
+    Yielded = 4,
+    Completed = 5
+}
+
+public sealed record EntityBackfillWorkload(
+    string KnowledgeBaseId,
+    int DocumentCount,
+    long EstimatedTokenCount);
+
+/// <summary>
 /// 知识图谱实体（NER）后台增量补齐 Worker（Two-Stage Progressive Indexing Stage 2）。
-/// 设计要点：
-///  1. Sync 主流水线只写入文档、分块、词法/向量与 Doc-Tag-Heading 结构图谱，完成后投递信号即返回；
-///  2. 本 Worker 直接通过 SqliteChunkGraphSourceAdapter 复用 kb.db 已有分块文本，0 次重复磁盘读取与解析；
-///  3. 基于 content_hash 差量跳过未变更文档，并在完成后推进 kb_manifest.entity_generation；
-///  4. 全局串行（单 Worker 顺序处理），避免重型 NER 推理与磁盘写踩踏。
+/// 优化要点：
+///  1. 前景 Sync 抢占策略（ForegroundSyncPreemption）：同库存在 Running/Queued 的 sync 任务时主动让渡，绝不与 sync 争抢写锁与 CPU；
+///  2. 最短作业优先（SJF）：ScanAllAsync 按 EstimatedTokenCount / DocumentCount 从小到大调度，消除大库队头阻塞；
+///  3. 分窗微批 + 限流并发：按 50 篇/窗切分、限制后台 NER 并发度（1~2 核），每窗间隙检查前景抢占，断点由 content_hash 自动续抽。
 /// </summary>
 public sealed class EntityExtractionBackfillWorker : BackgroundService
 {
+    private const int WindowSize = 50;
     private static readonly ConcurrentDictionary<string, bool> _runningByKb = new(StringComparer.OrdinalIgnoreCase);
+    private static volatile EntityBackfillSchedulerState _schedulerState = EntityBackfillSchedulerState.Idle;
+    private static string? _activeKbId;
 
     private readonly IServiceProvider _serviceProvider;
     private readonly ILogger<EntityExtractionBackfillWorker> _logger;
@@ -34,6 +55,23 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
 
     public static bool IsRunningForKb(string kbId) =>
         !string.IsNullOrWhiteSpace(kbId) && _runningByKb.TryGetValue(kbId, out var running) && running;
+
+    public static (EntityBackfillSchedulerState State, string? ActiveKbId) GetSchedulerSnapshot() =>
+        (_schedulerState, _activeKbId);
+
+    public static IReadOnlyList<EntityBackfillWorkload> OrderPendingWorkloads(IEnumerable<EntityBackfillWorkload> workloads) =>
+        workloads
+            .OrderBy(w => w.EstimatedTokenCount > 0 ? w.EstimatedTokenCount : w.DocumentCount)
+            .ThenBy(w => w.DocumentCount)
+            .ToList();
+
+    public static async Task<bool> HasActiveSyncJobAsync(ICatalogStore catalog, string kbId, CancellationToken ct = default)
+    {
+        var jobs = await catalog.ListJobsAsync(kbId, ct);
+        return jobs.Any(j =>
+            string.Equals(j.Operation, "sync", StringComparison.OrdinalIgnoreCase) &&
+            j.Status is JobStatus.Running or JobStatus.Queued);
+    }
 
     public EntityExtractionBackfillWorker(
         IServiceProvider serviceProvider,
@@ -60,6 +98,9 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
 
             while (!stoppingToken.IsCancellationRequested)
             {
+                _schedulerState = EntityBackfillSchedulerState.Idle;
+                _activeKbId = null;
+
                 var requested = await EntityExtractionBackfillSignal.ReadAsync(_idleInterval, stoppingToken);
                 if (requested != null)
                 {
@@ -73,31 +114,57 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
         {
+            _schedulerState = EntityBackfillSchedulerState.Idle;
+            _activeKbId = null;
             _logger.LogDebug("[EntityExtractionBackfill] 已停止");
         }
     }
 
-    /// <summary>扫描全部启用知识库，串行补齐待抽取实体的知识库。</summary>
+    /// <summary>扫描全部启用知识库，按 SJF（工作量从小到大）顺序串行补齐。</summary>
     public async Task ScanAllAsync(CancellationToken ct = default)
     {
         try
         {
+            _schedulerState = EntityBackfillSchedulerState.SelectingNextKb;
             using var scope = _serviceProvider.CreateScope();
             var catalog = scope.ServiceProvider.GetRequiredService<ICatalogStore>();
+            var storage = scope.ServiceProvider.GetRequiredService<IKnowledgeBaseStorageManager>();
+
             var kbs = await catalog.ListKnowledgeBasesAsync(ct);
+            var candidates = new List<EntityBackfillWorkload>();
+
             foreach (var kb in kbs.Where(k => k.Enabled))
             {
                 if (ct.IsCancellationRequested) return;
-                await BackfillOneAsync(kb.Id, ct);
+                if (!await storage.ExistsAsync(kb.Id, ct)) continue;
+                if (await HasActiveSyncJobAsync(catalog, kb.Id, ct)) continue;
+
+                await using var lease = await storage.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly, ct);
+                var status = await lease.Store.GetEntityExtractionStatusAsync(ct);
+                if (status.Status == EntityExtractionStatus.Pending)
+                {
+                    candidates.Add(new EntityBackfillWorkload(kb.Id, status.DocumentCount, status.EstimatedTokenCount));
+                }
+            }
+
+            foreach (var workload in OrderPendingWorkloads(candidates))
+            {
+                if (ct.IsCancellationRequested) return;
+                await BackfillOneAsync(workload.KnowledgeBaseId, ct);
             }
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogWarning(ex, "[EntityExtractionBackfill] 全量扫描异常");
         }
+        finally
+        {
+            _schedulerState = EntityBackfillSchedulerState.Idle;
+            _activeKbId = null;
+        }
     }
 
-    /// <summary>增量补齐单个知识库的 NER 实体图谱（幂等：Ready/Empty 则 O(1) 返回）。</summary>
+    /// <summary>增量补齐单个知识库的 NER 实体图谱（支持前景 Sync 抢占、分窗微批、断点续抽）。</summary>
     public async Task<bool> BackfillOneAsync(string knowledgeBaseId, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(knowledgeBaseId)) return false;
@@ -105,9 +172,21 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
         try
         {
             using var scope = _serviceProvider.CreateScope();
+            var catalog = scope.ServiceProvider.GetRequiredService<ICatalogStore>();
             var storage = scope.ServiceProvider.GetRequiredService<IKnowledgeBaseStorageManager>();
             if (!await storage.ExistsAsync(knowledgeBaseId, ct))
             {
+                return false;
+            }
+
+            // 前景 Sync 抢占判定：同库存在活跃 sync 任务时直接让渡，避免争抢 _writeGate 与 CPU
+            if (await HasActiveSyncJobAsync(catalog, knowledgeBaseId, ct))
+            {
+                _schedulerState = EntityBackfillSchedulerState.PreemptedBySync;
+                _activeKbId = knowledgeBaseId;
+                _logger.LogInformation(
+                    "[EntityExtractionBackfill] 知识库 {KbId} 存在活跃 sync 任务，主动让渡调度权",
+                    knowledgeBaseId);
                 return false;
             }
 
@@ -119,17 +198,19 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
             }
 
             _runningByKb[knowledgeBaseId] = true;
+            _activeKbId = knowledgeBaseId;
             try
             {
                 _logger.LogInformation(
-                    "[EntityExtractionBackfill] 知识库 {KbId} 实体状态 {Status} (doc={Docs}, contentGen={ContentGen}, entityGen={EntityGen})，开始基于分块增量抽取",
-                    knowledgeBaseId, status.Status, status.DocumentCount, status.ContentGeneration, status.EntityGeneration);
+                    "[EntityExtractionBackfill] 知识库 {KbId} 开始分窗增量实体抽取 (docs={Docs}, tokens={Tokens}, contentGen={ContentGen}, entityGen={EntityGen})",
+                    knowledgeBaseId, status.DocumentCount, status.EstimatedTokenCount, status.ContentGeneration, status.EntityGeneration);
 
                 var adapter = new SqliteChunkGraphSourceAdapter(lease.Store);
                 var items = await adapter.EnumerateAsync(ct);
                 if (items.Count == 0)
                 {
                     await lease.Store.MarkEntityExtractionCompletedAsync(status.ContentGeneration, ct);
+                    _schedulerState = EntityBackfillSchedulerState.Completed;
                     return true;
                 }
 
@@ -143,8 +224,6 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
                 var docRouter = DocumentExtractorRouter.CreateDefault();
                 var wikiExtractor = new WikiLinkExtractor();
                 var pipeline = new GraphBuildPipeline(docRouter, wikiExtractor, strategy, _logger);
-                var stateMachine = new GraphBuildStateMachine();
-                stateMachine.BeginScan(knowledgeBaseId);
 
                 var ruleCache = scope.ServiceProvider.GetService<CompiledRuleCache>();
                 var kbLevelRules = ruleCache != null
@@ -155,22 +234,55 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
                     ? _ => kbLevelRules
                     : null;
 
-                await pipeline.ExecuteAsync(
-                    items,
-                    lease.Store.GraphStore,
-                    stateMachine,
-                    onProgress: null,
-                    ct: ct,
-                    existingHashes: existingHashes,
-                    tier: "auto",
-                    curationRulesResolver: curationResolver);
+                int maxWorkers = Math.Clamp(Environment.ProcessorCount / 4, 1, 2);
+                int totalProcessed = 0;
+                int totalSkipped = 0;
+                int totalNodes = 0;
+                int totalEdges = 0;
+
+                for (int offset = 0; offset < items.Count; offset += WindowSize)
+                {
+                    if (ct.IsCancellationRequested) return false;
+
+                    // 每窗间隙检查前景 Sync 抢占：若新 sync 启动则立即让渡，已落库窗口由 existingHashes 断点续抽
+                    if (offset > 0 && await HasActiveSyncJobAsync(catalog, knowledgeBaseId, ct))
+                    {
+                        _schedulerState = EntityBackfillSchedulerState.Yielded;
+                        _logger.LogInformation(
+                            "[EntityExtractionBackfill] 知识库 {KbId} 在第 {Offset}/{Total} 篇处被前景 sync 抢占让渡，已保留断点进度",
+                            knowledgeBaseId, offset, items.Count);
+                        return false;
+                    }
+
+                    _schedulerState = EntityBackfillSchedulerState.RunningWindow;
+                    var window = items.Skip(offset).Take(WindowSize).ToList();
+                    var stateMachine = new GraphBuildStateMachine();
+                    stateMachine.BeginScan(knowledgeBaseId);
+
+                    await pipeline.ExecuteAsync(
+                        window,
+                        lease.Store.GraphStore,
+                        stateMachine,
+                        onProgress: null,
+                        ct: ct,
+                        existingHashes: existingHashes,
+                        tier: "auto",
+                        curationRulesResolver: curationResolver,
+                        maxDegreeOfParallelism: maxWorkers);
+
+                    var snap = stateMachine.GetSnapshot();
+                    totalProcessed += snap.ProcessedFiles;
+                    totalSkipped += snap.SkippedFiles;
+                    totalNodes += snap.TotalNodes;
+                    totalEdges += snap.TotalEdges;
+                }
 
                 await lease.Store.MarkEntityExtractionCompletedAsync(status.ContentGeneration, ct);
+                _schedulerState = EntityBackfillSchedulerState.Completed;
 
-                var snap = stateMachine.GetSnapshot();
                 _logger.LogInformation(
-                    "[EntityExtractionBackfill] 知识库 {KbId} 实体补齐完成: processed={Processed}, skipped={Skipped}, nodes={Nodes}, edges={Edges}, elapsed={Elapsed:F1}s",
-                    knowledgeBaseId, snap.ProcessedFiles, snap.SkippedFiles, snap.TotalNodes, snap.TotalEdges, snap.ElapsedSeconds);
+                    "[EntityExtractionBackfill] 知识库 {KbId} 实体补齐完成: processed={Processed}, skipped={Skipped}, nodes={Nodes}, edges={Edges}",
+                    knowledgeBaseId, totalProcessed, totalSkipped, totalNodes, totalEdges);
 
                 return true;
             }

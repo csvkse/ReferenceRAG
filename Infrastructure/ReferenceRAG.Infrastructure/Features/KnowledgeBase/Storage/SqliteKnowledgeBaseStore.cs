@@ -4871,17 +4871,20 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
         int docCount = 0;
         int entityNodeCount = 0;
+        long estimatedTokens = 0;
         using (var c = conn.CreateCommand())
         {
             c.CommandText = @"
                 SELECT
                     (SELECT COUNT(1) FROM documents),
-                    (SELECT COUNT(1) FROM graph_nodes WHERE type NOT IN ('document', 'tag', 'heading', 'external'));";
+                    (SELECT COUNT(1) FROM graph_nodes WHERE type NOT IN ('document', 'tag', 'heading', 'external')),
+                    (SELECT COALESCE(SUM(token_count), 0) FROM chunks WHERE enabled = 1);";
             using var r = await c.ExecuteReaderAsync(ct);
             if (await r.ReadAsync(ct))
             {
                 docCount = r.IsDBNull(0) ? 0 : r.GetInt32(0);
                 entityNodeCount = r.IsDBNull(1) ? 0 : r.GetInt32(1);
+                estimatedTokens = r.IsDBNull(2) ? 0 : r.GetInt64(2);
             }
         }
 
@@ -4891,7 +4894,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 ? EntityExtractionStatus.Ready
                 : EntityExtractionStatus.Pending);
 
-        return new EntityExtractionStatusInfo(status, contentGen, entityGen, docCount, entityNodeCount);
+        return new EntityExtractionStatusInfo(status, contentGen, entityGen, docCount, entityNodeCount, estimatedTokens);
     }
 
     public async Task MarkEntityExtractionCompletedAsync(long contentGeneration, CancellationToken ct = default)

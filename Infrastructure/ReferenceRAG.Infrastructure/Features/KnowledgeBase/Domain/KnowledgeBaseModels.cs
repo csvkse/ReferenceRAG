@@ -239,7 +239,8 @@ public sealed record EntityExtractionStatusInfo(
     long ContentGeneration,
     long EntityGeneration,
     int DocumentCount,
-    int EntityNodeCount);
+    int EntityNodeCount,
+    long EstimatedTokenCount = 0);
 
 
 /// <summary>

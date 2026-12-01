@@ -102,4 +102,53 @@ public sealed class EntityExtractionBackfillGateTests
         var extSource = File.ReadAllText(extPath);
         Assert.Contains("AddHostedService<EntityExtractionBackfillWorker>", extSource);
     }
+
+    [Fact]
+    public void Gate_EntityBackfillScheduler_OrdersSmallestWorkloadFirst_SJF()
+    {
+        var workloads = new[]
+        {
+            new ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityBackfillWorkload("kb_novel", 1042, 50_000_000),
+            new ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityBackfillWorkload("kb_notes", 6781, 2_000_000),
+            new ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityBackfillWorkload("kb_default", 165, 300_000),
+        };
+
+        var ordered = ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityExtractionBackfillWorker.OrderPendingWorkloads(workloads);
+        Assert.Equal("kb_default", ordered[0].KnowledgeBaseId);
+        Assert.Equal("kb_notes", ordered[1].KnowledgeBaseId);
+        Assert.Equal("kb_novel", ordered[2].KnowledgeBaseId);
+    }
+
+    [Fact]
+    public async Task Gate_EntityBackfillScheduler_PreemptsWhenSyncJobIsActive()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "refrg_preempt_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var catalog = new CatalogStore(Path.Combine(tempDir, "catalog.db"));
+            await catalog.InitializeAsync();
+
+            await catalog.SaveJobAsync(new JobDefinition(
+                Id: "job_sync_1",
+                Operation: "sync",
+                KnowledgeBaseId: "kb_busy",
+                ExpectedIndexEpoch: 1,
+                Status: JobStatus.Running,
+                Phase: OperationPhase.Chunking,
+                TotalUnits: 100,
+                ProcessedUnits: 10,
+                IdempotencyKey: "k1",
+                ErrorMessage: null,
+                CreatedAt: DateTime.UtcNow,
+                FinishedAt: null));
+
+            Assert.True(await ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityExtractionBackfillWorker.HasActiveSyncJobAsync(catalog, "kb_busy"));
+            Assert.False(await ReferenceRAG.Business.Features.KnowledgeBase.Services.EntityExtractionBackfillWorker.HasActiveSyncJobAsync(catalog, "kb_idle"));
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }
