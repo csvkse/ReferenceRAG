@@ -303,4 +303,34 @@ public class IndexJobsController : ControllerBase
 
         return NotFound(new { error = $"任务 '{jobId}' 不存在或已完成" });
     }
+
+    /// <summary>从断点续跑已中断/失败的知识库同步任务</summary>
+    [RequireScope("index:write", "Execute")]
+    [HttpPost("{jobId}/resume")]
+    public async Task<ActionResult<IndexJobResponse>> ResumeJob(string jobId)
+    {
+        if (_catalogStore == null || _kbService == null)
+            return BadRequest(new { error = "当前服务未启用知识库作业管理" });
+
+        var kbJob = await _catalogStore.GetJobAsync(jobId);
+        if (kbJob == null)
+            return NotFound(new { error = $"任务 '{jobId}' 不存在" });
+
+        if (!string.Equals(kbJob.Operation, "sync", StringComparison.OrdinalIgnoreCase))
+            return BadRequest(new { error = $"暂仅支持文档同步任务断点续跑（当前类型: {kbJob.Operation}）" });
+
+        string? connectorId = null;
+        if (!string.IsNullOrWhiteSpace(kbJob.IdempotencyKey))
+        {
+            var parts = kbJob.IdempotencyKey.Split(':');
+            if (parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]))
+            {
+                connectorId = parts[1];
+            }
+        }
+
+        var resumed = await _kbService.TriggerSyncJobAsync(kbJob.KnowledgeBaseId, connectorId, HttpContext.RequestAborted);
+        var (kbNames, connNames) = await BuildTargetLookupAsync();
+        return Accepted($"/api/index/jobs/{resumed.Id}", MapKbJobToResponse(resumed, kbNames, connNames));
+    }
 }

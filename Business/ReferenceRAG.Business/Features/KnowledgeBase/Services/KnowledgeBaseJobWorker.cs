@@ -37,24 +37,68 @@ public sealed class KnowledgeBaseJobWorker : BackgroundService
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        _logger.LogInformation("[KnowledgeBaseJobWorker] 知识库受管作业调度工作者已启动。");
+        int maxParallelKbs = Math.Clamp(Environment.ProcessorCount / 2, 2, 3);
+        _logger.LogInformation(
+            "[KnowledgeBaseJobWorker] 知识库分区并行调度器已启动（最大跨库并发={MaxParallel}，同库严格串行）。",
+            maxParallelKbs);
+
+        using var concurrencyLimiter = new SemaphoreSlim(maxParallelKbs, maxParallelKbs);
+        var activePartitionTasks = new List<Task>();
 
         while (!stoppingToken.IsCancellationRequested)
         {
-            KnowledgeBaseJobRequest request;
+            string kbId;
             try
             {
-                request = await _queue.DequeueAsync(stoppingToken);
+                kbId = await _queue.DequeueActivePartitionAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
                 break;
             }
 
-            await ProcessJobRequestAsync(request, stoppingToken);
+            try
+            {
+                await concurrencyLimiter.WaitAsync(stoppingToken);
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+            {
+                break;
+            }
+
+            var task = Task.Run(async () =>
+            {
+                try
+                {
+                    while (!stoppingToken.IsCancellationRequested &&
+                           _queue.TryDequeueForPartition(kbId, out var req) &&
+                           req != null)
+                    {
+                        await ProcessJobRequestAsync(req, stoppingToken);
+                    }
+                }
+                finally
+                {
+                    _queue.MarkPartitionIdle(kbId);
+                    concurrencyLimiter.Release();
+                }
+            }, stoppingToken);
+
+            lock (activePartitionTasks)
+            {
+                activePartitionTasks.RemoveAll(t => t.IsCompleted);
+                activePartitionTasks.Add(task);
+            }
         }
 
-        _logger.LogInformation("[KnowledgeBaseJobWorker] 知识库受管作业调度工作者已平稳停止。");
+        Task[] remaining;
+        lock (activePartitionTasks) remaining = activePartitionTasks.ToArray();
+        if (remaining.Length > 0)
+        {
+            try { await Task.WhenAll(remaining); } catch { }
+        }
+
+        _logger.LogInformation("[KnowledgeBaseJobWorker] 知识库分区并行调度器已平稳停止。");
     }
 
     private async Task ProcessJobRequestAsync(KnowledgeBaseJobRequest request, CancellationToken stoppingToken)

@@ -61,16 +61,49 @@ public sealed class JobRecoveryService : IHostedService
                     }
                     else
                     {
+                        var canAutoResume = string.Equals(job.Operation, "sync", StringComparison.OrdinalIgnoreCase);
                         updated = job with
                         {
                             Status = JobStatus.Failed,
-                            ErrorMessage = "服务进程重启或异常中断，任务已终止（可重新触发）",
+                            ErrorMessage = canAutoResume
+                                ? "服务进程重启中断，已自动重新入队断点续跑"
+                                : "服务进程重启或异常中断，任务已终止（可重新触发）",
                             FinishedAt = DateTime.UtcNow
                         };
                     }
 
                     await catalog.SaveJobAsync(updated, CancellationToken.None);
                     recoveredCount++;
+
+                    if (job.Status != JobStatus.Cancelling &&
+                        string.Equals(job.Operation, "sync", StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(job.KnowledgeBaseId))
+                    {
+                        var kbService = scope.ServiceProvider.GetService<IKnowledgeBaseService>();
+                        if (kbService != null)
+                        {
+                            string? connectorId = null;
+                            if (!string.IsNullOrWhiteSpace(job.IdempotencyKey))
+                            {
+                                var parts = job.IdempotencyKey.Split(':');
+                                if (parts.Length >= 2 && !string.IsNullOrWhiteSpace(parts[1]))
+                                {
+                                    connectorId = parts[1];
+                                }
+                            }
+                            try
+                            {
+                                var resumed = await kbService.TriggerSyncJobAsync(job.KnowledgeBaseId, connectorId, CancellationToken.None);
+                                _logger.LogInformation(
+                                    "[JobRecoveryService] 已为中断任务 {OldJobId} 自动触发断点续跑新任务 {NewJobId} (KbId={KbId}, ConnId={ConnId})",
+                                    job.Id, resumed.Id, job.KnowledgeBaseId, connectorId ?? "auto");
+                            }
+                            catch (Exception resumeEx)
+                            {
+                                _logger.LogWarning(resumeEx, "[JobRecoveryService] 自动续跑触发失败: {OldJobId}", job.Id);
+                            }
+                        }
+                    }
 
                     _logger.LogWarning(
                         "[JobRecoveryService] 成功恢复孤儿作业 {JobId} (Op: {Op}, 原状态: {OldStatus}, 进度: {Processed}/{Total}) -> 已收口终态: {NewStatus}",

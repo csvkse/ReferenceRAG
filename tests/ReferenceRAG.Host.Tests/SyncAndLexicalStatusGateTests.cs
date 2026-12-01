@@ -193,4 +193,47 @@ public sealed class SyncAndLexicalStatusGateTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Gate_PartitionedKbJobQueue_SchedulesDistinctKbsConcurrentlyAndSerializesSameKb()
+    {
+        var queue = new ReferenceRAG.Business.Features.KnowledgeBase.Services.KnowledgeBaseJobQueue();
+        var connA = new ConnectorDefinition("c1", "kb_alpha", "Folder", ".", "*.txt", 1, true, DateTime.UtcNow, DateTime.UtcNow);
+        var connB = new ConnectorDefinition("c2", "kb_beta", "Folder", ".", "*.txt", 1, true, DateTime.UtcNow, DateTime.UtcNow);
+
+        var jobA1 = new JobDefinition("jA1", "sync", "kb_alpha", 1, JobStatus.Queued, OperationPhase.None, 0, 0, "kb_alpha:c1:1", null, DateTime.UtcNow, null);
+        var jobA2 = new JobDefinition("jA2", "sync", "kb_alpha", 1, JobStatus.Queued, OperationPhase.None, 0, 0, "kb_alpha:c1:2", null, DateTime.UtcNow, null);
+        var jobB1 = new JobDefinition("jB1", "sync", "kb_beta", 1, JobStatus.Queued, OperationPhase.None, 0, 0, "kb_beta:c2:1", null, DateTime.UtcNow, null);
+
+        await queue.EnqueueAsync(ReferenceRAG.Business.Features.KnowledgeBase.Services.KnowledgeBaseJobRequest.ForSync(jobA1, connA, new()));
+        await queue.EnqueueAsync(ReferenceRAG.Business.Features.KnowledgeBase.Services.KnowledgeBaseJobRequest.ForSync(jobA2, connA, new()));
+        await queue.EnqueueAsync(ReferenceRAG.Business.Features.KnowledgeBase.Services.KnowledgeBaseJobRequest.ForSync(jobB1, connB, new()));
+
+        // 不同知识库各自成为独立活跃分区，可被跨库并行消费
+        var p1 = await queue.DequeueActivePartitionAsync();
+        var p2 = await queue.DequeueActivePartitionAsync();
+        Assert.Equal(new[] { "kb_alpha", "kb_beta" }, new[] { p1, p2 }.OrderBy(x => x).ToArray());
+
+        // 同库严格 FIFO 串行出队
+        Assert.True(queue.TryDequeueForPartition("kb_alpha", out var firstA));
+        Assert.Equal("jA1", firstA!.Job.Id);
+        Assert.True(queue.TryDequeueForPartition("kb_alpha", out var secondA));
+        Assert.Equal("jA2", secondA!.Job.Id);
+        Assert.False(queue.TryDequeueForPartition("kb_alpha", out _));
+    }
+
+    [Fact]
+    public void Gate_SyncWorkerUsesFastSourceRevisionSkipAndRecoverySupportsResume()
+    {
+        var root = FindRepoRoot();
+        var workerSource = File.ReadAllText(Path.Combine(
+            root, "Infrastructure", "ReferenceRAG.Infrastructure", "Features", "KnowledgeBase", "Jobs", "KnowledgeBaseSyncWorker.cs"));
+        int skipIdx = workerSource.IndexOf("existingRevisions.TryGetValue(change.SourceKey", StringComparison.Ordinal);
+        int openIdx = workerSource.IndexOf("connector.OpenReadAsync(change", StringComparison.Ordinal);
+        Assert.True(skipIdx > 0 && openIdx > skipIdx, "Fast source_revision skip must precede OpenReadAsync");
+
+        var recoverySource = File.ReadAllText(Path.Combine(
+            root, "Business", "ReferenceRAG.Business", "Features", "KnowledgeBase", "Services", "JobRecoveryService.cs"));
+        Assert.Contains("TriggerSyncJobAsync", recoverySource);
+    }
 }

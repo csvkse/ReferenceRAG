@@ -185,6 +185,27 @@ public sealed class KnowledgeBaseSyncWorker
                 }
             }
 
+            Dictionary<string, string>? existingRevisions = null;
+            if (plan == null && changes.Count > 0 && await _storageManager.ExistsAsync(job.KnowledgeBaseId, ct))
+            {
+                try
+                {
+                    var snapshot = await _storageManager.ReadConnectorIndexSnapshotAsync(job.KnowledgeBaseId, connector.Id, ct);
+                    existingRevisions = new Dictionary<string, string>(StringComparer.Ordinal);
+                    foreach (var doc in snapshot.Documents)
+                    {
+                        if (!string.IsNullOrEmpty(doc.SourceKey) && !string.IsNullOrEmpty(doc.SourceRevision))
+                        {
+                            existingRevisions[doc.SourceKey] = doc.SourceRevision;
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger?.LogDebug(ex, "[KnowledgeBaseSyncWorker] 读取断点快照失败，回退全量比对: {KbId}", job.KnowledgeBaseId);
+                }
+            }
+
             int processed = 0;
             int committedDocs = 0;
             int errors = 0;
@@ -217,6 +238,20 @@ public sealed class KnowledgeBaseSyncWorker
                     committedDocs++;
                     processed++;
                     await stateMachine.UpdateProgressAsync(processed, ct: ct);
+                    continue;
+                }
+
+                // 断点续跑与增量快速跳过：若 source_revision (Size + Mtime) 未变化，免读盘与免哈希直接跳过
+                if (existingRevisions != null &&
+                    !string.IsNullOrEmpty(change.SourceRevision) &&
+                    existingRevisions.TryGetValue(change.SourceKey, out var existingRev) &&
+                    string.Equals(existingRev, change.SourceRevision, StringComparison.Ordinal))
+                {
+                    processed++;
+                    if (processed % 50 == 0 || processed == changes.Count)
+                    {
+                        await stateMachine.UpdateProgressAsync(processed, ct: ct);
+                    }
                     continue;
                 }
 
