@@ -371,12 +371,12 @@ export const fileSystemApi = {
     upload: (path, formData, sourcePath = '') => api.post(`/FileSystem/upload?path=${encodeURIComponent(path)}&sourcePath=${encodeURIComponent(sourcePath || '')}`, formData, {
         headers: { 'Content-Type': 'multipart/form-data' }
     }),
-    readRange: (path, startLine = 1, endLine = 200, sourcePath = '', config = {}) =>
-        api.get('/FileSystem/read-range', { params: { path, startLine, endLine, sourcePath }, ...config }),
-    getMetadata: (path, sourcePath = '') =>
-        api.get('/FileSystem/metadata', { params: { path, sourcePath } }),
-    getOutline: (path, sourcePath = '') =>
-        api.get('/FileSystem/outline', { params: { path, sourcePath } }),
+    readRange: (path, startLine = 1, endLine = 200, sourcePath = '', config = {}, encoding = '') =>
+        api.get('/FileSystem/read-range', { params: { path, startLine, endLine, sourcePath, ...(encoding && encoding !== 'auto' ? { encoding } : {}) }, ...config }),
+    getMetadata: (path, sourcePath = '', encoding = '') =>
+        api.get('/FileSystem/metadata', { params: { path, sourcePath, ...(encoding && encoding !== 'auto' ? { encoding } : {}) } }),
+    getOutline: (path, sourcePath = '', encoding = '') =>
+        api.get('/FileSystem/outline', { params: { path, sourcePath, ...(encoding && encoding !== 'auto' ? { encoding } : {}) } }),
     search: (query) => api.post('/FileSystem/search', query),
     searchLines: (payload, config = {}) => api.post('/FileSystem/search-lines', payload, config),
     findFiles: (sourceName = null, globPattern = '*', maxResults = 100) =>

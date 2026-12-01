@@ -57,11 +57,31 @@ public sealed class PlainTextDocumentExtractor : IDocumentContentExtractor
             );
         }
 
-        string text = TextEncodingAdapter.DetectAndDecode(bytes);
+        var decoded = TextEncodingAdapter.DetectAndDecodeWithDiagnostics(bytes);
+        if (string.IsNullOrWhiteSpace(decoded.Text))
+        {
+            return new DocumentExtractResult(
+                Status: DocumentParseStatus.EmptyDocument,
+                ExtractedText: string.Empty,
+                DiagnosticMessage: "纯文本文件内容为空"
+            );
+        }
+
+        if (decoded.Detection.HealthStatus == TextHealthStatus.Garbled)
+        {
+            return new DocumentExtractResult(
+                Status: DocumentParseStatus.QualityRejected,
+                ExtractedText: string.Empty,
+                ExtractedCharCount: decoded.Text.Length,
+                DiagnosticMessage: $"[{decoded.Detection.EncodingName}] {decoded.Detection.DiagnosticReason ?? "文件疑似严重乱码或损坏，已拦截切片与图谱构图"}"
+            );
+        }
+
         return new DocumentExtractResult(
-            Status: string.IsNullOrWhiteSpace(text) ? DocumentParseStatus.EmptyDocument : DocumentParseStatus.Success,
-            ExtractedText: text,
-            ExtractedCharCount: text.Length
+            Status: DocumentParseStatus.Success,
+            ExtractedText: decoded.Text,
+            ExtractedCharCount: decoded.Text.Length,
+            DiagnosticMessage: decoded.Detection.IsMojibakeRepaired ? decoded.Detection.DiagnosticReason : null
         );
     }
 }

@@ -318,7 +318,8 @@ public sealed class FileSystemController : ControllerBase
         [FromQuery] string path,
         [FromQuery] int startLine = 1,
         [FromQuery] int endLine = 200,
-        [FromQuery] string? sourcePath = null)
+        [FromQuery] string? sourcePath = null,
+        [FromQuery] string? encoding = null)
     {
         if (string.IsNullOrWhiteSpace(path))
             return BadRequest(new { error = "路径不能为空" });
@@ -335,7 +336,7 @@ public sealed class FileSystemController : ControllerBase
 
         try
         {
-            var result = await _fileReaderService.ReadLineRangeAsync(normalized, startLine, endLine, ct: HttpContext.RequestAborted);
+            var result = await _fileReaderService.ReadLineRangeAsync(normalized, startLine, endLine, encoding: encoding, ct: HttpContext.RequestAborted);
             return Ok(result);
         }
         catch (Exception ex)
@@ -347,7 +348,10 @@ public sealed class FileSystemController : ControllerBase
 
     [HttpGet("metadata")]
     [HttpGet("outline")]
-    public async Task<IActionResult> GetMetadata([FromQuery] string path, [FromQuery] string? sourcePath = null)
+    public async Task<IActionResult> GetMetadata(
+        [FromQuery] string path,
+        [FromQuery] string? sourcePath = null,
+        [FromQuery] string? encoding = null)
     {
         if (string.IsNullOrWhiteSpace(path))
             return BadRequest(new { error = "路径不能为空" });
@@ -364,7 +368,7 @@ public sealed class FileSystemController : ControllerBase
 
         try
         {
-            var result = await _fileReaderService.GetMetadataAsync(normalized, ct: HttpContext.RequestAborted);
+            var result = await _fileReaderService.GetMetadataAsync(normalized, encoding: encoding, ct: HttpContext.RequestAborted);
             return Ok(result);
         }
         catch (Exception ex)

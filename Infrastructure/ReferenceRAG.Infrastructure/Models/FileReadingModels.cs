@@ -28,7 +28,10 @@ public sealed record FileMetadataResult(
     Dictionary<string, string> Frontmatter,
     List<HeadingOutlineItem> Headings,
     int? RagChunkCount = null,
-    DateTime? RagLastIndexed = null
+    DateTime? RagLastIndexed = null,
+    string? DetectedEncoding = null,
+    string? TextHealthStatus = null,
+    string? DiagnosticReason = null
 );
 
 /// <summary>
@@ -45,5 +48,8 @@ public sealed record FileLineRangeResult(
     int NextStartLine,
     long NextByteOffset,
     List<string> Lines,
-    string Content
+    string Content,
+    string? DetectedEncoding = null,
+    string? TextHealthStatus = null,
+    string? DiagnosticReason = null
 );

@@ -251,8 +251,9 @@ public sealed class ManagedFileSearchEngine : IFileSearchEngine
 
                 try
                 {
+                    var detectedEncoding = await ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectFileEncodingAsync(filePath, ct);
                     await using var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 8192, useAsync: true);
-                    using var reader = new StreamReader(fs, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
+                    using var reader = new StreamReader(fs, detectedEncoding, detectEncodingFromByteOrderMarks: true, bufferSize: 8192);
 
                     while (!ct.IsCancellationRequested)
                     {

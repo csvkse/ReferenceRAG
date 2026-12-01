@@ -3,7 +3,7 @@ import { useRouter, useRoute } from 'vue-router';
 import {
     useMessage, useThemeVars, NSpace, NCard, NInput, NInputNumber, NButton, NIcon, NTag, NText,
     NRadioGroup, NRadioButton, NSpin, NAlert, NEmpty, NTooltip, NBreadcrumb,
-    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch, NDrawer, NDrawerContent, NPopover, NTree
+    NBreadcrumbItem, NTabs, NTabPane, NVirtualList, NSwitch, NDrawer, NDrawerContent, NPopover, NTree, NSelect
 } from 'naive-ui';
 import {
     BookOutline, FolderOutline, RefreshOutline, DocumentTextOutline,
@@ -652,6 +652,25 @@ const component = /*@__PURE__*/ _defineComponent({
         const hitJumpIndexInput = ref(1);
         const hitJumpLineInput = ref(1);
         const tocFilterHitsOnly = ref(false);
+        const selectedEncoding = ref('auto');
+        const detectedEncodingLabel = ref('');
+        const textHealthStatus = ref('Clean');
+        const encodingDiagnosticReason = ref('');
+        const encodingOptions = [
+            { label: '编码: 自动探测', value: 'auto' },
+            { label: 'UTF-8', value: 'utf-8' },
+            { label: 'GB18030 (GBK)', value: 'gb18030' },
+            { label: 'Big5 (繁体)', value: 'big5' },
+            { label: 'Shift_JIS (日文)', value: 'shift_jis' },
+            { label: 'UTF-16 LE', value: 'utf-16' },
+            { label: '尝试修复双重乱码', value: 'repair-mojibake' }
+        ];
+        const handleEncodingChange = async (val) => {
+            selectedEncoding.value = val || 'auto';
+            windowStrategy.reset();
+            const anchorLine = Math.max(1, Number(currentDisplayLine?.value || targetLine.value || 1));
+            await loadWindow(anchorLine);
+        };
         const desktopSourceScrollRef = ref(null);
         const desktopTocScrollRef = ref(null);
         const mobileSourceScrollRef = ref(null);
@@ -1631,8 +1650,11 @@ const component = /*@__PURE__*/ _defineComponent({
             try {
                 const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
                 const range = ReaderStrategyFactory.calculateWindowRange(centerLine, totalLines.value, TIER_LIMITS.DEFAULT_WINDOW_SIZE);
-                const res = await fileSystemApi.readRange(currentPath.value, range.startLine, range.endLine, effectiveSourcePath);
+                const res = await fileSystemApi.readRange(currentPath.value, range.startLine, range.endLine, effectiveSourcePath, {}, selectedEncoding.value);
                 const data = res.data;
+                if (data?.detectedEncoding) detectedEncodingLabel.value = data.detectedEncoding;
+                if (data?.textHealthStatus) textHealthStatus.value = data.textHealthStatus;
+                encodingDiagnosticReason.value = data?.diagnosticReason || '';
 
                 windowStartLine.value = data.startLine || range.startLine;
                 windowEndLine.value = data.endLine || (windowStartLine.value + (data.lines?.length || 0) - 1);
@@ -1704,7 +1726,8 @@ const component = /*@__PURE__*/ _defineComponent({
                         expansion.newChunkStart,
                         expansion.newChunkEnd,
                         effectiveSourcePath,
-                        config
+                        config,
+                        selectedEncoding.value
                     );
                     chunkLines = (res.data?.lines || []).map((text, idx) => ({
                         line: expansion.newChunkStart + idx,
@@ -1891,7 +1914,7 @@ const component = /*@__PURE__*/ _defineComponent({
             prefetchInFlight.add(cacheKey);
             try {
                 const sourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
-                const res = await fileSystemApi.readRange(currentPath.value, start, end, sourcePath);
+                const res = await fileSystemApi.readRange(currentPath.value, start, end, sourcePath, {}, selectedEncoding.value);
                 const lines = (res.data?.lines || []).map((text, idx) => ({ line: start + idx, text }));
                 if (lines.length > 0) {
                     windowStrategy.rememberChunk(start, end, lines);
@@ -2038,9 +2061,13 @@ const component = /*@__PURE__*/ _defineComponent({
                 // 若 source 为源名称而非目录路径，则不作为沙箱前缀向下传递，避免路径校验越权假阳性
                 const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
 
+                selectedEncoding.value = 'auto';
                 // 1. 获取文件大纲与元数据 (微秒级 O(1) 内存流式)
-                const metaRes = await fileSystemApi.getMetadata(currentPath.value, effectiveSourcePath);
+                const metaRes = await fileSystemApi.getMetadata(currentPath.value, effectiveSourcePath, selectedEncoding.value);
                 const meta = metaRes.data;
+                detectedEncodingLabel.value = meta?.detectedEncoding || '';
+                textHealthStatus.value = meta?.textHealthStatus || 'Clean';
+                encodingDiagnosticReason.value = meta?.diagnosticReason || '';
                 totalLines.value = meta?.totalLines || 0;
                 fileSizeBytes.value = meta?.sizeBytes || 0;
                 isMarkdownFile.value = Boolean(meta?.isMarkdown);
@@ -2330,6 +2357,7 @@ const component = /*@__PURE__*/ _defineComponent({
             entityHoverDetails, hoveredEntityCard, ensureEntityHoverDetails,
             handleMarkdownEntityMouseOver, handleMarkdownEntityMouseOut, cancelEntityHoverClose, scheduleEntityHoverClose,
             readerFontSize, adjustFontSize,
+            selectedEncoding, detectedEncodingLabel, textHealthStatus, encodingDiagnosticReason, encodingOptions, handleEncodingChange,
             desktopSourceScrollRef, desktopTocScrollRef, mobileSourceScrollRef, mobileTocScrollRef,
             onSourceTreeScroll, onTocScroll,
             get BookOutline() { return BookOutline; },
@@ -2472,6 +2500,7 @@ component.template = `
           <n-tag v-if="currentSource" size="small" type="info" :bordered="false">{{ currentSource }}</n-tag>
           <n-tag size="small" round>{{ totalLines }} 行</n-tag>
           <n-tag size="small" :bordered="false">{{ formatBytes(fileSizeBytes) }}</n-tag>
+          <n-tag v-if="detectedEncodingLabel" size="small" :type="textHealthStatus === 'Garbled' ? 'error' : (textHealthStatus === 'Suspect' ? 'warning' : (textHealthStatus === 'Repaired' ? 'success' : 'default'))" :bordered="false">{{ detectedEncodingLabel }}</n-tag>
           <n-tag v-if="isStreamingWindow" size="small" type="warning" round>大文件流式模式</n-tag>
         </n-space>
 
@@ -2556,6 +2585,16 @@ component.template = `
             <n-radio-button value="paged" label="翻页" />
           </n-radio-group>
 
+          <!-- 编码切换 -->
+          <n-select
+            v-if="viewerMode !== 'binary'"
+            :value="selectedEncoding"
+            :options="encodingOptions"
+            size="small"
+            style="width: 145px"
+            @update:value="handleEncodingChange"
+          />
+
           <!-- 下载文件 -->
           <n-button size="small" text @click="handleDownload" :disabled="!currentPath">
             <template #icon><n-icon :component="OpenOutline" /></template>
@@ -2564,6 +2603,24 @@ component.template = `
         </n-space>
       </div>
     </n-card>
+
+    <!-- 乱码/编码诊断提示条 -->
+    <n-alert
+      v-if="viewerMode !== 'binary' && (textHealthStatus === 'Suspect' || textHealthStatus === 'Garbled' || textHealthStatus === 'Repaired')"
+      :type="textHealthStatus === 'Repaired' ? 'success' : (textHealthStatus === 'Garbled' ? 'error' : 'warning')"
+      size="small"
+      style="margin-bottom: 6px"
+      closable
+    >
+      <div style="display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px">
+        <span>{{ encodingDiagnosticReason || ('当前编码 ' + (detectedEncodingLabel || 'UTF-8') + ' 状态：' + textHealthStatus) }}</span>
+        <n-space v-if="textHealthStatus !== 'Repaired'" :size="6">
+          <n-button size="tiny" type="primary" secondary @click="handleEncodingChange('repair-mojibake')">尝试修复双重乱码</n-button>
+          <n-button size="tiny" secondary @click="handleEncodingChange('gb18030')">切换 GB18030</n-button>
+          <n-button size="tiny" secondary @click="handleEncodingChange('big5')">切换 Big5</n-button>
+        </n-space>
+      </div>
+    </n-alert>
 
     <!-- 浮动搜索栏 (Find Widget) -->
     <div

@@ -70,6 +70,7 @@ public sealed partial class FileReaderService : IFileReaderService
         int startLine = 1,
         int? endLine = null,
         long byteOffset = 0,
+        string? encoding = null,
         CancellationToken ct = default)
     {
         if (!File.Exists(normalizedPath))
@@ -120,7 +121,9 @@ public sealed partial class FileReaderService : IFileReaderService
         long nextByteOffset = 0;
         var reachedEof = false;
 
-        var detectedEncoding = await TextEncodingAdapter.DetectFileEncodingAsync(normalizedPath, ct);
+        var detection = await TextEncodingAdapter.DetectFileEncodingDetailedAsync(normalizedPath, encoding, ct);
+        var detectedEncoding = detection.Encoding;
+        var forceRepair = string.Equals(encoding, "repair-mojibake", StringComparison.OrdinalIgnoreCase);
 
         await using var fs = new FileStream(normalizedPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
         if (byteOffset > 0 && byteOffset < fs.Length)
@@ -188,6 +191,19 @@ public sealed partial class FileReaderService : IFileReaderService
 
         var totalLines = reachedEof ? (currentLine - 1) : -1;
         var content = string.Join("\n", lines);
+        var finalHealth = detection.HealthStatus;
+        var finalReason = detection.DiagnosticReason;
+        var finalEncodingName = detection.EncodingName;
+
+        if ((forceRepair || finalHealth == TextHealthStatus.Suspect || finalHealth == TextHealthStatus.Garbled)
+            && TextEncodingAdapter.TryRepairMojibake(content, forceRepair, out var repairedContent, out var repairReason))
+        {
+            content = repairedContent;
+            lines = repairedContent.Split('\n').ToList();
+            finalHealth = TextHealthStatus.Repaired;
+            finalReason = repairReason;
+            finalEncodingName = $"{finalEncodingName} (已修复双重乱码)";
+        }
 
         return new FileLineRangeResult(
             Path: normalizedPath,
@@ -200,11 +216,14 @@ public sealed partial class FileReaderService : IFileReaderService
             NextStartLine: hasMore ? (targetEnd + 1) : 0,
             NextByteOffset: nextByteOffset,
             Lines: lines,
-            Content: content
+            Content: content,
+            DetectedEncoding: finalEncodingName,
+            TextHealthStatus: finalHealth.ToString(),
+            DiagnosticReason: finalReason
         );
     }
 
-    public async Task<FileMetadataResult> GetMetadataAsync(string normalizedPath, CancellationToken ct = default)
+    public async Task<FileMetadataResult> GetMetadataAsync(string normalizedPath, string? encoding = null, CancellationToken ct = default)
     {
         if (!File.Exists(normalizedPath))
         {
@@ -273,7 +292,9 @@ public sealed partial class FileReaderService : IFileReaderService
         var inFrontmatter = false;
         var inCodeBlock = false;
 
-        var detectedEncoding = await TextEncodingAdapter.DetectFileEncodingAsync(normalizedPath, ct);
+        var detection = await TextEncodingAdapter.DetectFileEncodingDetailedAsync(normalizedPath, encoding, ct);
+        var detectedEncoding = detection.Encoding;
+        var forceRepair = string.Equals(encoding, "repair-mojibake", StringComparison.OrdinalIgnoreCase);
         var markdownTocStrategy = new MarkdownTocStrategy();
         var novelTocStrategy = new NovelChapterTocStrategy();
         const int maxHeadings = 5000;
@@ -376,7 +397,10 @@ public sealed partial class FileReaderService : IFileReaderService
             Frontmatter: frontmatter,
             Headings: headings,
             RagChunkCount: ragChunkCount,
-            RagLastIndexed: ragLastIndexed
+            RagLastIndexed: ragLastIndexed,
+            DetectedEncoding: detection.EncodingName,
+            TextHealthStatus: detection.HealthStatus.ToString(),
+            DiagnosticReason: detection.DiagnosticReason
         );
     }
 

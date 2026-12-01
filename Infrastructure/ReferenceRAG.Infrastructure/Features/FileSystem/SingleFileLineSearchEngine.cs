@@ -84,7 +84,6 @@ public static class FileEncodingStreamAdapter
             if (span[..probeLen].IndexOf((byte)0) >= 0)
                 return (true, Encoding.UTF8, 0);
 
-            // 严格 UTF-8 验证（裁剪尾部可能被 8KB 截断的半个多字节序列）
             int checkLen = span.Length;
             if (checkLen == 8192)
             {
@@ -94,17 +93,9 @@ public static class FileEncodingStreamAdapter
                     checkLen--;
             }
 
-            try
-            {
-                var strictUtf8 = new UTF8Encoding(false, true);
-                strictUtf8.GetCharCount(span[..Math.Max(0, checkLen)]);
-                return (false, new UTF8Encoding(false, false), 0);
-            }
-            catch (DecoderFallbackException)
-            {
-                var gb18030 = Encoding.GetEncoding("GB18030");
-                return (false, gb18030, 0);
-            }
+            var det = ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectEncodingInternal(
+                span[..Math.Max(0, checkLen)]);
+            return (false, det.Encoding, 0);
         }
         finally
         {

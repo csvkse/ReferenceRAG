@@ -296,4 +296,53 @@ public sealed class SyncAndLexicalStatusGateTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Gate_TextEncodingAdapter_ToleratesSingleBadUtf8Byte_DetectsGbkBig5_AndBlocksGarbledIngest()
+    {
+        System.Text.Encoding.RegisterProvider(System.Text.CodePagesEncodingProvider.Instance);
+
+        // ENC-1: UTF-8 中文长文本混入 2 个非法字节，不得整篇误回退为 GB18030
+        var cleanChinese = string.Concat(Enumerable.Repeat("这是一个正常的中文小说章节正文，讲述江湖侠客的恩怨情仇与武林风云。", 20));
+        var utf8Bytes = System.Text.Encoding.UTF8.GetBytes(cleanChinese);
+        var corruptedUtf8 = new byte[utf8Bytes.Length + 2];
+        Array.Copy(utf8Bytes, corruptedUtf8, utf8Bytes.Length);
+        corruptedUtf8[10] = 0xFF;
+        corruptedUtf8[^1] = 0x80;
+
+        var res1 = ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectAndDecodeWithDiagnostics(corruptedUtf8);
+        Assert.Equal("UTF-8", res1.Detection.EncodingName);
+        Assert.Contains("这是一个正常的中文小说", res1.Text);
+
+        // ENC-2: 无 BOM GB18030 与 Big5 文本识别
+        var gbkBytes = System.Text.Encoding.GetEncoding("GB18030").GetBytes(cleanChinese);
+        var resGbk = ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectAndDecodeWithDiagnostics(gbkBytes);
+        Assert.Equal("GB18030", resGbk.Detection.EncodingName);
+        Assert.Contains("江湖侠客", resGbk.Text);
+
+        var tradChinese = string.Concat(Enumerable.Repeat("這是一個繁體中文武俠小說章節正文，講述江湖俠客的恩怨情仇與武林風雲。", 20));
+        var big5Bytes = System.Text.Encoding.GetEncoding("Big5").GetBytes(tradChinese);
+        var resBig5 = ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectAndDecodeWithDiagnostics(big5Bytes);
+        Assert.Equal("Big5", resBig5.Detection.EncodingName);
+        Assert.Contains("繁體中文武俠小說", resBig5.Text);
+
+        // ENC-3: 双重乱码（UTF-8 被误当 GB18030 再次存成 UTF-8）自动逆向修复
+        var gbkMisread = System.Text.Encoding.GetEncoding("GB18030").GetString(utf8Bytes);
+        var doubleEncodedBytes = System.Text.Encoding.UTF8.GetBytes(gbkMisread);
+        var resMojibake = ReferenceRAG.Infrastructure.Features.Storage.Services.TextEncodingAdapter.DetectAndDecodeWithDiagnostics(doubleEncodedBytes);
+        Assert.Equal(ReferenceRAG.Infrastructure.Features.Storage.Services.TextHealthStatus.Repaired, resMojibake.Detection.HealthStatus);
+        Assert.Contains("江湖侠客", resMojibake.Text);
+
+        // ENC-4: 严重损坏乱码进入 PlainTextDocumentExtractor 时触发 QualityRejected 门禁
+        var randomGarbled = new byte[512];
+        new Random(42).NextBytes(randomGarbled);
+        for (int i = 0; i < randomGarbled.Length; i++)
+        {
+            if (randomGarbled[i] < 0x20) randomGarbled[i] = (byte)'?';
+        }
+        var extractor = new ReferenceRAG.Core.Features.DocumentExtraction.Extractors.PlainTextDocumentExtractor();
+        using var ms = new MemoryStream(randomGarbled);
+        var extractRes = await extractor.ExtractAsync(ms, "garbled.txt");
+        Assert.Equal(ReferenceRAG.Core.Features.DocumentExtraction.Domain.DocumentParseStatus.QualityRejected, extractRes.Status);
+    }
 }

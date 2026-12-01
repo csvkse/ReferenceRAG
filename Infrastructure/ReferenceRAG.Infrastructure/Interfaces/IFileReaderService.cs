@@ -17,6 +17,7 @@ public interface IFileReaderService
         int startLine = 1,
         int? endLine = null,
         long byteOffset = 0,
+        string? encoding = null,
         CancellationToken ct = default);
 
     /// <summary>
@@ -24,5 +25,6 @@ public interface IFileReaderService
     /// </summary>
     Task<FileMetadataResult> GetMetadataAsync(
         string normalizedPath,
+        string? encoding = null,
         CancellationToken ct = default);
 }
