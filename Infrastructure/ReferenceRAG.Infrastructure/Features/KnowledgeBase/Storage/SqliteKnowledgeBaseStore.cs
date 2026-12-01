@@ -102,6 +102,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     active_vector_count INTEGER NOT NULL DEFAULT 0,
                     lexical_generation INTEGER NOT NULL DEFAULT 0,
                     lexical_indexed_rowid INTEGER NOT NULL DEFAULT 0,
+                    entity_generation INTEGER NOT NULL DEFAULT 0,
                     tokenizer_version TEXT,
                     updated_at TEXT NOT NULL
                 );
@@ -240,6 +241,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 using var alterDiag = conn.CreateCommand();
                 alterDiag.CommandText = "ALTER TABLE documents ADD COLUMN diagnostic_message TEXT;";
                 await alterDiag.ExecuteNonQueryAsync(ct);
+            } catch (SqliteException) { }
+
+            try {
+                using var alterEntityGen = conn.CreateCommand();
+                alterEntityGen.CommandText = "ALTER TABLE kb_manifest ADD COLUMN entity_generation INTEGER NOT NULL DEFAULT 0;";
+                await alterEntityGen.ExecuteNonQueryAsync(ct);
             } catch (SqliteException) { }
 
             using (var ensureTitle = conn.CreateCommand())
@@ -4841,5 +4848,124 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             ActiveVectorCount: activeCount,
             ShadowExists: hasShadow,
             ShadowRowCount: shadowRows);
+    }
+
+    public async Task<EntityExtractionStatusInfo> GetEntityExtractionStatusAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+
+        long contentGen = 0;
+        long entityGen = 0;
+        using (var m = conn.CreateCommand())
+        {
+            m.CommandText = "SELECT content_generation, entity_generation FROM kb_manifest WHERE kb_id = @id;";
+            m.Parameters.AddWithValue("@id", KnowledgeBaseId);
+            using var r = await m.ExecuteReaderAsync(ct);
+            if (await r.ReadAsync(ct))
+            {
+                contentGen = r.IsDBNull(0) ? 0 : r.GetInt64(0);
+                entityGen = r.IsDBNull(1) ? 0 : r.GetInt64(1);
+            }
+        }
+
+        int docCount = 0;
+        int entityNodeCount = 0;
+        using (var c = conn.CreateCommand())
+        {
+            c.CommandText = @"
+                SELECT
+                    (SELECT COUNT(1) FROM documents),
+                    (SELECT COUNT(1) FROM graph_nodes WHERE type NOT IN ('document', 'tag', 'heading', 'external'));";
+            using var r = await c.ExecuteReaderAsync(ct);
+            if (await r.ReadAsync(ct))
+            {
+                docCount = r.IsDBNull(0) ? 0 : r.GetInt32(0);
+                entityNodeCount = r.IsDBNull(1) ? 0 : r.GetInt32(1);
+            }
+        }
+
+        var status = docCount == 0
+            ? EntityExtractionStatus.Empty
+            : (entityGen > 0 && entityGen >= contentGen
+                ? EntityExtractionStatus.Ready
+                : EntityExtractionStatus.Pending);
+
+        return new EntityExtractionStatusInfo(status, contentGen, entityGen, docCount, entityNodeCount);
+    }
+
+    public async Task MarkEntityExtractionCompletedAsync(long contentGeneration, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                UPDATE kb_manifest
+                SET entity_generation = MAX(entity_generation, @gen),
+                    updated_at = @now
+                WHERE kb_id = @id;";
+            cmd.Parameters.AddWithValue("@gen", contentGeneration);
+            cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+            cmd.Parameters.AddWithValue("@id", KnowledgeBaseId);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<IReadOnlyList<(string SourceKey, string TextContent)>> GetDocumentTextsForGraphAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection();
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT d.source_key, c.text
+            FROM documents d
+            INNER JOIN chunks c ON c.document_id = d.id
+            WHERE c.enabled = 1
+              AND (d.parse_status IS NULL OR d.parse_status = '' OR d.parse_status = 'Success')
+            ORDER BY d.source_key, c.ordinal;";
+
+        var result = new List<(string SourceKey, string TextContent)>();
+        string? currentKey = null;
+        var sb = new System.Text.StringBuilder();
+
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var key = reader.GetString(0);
+            var chunkText = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+            if (currentKey == null)
+            {
+                currentKey = key;
+            }
+            else if (!string.Equals(currentKey, key, StringComparison.Ordinal))
+            {
+                if (sb.Length > 0)
+                {
+                    result.Add((currentKey, sb.ToString()));
+                    sb.Clear();
+                }
+                currentKey = key;
+            }
+
+            if (!string.IsNullOrWhiteSpace(chunkText))
+            {
+                if (sb.Length > 0) sb.Append("\n\n");
+                sb.Append(chunkText);
+            }
+        }
+
+        if (currentKey != null && sb.Length > 0)
+        {
+            result.Add((currentKey, sb.ToString()));
+        }
+
+        return result;
     }
 }

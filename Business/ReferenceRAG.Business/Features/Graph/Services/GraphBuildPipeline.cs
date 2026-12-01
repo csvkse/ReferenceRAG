@@ -14,6 +14,7 @@ using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 using ReferenceRAG.Core.Features.DocumentExtraction.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Infrastructure.Features.FileSystem;
@@ -219,11 +220,42 @@ public sealed class GraphBuildStateMachine
 /// </summary>
 public sealed record GraphBuildSourceItem(
     string SourceKey,
-    Func<CancellationToken, Task<Stream>> OpenStreamAsync);
+    Func<CancellationToken, Task<Stream>> OpenStreamAsync,
+    Func<CancellationToken, Task<string?>>? ReadExtractedTextAsync = null);
 
 public interface IGraphSourceAdapter
 {
     Task<List<GraphBuildSourceItem>> EnumerateAsync(CancellationToken ct = default);
+}
+
+/// <summary>
+/// 知识库已切块文本适配器（Adapter Pattern）：
+/// 直接复用 kb.db 中 Sync 阶段已解析好的 chunks 文本进行图谱/实体抽取，
+/// 彻底避免二次枚举磁盘与二次 DocumentExtractorRouter 解析。
+/// </summary>
+public sealed class SqliteChunkGraphSourceAdapter : IGraphSourceAdapter
+{
+    private readonly IKnowledgeBaseStore _store;
+
+    public SqliteChunkGraphSourceAdapter(IKnowledgeBaseStore store)
+    {
+        _store = store;
+    }
+
+    public async Task<List<GraphBuildSourceItem>> EnumerateAsync(CancellationToken ct = default)
+    {
+        var docs = await _store.GetDocumentTextsForGraphAsync(ct);
+        var items = new List<GraphBuildSourceItem>(docs.Count);
+        foreach (var (sourceKey, textContent) in docs)
+        {
+            var capturedText = textContent;
+            items.Add(new GraphBuildSourceItem(
+                sourceKey,
+                _ => Task.FromResult<Stream>(Stream.Null),
+                _ => Task.FromResult<string?>(capturedText)));
+        }
+        return items;
+    }
 }
 
 public sealed class ConnectorGraphSourceAdapter : IGraphSourceAdapter
@@ -384,9 +416,12 @@ public sealed class GraphBuildPipeline
                 try
                 {
                     var extractSw = Stopwatch.StartNew();
-                    string content;
-                    await using (var stream = await item.OpenStreamAsync(token))
+                    string? content = item.ReadExtractedTextAsync != null
+                        ? await item.ReadExtractedTextAsync(token)
+                        : null;
+                    if (string.IsNullOrWhiteSpace(content))
                     {
+                        await using var stream = await item.OpenStreamAsync(token);
                         var extractRes = await _docRouter.ExtractAsync(stream, item.SourceKey, null, token);
                         if (extractRes.Status != DocumentParseStatus.Success || string.IsNullOrWhiteSpace(extractRes.ExtractedText))
                         {

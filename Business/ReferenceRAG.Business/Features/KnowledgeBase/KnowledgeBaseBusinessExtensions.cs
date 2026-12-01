@@ -30,6 +30,9 @@ public static class KnowledgeBaseBusinessExtensions
         // 词法倒排索引后台补齐：查询读路径只投递意图，构建全部在后台完成（消除首查 16 秒阻塞）。
         services.AddHostedService<LexicalIndexBackfillWorker>();
 
+        // 知识图谱实体（NER）后台增量补齐：直接复用 kb.db 分块文本，0 次重复磁盘读取与解析。
+        services.AddHostedService<EntityExtractionBackfillWorker>();
+
         // 分词器预热：jieba 词典是进程级静态单例，首次分词要 1.2s。
         // 不预热的话，这笔成本会精确落在"用户第一次检索"上。
         services.AddHostedService<LexicalSegmenterWarmupService>();

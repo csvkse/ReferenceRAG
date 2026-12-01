@@ -198,6 +198,21 @@ public interface IKnowledgeBaseStore
     /// 读取向量代次信息（活跃/上一代规格、旧代可回滚、影子表残留），只读不写。
     /// </summary>
     Task<VectorGenerationInfo> GetVectorGenerationInfoAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// 读取知识库实体抽取状态（只读，基于 content_generation vs entity_generation）。
+    /// </summary>
+    Task<EntityExtractionStatusInfo> GetEntityExtractionStatusAsync(CancellationToken ct = default);
+
+    /// <summary>
+    /// 标记知识库已完成到指定 content_generation 的实体抽取。
+    /// </summary>
+    Task MarkEntityExtractionCompletedAsync(long contentGeneration, CancellationToken ct = default);
+
+    /// <summary>
+    /// 直接从 kb.db 聚合读取各已成功解析文档的分块文本（供图谱/实体抽取复用，避免二次磁盘读取与解析）。
+    /// </summary>
+    Task<IReadOnlyList<(string SourceKey, string TextContent)>> GetDocumentTextsForGraphAsync(CancellationToken ct = default);
 }
 
 public sealed record ConnectorIndexSnapshot(

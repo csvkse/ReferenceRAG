@@ -408,6 +408,10 @@ public sealed class KnowledgeBaseSyncWorker
                 await using var optLease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
                 await optLease.Store.OptimizeLexicalIndexAsync(ct);
             }
+            if (committedDocs > 0)
+            {
+                EntityExtractionBackfillSignal.Request(job.KnowledgeBaseId);
+            }
             if (plan != null && errors == 0)
                 await ApplyFolderCleanupAsync(job.Id, plan, nextReadRevision, stateMachine, processed, ct);
 

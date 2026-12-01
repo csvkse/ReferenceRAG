@@ -218,6 +218,29 @@ public sealed record LexicalIndexBackfillResult(
     bool Rebuilt,
     string? Message = null);
 
+/// <summary>
+/// 知识图谱实体（NER）抽取生命周期状态
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum EntityExtractionStatus
+{
+    Empty = 0,
+    Pending = 1,
+    Running = 2,
+    Ready = 3,
+    Degraded = 4
+}
+
+/// <summary>
+/// 知识库实体抽取状态快照（基于 content_generation vs entity_generation 双代次对齐）
+/// </summary>
+public sealed record EntityExtractionStatusInfo(
+    EntityExtractionStatus Status,
+    long ContentGeneration,
+    long EntityGeneration,
+    int DocumentCount,
+    int EntityNodeCount);
+
 
 /// <summary>
 /// 逻辑嵌入模型规范契约（不可变 EmbeddingSpec，支持搜索与向量生成双通道解耦）

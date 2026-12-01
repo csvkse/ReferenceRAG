@@ -227,33 +227,37 @@ public class GraphController : ControllerBase
                         existingHashes = await lease.Store.GraphStore.GetDocumentHashesAsync(cts.Token);
                     }
 
-                    var allItems = new List<GraphBuildSourceItem>();
-                    var connectors = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(targetKbId);
-                    foreach (var connDef in connectors)
+                    var chunkAdapter = new SqliteChunkGraphSourceAdapter(lease.Store);
+                    var allItems = await chunkAdapter.EnumerateAsync(cts.Token);
+                    if (allItems.Count == 0)
                     {
-                        try
+                        var connectors = await _catalogStore.GetConnectorsByKnowledgeBaseAsync(targetKbId);
+                        foreach (var connDef in connectors)
                         {
-                            IDataConnector? connector = null;
-                            if (string.Equals(connDef.Kind, "Folder", StringComparison.OrdinalIgnoreCase))
+                            try
                             {
-                                if (Directory.Exists(connDef.TargetPath))
-                                    connector = new LocalFolderConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath, connDef.FilePattern);
-                            }
-                            else if (string.Equals(connDef.Kind, "SingleFile", StringComparison.OrdinalIgnoreCase) ||
-                                     string.Equals(connDef.Kind, "File", StringComparison.OrdinalIgnoreCase))
-                            {
-                                if (System.IO.File.Exists(connDef.TargetPath))
-                                    connector = new SingleFileConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath);
-                            }
+                                IDataConnector? connector = null;
+                                if (string.Equals(connDef.Kind, "Folder", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (Directory.Exists(connDef.TargetPath))
+                                        connector = new LocalFolderConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath, connDef.FilePattern);
+                                }
+                                else if (string.Equals(connDef.Kind, "SingleFile", StringComparison.OrdinalIgnoreCase) ||
+                                         string.Equals(connDef.Kind, "File", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (System.IO.File.Exists(connDef.TargetPath))
+                                        connector = new SingleFileConnector(connDef.Id, connDef.KnowledgeBaseId, connDef.TargetPath);
+                                }
 
-                            if (connector == null) continue;
-                            var adapter = new ConnectorGraphSourceAdapter(connector);
-                            var connItems = await adapter.EnumerateAsync(cts.Token);
-                            allItems.AddRange(connItems);
-                        }
-                        catch (Exception ex)
-                        {
-                            _logger.LogError(ex, "枚举知识库连接器失败: {ConnId}", connDef.Id);
+                                if (connector == null) continue;
+                                var adapter = new ConnectorGraphSourceAdapter(connector);
+                                var connItems = await adapter.EnumerateAsync(cts.Token);
+                                allItems.AddRange(connItems);
+                            }
+                            catch (Exception ex)
+                            {
+                                _logger.LogError(ex, "枚举知识库连接器失败: {ConnId}", connDef.Id);
+                            }
                         }
                     }
 
@@ -300,6 +304,8 @@ public class GraphController : ControllerBase
                     {
                         await lease.Store.GraphStore.ReplayManualOverridesAsync(kbLevelRules, cts.Token);
                     }
+                    var entityStatus = await lease.Store.GetEntityExtractionStatusAsync(cts.Token);
+                    await lease.Store.MarkEntityExtractionCompletedAsync(entityStatus.ContentGeneration, cts.Token);
                     var kbSnap = _buildStateMachine.GetSnapshot();
                     rebuilt += kbSnap.ProcessedFiles - kbSnap.FailedFiles;
                     failed += kbSnap.FailedFiles;
