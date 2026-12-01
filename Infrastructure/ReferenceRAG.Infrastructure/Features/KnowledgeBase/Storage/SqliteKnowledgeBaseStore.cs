@@ -315,6 +315,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             }
             catch (SqliteException) { }
 
+            await EnsureContentlessLexicalSchemaAsync(conn, ct);
+
             _initialized = true;
             _logger?.LogInformation("[SqliteKnowledgeBaseStore] kb.db 初始化完成: {KbId} ({DbPath})", KnowledgeBaseId, _dbPath);
         }
@@ -672,21 +674,43 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             using var conn = CreateConnection();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = @"
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
-                    title,
-                    heading,
-                    text,
-                    content='',
-                    contentless_delete=1,
-                    detail=column
-                );
-                INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('automerge', 8);
-                INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('crisismerge', 32);";
-            await cmd.ExecuteNonQueryAsync(ct);
+            await EnsureContentlessLexicalSchemaAsync(conn, ct);
         }
         finally { _writeGate.Release(); }
+    }
+
+    private async Task EnsureContentlessLexicalSchemaAsync(SqliteConnection conn, CancellationToken ct)
+    {
+        using (var check = conn.CreateCommand())
+        {
+            check.CommandText = "SELECT sql FROM sqlite_master WHERE type='table' AND name='fts_chunks_lexical';";
+            var existingSql = (await check.ExecuteScalarAsync(ct)) as string;
+            if (!string.IsNullOrEmpty(existingSql)
+                && (!existingSql.Contains("content=''", StringComparison.OrdinalIgnoreCase)
+                    || !existingSql.Contains("contentless_delete=1", StringComparison.OrdinalIgnoreCase)))
+            {
+                _logger?.LogInformation("[SqliteKnowledgeBaseStore] 检测到旧版 fts_chunks_lexical Schema，自动重建为 rowid 关联无内容 FTS5: {KbId}", KnowledgeBaseId);
+                using var drop = conn.CreateCommand();
+                drop.CommandText = @"
+                    DROP TABLE IF EXISTS fts_chunks_lexical;
+                    UPDATE kb_manifest SET lexical_generation = 0, lexical_indexed_rowid = 0, tokenizer_version = NULL;";
+                await drop.ExecuteNonQueryAsync(ct);
+            }
+        }
+
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
+                title,
+                heading,
+                text,
+                content='',
+                contentless_delete=1,
+                detail=column
+            );
+            INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('automerge', 8);
+            INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('crisismerge', 32);";
+        await cmd.ExecuteNonQueryAsync(ct);
     }
 
     private async Task<List<(long RowId, string ChunkId, string DocumentId, string SourceKey, string Text)>> ReadChunkBatchAsync(
