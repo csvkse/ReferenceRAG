@@ -152,10 +152,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
                     chunk_id UNINDEXED,
                     document_id UNINDEXED,
-                    text
+                    text,
+                    content='',
+                    contentless_delete=1
                 );
 
-                -- 词法倒排索引：与 fts_chunks 对称建表，避免首次查询时在读路径上现场建表与全量分词
+                -- 词法倒排索引：与 chunks 配合使用，已停写冗余旧表 fts_chunks，避免双写与双倍存储放大。
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
                     chunk_id UNINDEXED,
                     document_id UNINDEXED,
@@ -859,7 +861,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     }
 
     /// <summary>分词器版本号：写入 manifest，版本漂移时触发后台重建，防止索引/查询词项不一致。</summary>
-    private const string LexicalTokenizerVersion = "jieba-0.42.2/search-v1";
+    private const string LexicalTokenizerVersion = "jieba-0.42.2/search-v2-contentless";
+
+    private static object NormalizeStoredEmbeddingText(string text, string? embeddingText) =>
+        string.IsNullOrWhiteSpace(embeddingText) || string.Equals(text, embeddingText, StringComparison.Ordinal)
+            ? DBNull.Value
+            : embeddingText;
 
     private async Task<(int Rows, int Distinct)> GetLexicalRowCountsAsync(CancellationToken ct)
     {
@@ -1406,8 +1413,6 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         @text, @tokens, @emb_text,
                         @start_line, @end_line, @heading_path
                     );
-                    INSERT INTO fts_chunks (chunk_id, document_id, text)
-                    VALUES (@id, @doc_id, @text);
                 ";
                 insertChunkCmd.Parameters.AddWithValue("@id", chunk.ChunkId);
                 insertChunkCmd.Parameters.AddWithValue("@doc_id", docId);
@@ -1415,7 +1420,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertChunkCmd.Parameters.AddWithValue("@ordinal", chunk.Ordinal);
                 insertChunkCmd.Parameters.AddWithValue("@text", chunk.Text);
                 insertChunkCmd.Parameters.AddWithValue("@tokens", chunk.TokenCount);
-                insertChunkCmd.Parameters.AddWithValue("@emb_text", (object?)chunk.EmbeddingText ?? DBNull.Value);
+                insertChunkCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(chunk.Text, chunk.EmbeddingText));
                 insertChunkCmd.Parameters.AddWithValue("@start_line", chunk.StartLine);
                 insertChunkCmd.Parameters.AddWithValue("@end_line", chunk.EndLine);
                 insertChunkCmd.Parameters.AddWithValue("@heading_path", (object?)chunk.HeadingPath ?? DBNull.Value);
@@ -2204,7 +2209,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
         // 1. BM25 全文召回 (统计驱动的词法规划 + BM25F 多列打分)
         var isLongQuery = request.Query != null && request.Query.Length > 15;
-        var useLexicalTable = request.UseLexicalTokenizer || isDegraded || !hasVectorCoverage || request.QueryVector is not { Length: > 0 };
+        var hasLexicalTable = await HasLexicalIndexAsync(conn, tx, ct);
+        var useLexicalTable = hasLexicalTable || request.UseLexicalTokenizer || isDegraded || !hasVectorCoverage || request.QueryVector is not { Length: > 0 };
         var table = useLexicalTable ? "fts_chunks_lexical" : "fts_chunks";
         var useLexicalRecall = !request.VectorOnly || !hasVectorCoverage || request.QueryVector is not { Length: > 0 };
 
@@ -3841,8 +3847,6 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertChunk.CommandText = @"
                     INSERT INTO chunks (id, document_id, document_version, ordinal, text, token_count, enabled, start_line, end_line, heading_path)
                     VALUES (@id, @doc_id, 1, @ord, @text, @tokens, 1, @s_line, @e_line, @h_path);
-                    INSERT INTO fts_chunks (chunk_id, document_id, text)
-                    VALUES (@id, @doc_id, @text);
                 ";
                 insertChunk.Parameters.AddWithValue("@id", chunkId);
                 insertChunk.Parameters.AddWithValue("@doc_id", docId);
@@ -4088,15 +4092,13 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertChunk.CommandText = @"
                     INSERT INTO chunks (id, document_id, document_version, ordinal, text, token_count, embedding_text, enabled)
                     VALUES (@id, @doc_id, 1, @ordinal, @text, @tokens, @emb_text, 1);
-                    INSERT INTO fts_chunks (chunk_id, document_id, text)
-                    VALUES (@id, @doc_id, @text);
                 ";
                 insertChunk.Parameters.AddWithValue("@id", chunkId);
                 insertChunk.Parameters.AddWithValue("@doc_id", documentId);
                 insertChunk.Parameters.AddWithValue("@ordinal", nextOrdinal);
                 insertChunk.Parameters.AddWithValue("@text", text);
                 insertChunk.Parameters.AddWithValue("@tokens", tokenCount);
-                insertChunk.Parameters.AddWithValue("@emb_text", (object?)embeddingText ?? DBNull.Value);
+                insertChunk.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(text, embeddingText));
                 await insertChunk.ExecuteNonQueryAsync(ct);
             }
 
@@ -4222,22 +4224,17 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 ";
                 uCmd.Parameters.AddWithValue("@text", newText);
                 uCmd.Parameters.AddWithValue("@tokens", tokenCount);
-                uCmd.Parameters.AddWithValue("@emb_text", (object?)embeddingText ?? DBNull.Value);
+                uCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(newText, embeddingText));
                 uCmd.Parameters.AddWithValue("@id", chunkId);
                 await uCmd.ExecuteNonQueryAsync(ct);
             }
 
-            // 2. 更新 FTS
+            // 2. 更新词法 FTS（已停写冗余 fts_chunks，仅保留清理以兼容旧库）
             using (var cleanFts = conn.CreateCommand())
             {
                 cleanFts.Transaction = tx;
-                cleanFts.CommandText = @"
-                    DELETE FROM fts_chunks WHERE chunk_id = @id;
-                    INSERT INTO fts_chunks (chunk_id, document_id, text) VALUES (@id, @doc_id, @text);
-                ";
+                cleanFts.CommandText = "DELETE FROM fts_chunks WHERE chunk_id = @id;";
                 cleanFts.Parameters.AddWithValue("@id", chunkId);
-                cleanFts.Parameters.AddWithValue("@doc_id", docId);
-                cleanFts.Parameters.AddWithValue("@text", newText);
                 await cleanFts.ExecuteNonQueryAsync(ct);
             }
 

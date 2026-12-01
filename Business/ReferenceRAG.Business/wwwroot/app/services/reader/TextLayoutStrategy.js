@@ -52,28 +52,36 @@ export function resolveRowStyle() {
  * @param {boolean} isRegex 是否作为正则匹配
  * @returns {Array<{text: string, match: boolean}>}
  */
-export function splitHighlightSegments(text, pattern = '', isRegex = false) {
-    const str = text == null ? '' : String(text);
+export function compileHighlightPattern(pattern = '', isRegex = false) {
     const query = typeof pattern === 'string' ? pattern.trim() : '';
-    if (!str || !query) {
-        return [{ text: str, match: false }];
-    }
-
-    let regex = null;
+    if (!query) return null;
+    const escape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     try {
-        const source = isRegex ? query : query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        regex = new RegExp(source, 'gi');
+        return new RegExp(isRegex ? query : escape(query), 'gi');
     } catch {
         // 非法正则回退为字面量大小写不敏感匹配
-        const escaped = query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        regex = new RegExp(escaped, 'gi');
+        return new RegExp(escape(query), 'gi');
+    }
+}
+
+export const HIGHLIGHT_MAX_MATCHES = 64;
+
+/**
+ * 使用预编译正则分段。逐行渲染时每轮查询编译一次并复用，
+ * 避免每行 new RegExp（实测约 5× 耗时，见 docs/字典匹配高亮-性能实测.md）。
+ */
+export function splitHighlightSegmentsWith(regex, text) {
+    const str = text == null ? '' : String(text);
+    if (!str || !regex) {
+        return [{ text: str, match: false }];
     }
 
     const segments = [];
     let lastIndex = 0;
     let matchCount = 0;
     let m;
-    while ((m = regex.exec(str)) !== null && matchCount < 64) {
+    regex.lastIndex = 0;
+    while ((m = regex.exec(str)) !== null && matchCount < HIGHLIGHT_MAX_MATCHES) {
         if (m[0].length === 0) {
             regex.lastIndex += 1;
             continue;
@@ -93,6 +101,10 @@ export function splitHighlightSegments(text, pattern = '', isRegex = false) {
         segments.push({ text: str.slice(lastIndex), match: false });
     }
     return segments;
+}
+
+export function splitHighlightSegments(text, pattern = '', isRegex = false) {
+    return splitHighlightSegmentsWith(compileHighlightPattern(pattern, isRegex), text);
 }
 
 export const ReadingWidth = Object.freeze({

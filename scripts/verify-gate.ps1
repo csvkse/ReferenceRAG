@@ -75,6 +75,11 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw "G-FE-1 frontend/backend API parity gate failed with code $LASTEXITCODE"
     }
+    # G-DICT-3 字典匹配：AC 对拍、病态字典、相对性能、TypedArray 结构、归一化映射
+    node (Join-Path $RepoRoot "scripts\check-dictionary-bench.mjs")
+    if ($LASTEXITCODE -ne 0) {
+        throw "G-DICT-3 dictionary matching gate failed with code $LASTEXITCODE"
+    }
 
     # ── 3. 后端契约门禁与核心回归测试 ──
     Write-Section "3/4 Backend Quality Gate Contract & Regression Tests"

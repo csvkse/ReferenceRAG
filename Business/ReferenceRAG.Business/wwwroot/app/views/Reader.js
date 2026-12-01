@@ -1,4 +1,4 @@
-import { defineComponent as _defineComponent, ref, computed, watch, onMounted, onActivated, onUnmounted, nextTick } from 'vue';
+import { defineComponent as _defineComponent, ref, shallowRef, computed, watch, onMounted, onActivated, onUnmounted, nextTick } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import {
     useMessage, useThemeVars, NSpace, NCard, NInput, NInputNumber, NButton, NIcon, NTag, NText,
@@ -23,14 +23,22 @@ import {
     readPreferenceValue, writePreferenceValue, saveReadingProgress, getReadingProgress
 } from '/app/services/reader/LayoutPreference.js';
 import {
-    TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments,
+    TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle,
+    splitHighlightSegments, splitHighlightSegmentsWith, compileHighlightPattern,
     ReadingWidth, resolveReadingWidthStyle, ReadingTheme, READING_THEME_PRESETS, resolveReadingThemeStyle,
     ReadingFont, resolveReadingFontFamily
 } from '/app/services/reader/TextLayoutStrategy.js';
 import {
     ReflowMode, ReflowState, resolveReflowedLines, findReflowedLineIndex, isLineInItemRange
 } from '/app/services/reader/TextReflowStrategy.js';
-import { ReaderSearchEngine, EntityTypeLabels, EntityTrieMatcher, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
+import { ReaderSearchEngine, EntityTypeLabels, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
+import { createDictionaryMatcher, buildSegments } from '/app/services/reader/matching/DictionaryMatcher.js';
+import { normalizeDictionaryEntries, mergeEntryWithSource } from '/app/services/reader/matching/DictionaryStore.js';
+import { HighlightController } from '/app/services/reader/matching/HighlightController.js';
+import { supportsHighlightApi } from '/app/services/reader/matching/HighlightRenderer.js';
+import { DomMutationWatcher } from '/app/services/reader/matching/HighlightScheduler.js';
+import { MatcherCache } from '/app/services/reader/matching/DictionaryStore.js';
+import { WorkerMatcherClient } from '/app/services/reader/matching/WorkerMatcherClient.js';
 import { resolvePagedTargetIndex } from '/app/services/reader/pagedLayoutUtils.js';
 import {
     findHitIndexByNumber,
@@ -474,7 +482,6 @@ const component = /*@__PURE__*/ _defineComponent({
         const isRegexHighlight = ref(false);
         const lineJumpInput = ref(1);
         const isLinePulsing = ref(false);
-        const getHighlightSegments = (text) => splitHighlightSegments(text, highlightQuery.value, isRegexHighlight.value);
 
         // 状态机状态
         const loading = ref(false);
@@ -921,7 +928,54 @@ const component = /*@__PURE__*/ _defineComponent({
         const knownEntities = ref([]);
         let nerGeneration = 0;
 
-        const entityTrieMatcher = computed(() => new EntityTrieMatcher(knownEntities.value));
+        // 字典匹配门面：小实体集走 Trie，大实体集自动切 AC（扁平 TypedArray），
+        // 归一化策略在构建与扫描两侧保持一致。
+        // 大字典（≥ WORKER_DICT_THRESHOLD 条）在 Worker 构建自动机，主线程保持可交互；
+        // 构建完成前返回空匹配器（实体标注暂时不出现），完成后按指纹替换。
+        const WORKER_DICT_THRESHOLD = 5000;
+        const emptyMatcher = { id: 'empty', size: 0, scan() {}, matchAll() { return []; } };
+        const workerMatcherClient = new WorkerMatcherClient();
+        // shallowRef：自动机是含 TypedArray 的类实例，深层响应式代理会显著拖慢扫描
+        const workerAutomaton = shallowRef({ fingerprint: '', matcher: null });
+        // 与 createDictionaryMatcher 的去重/契约归一化保持一致，保证 patternIndex 与 entries 对齐
+        const entityEntries = computed(() => normalizeDictionaryEntries(knownEntities.value));
+        const entityMatcherEntries = computed(() => entityEntries.value.map(mergeEntryWithSource));
+        const entityNames = computed(() => entityEntries.value.map(e => e.key));
+        const entityFingerprint = computed(() => MatcherCache.fingerprint(entityNames.value));
+
+        const warmLargeEntityAutomaton = async () => {
+            const names = entityNames.value;
+            if (names.length < WORKER_DICT_THRESHOLD) return;
+            const fingerprint = entityFingerprint.value;
+            if (workerAutomaton.value.fingerprint === fingerprint) return;
+            const built = await workerMatcherClient.build(names, {});
+            if (!built.viaWorker) return;
+            // 构建期间字典可能已切换：指纹不一致则丢弃
+            if (entityFingerprint.value !== fingerprint) return;
+            workerAutomaton.value = { fingerprint, matcher: built.matcher };
+        };
+
+        const entityMatcherBundle = computed(() => {
+            const names = entityNames.value;
+            if (names.length >= WORKER_DICT_THRESHOLD) {
+                const cached = workerAutomaton.value;
+                if (cached.matcher && cached.fingerprint === entityFingerprint.value) {
+                    return {
+                        matcher: cached.matcher,
+                        entries: entityMatcherEntries.value,
+                        names,
+                        caseFold: false,
+                        matchMode: 'any'
+                    };
+                }
+                return { matcher: emptyMatcher, entries: [], names: [], caseFold: false, matchMode: 'any' };
+            }
+            return createDictionaryMatcher(knownEntities.value);
+        });
+        const markdownHighlightController = new HighlightController({
+            document: typeof document !== 'undefined' ? document : null,
+            limit: 1000
+        });
 
         const loadDocumentEntities = async () => {
             if (!nerEnabled.value || !currentPath.value) return;
@@ -948,7 +1002,12 @@ const component = /*@__PURE__*/ _defineComponent({
             } catch (e) {
                 console.debug('获取文档实体失败（静默降级）:', e?.message);
             } finally {
-                if (gen === nerGeneration) nerLoading.value = false;
+                if (gen === nerGeneration) {
+                    nerLoading.value = false;
+                    if (entityNames.value.length >= WORKER_DICT_THRESHOLD) {
+                        warmLargeEntityAutomaton();
+                    }
+                }
             }
         };
 
@@ -1202,19 +1261,42 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
-        // 增强高亮与实体片段生成器（Trie O(N) 单次线性扫描）
-        const getLineSegments = (text) => {
-            if (!nerEnabled.value || knownEntities.value.length === 0) {
-                return splitHighlightSegments(text, highlightQuery.value, isRegexHighlight.value).map(s => ({
-                    text: s.text,
-                    isKeyword: s.match,
-                    entity: null
-                }));
+        // 增强高亮与实体片段生成器（字典匹配门面：小字典 Trie / 大字典 AC，单次线性扫描）
+        // 每轮查询预编译一次正则，逐行复用（避免逐行 new RegExp）。
+        const highlightRegex = computed(() => compileHighlightPattern(highlightQuery.value, isRegexHighlight.value));
+        const buildKeywordSegments = (text) => {
+            const raw = splitHighlightSegmentsWith(highlightRegex.value, text);
+            const ranges = [];
+            let offset = 0;
+            for (const seg of raw) {
+                const length = seg.text.length;
+                if (seg.match) ranges.push({ start: offset, end: offset + length, kind: 'keyword' });
+                offset += length;
             }
-            return ReaderSearchEngine.splitSegmentsWithEntities(
-                text, highlightQuery.value, isRegexHighlight.value, entityTrieMatcher.value
-            );
+            return ranges;
         };
+
+        const getLineSegments = (text) => {
+            const keywordRanges = buildKeywordSegments(text);
+            if (!nerEnabled.value || knownEntities.value.length === 0) {
+                return keywordRanges.length === 0
+                    ? [{ text: text == null ? '' : String(text), isKeyword: false, entity: null }]
+                    : buildSegments(text, null, keywordRanges).map(s => ({
+                        text: s.text,
+                        isKeyword: s.kind === 'keyword',
+                        entity: null
+                    }));
+            }
+            return buildSegments(text, entityMatcherBundle.value, keywordRanges).map(s => ({
+                text: s.text,
+                isKeyword: s.kind === 'keyword',
+                entity: s.kind === 'entity' ? s.entry : null
+            }));
+        };
+
+        watch([nerEnabled, currentPath, () => knownEntities.value.length], () => {
+            markdownHighlightController.clear();
+        });
 
         const displayMarkdownHtml = computed(() => {
             const html = renderedHtml.value;
@@ -1224,53 +1306,90 @@ const component = /*@__PURE__*/ _defineComponent({
             try {
                 const root = document.createElement('div');
                 root.innerHTML = html;
-                const matcher = entityTrieMatcher.value;
-                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-                    acceptNode(node) {
-                        const parent = node.parentElement;
-                        if (!parent || !node.nodeValue || !node.nodeValue.trim()) return NodeFilter.FILTER_REJECT;
-                        if (parent.closest('code, pre, mark, a, .reader-ner-entity')) return NodeFilter.FILTER_REJECT;
-                        return NodeFilter.FILTER_ACCEPT;
+                // 实体标注：span 分段渲染（保留 hover 交互），关键词高亮交给 CSS Custom Highlight API
+                const result = markdownHighlightController.run(root, {
+                    bundle: entityMatcherBundle.value,
+                    keyword: '',
+                    isRegex: false,
+                    preferDom: true,
+                    prioritize: true,
+                    onEntity: (el, entity) => {
+                        const meta = entity?.meta || resolveEntityMeta(entity?.type);
+                        el.style.borderBottom = '2px dashed ' + (meta.color || '#18a058');
+                        el.style.background = meta.bg || 'rgba(24, 160, 88, 0.08)';
+                        el.style.borderRadius = '2px';
+                        el.style.padding = '0 2px';
+                        el.style.cursor = 'pointer';
                     }
                 });
-                const textNodes = [];
-                let cur = walker.nextNode();
-                while (cur) {
-                    textNodes.push(cur);
-                    cur = walker.nextNode();
-                }
-                for (const node of textNodes) {
-                    const text = node.nodeValue;
-                    const matches = matcher.matchAll(text);
-                    if (!matches || matches.length === 0) continue;
-                    const frag = document.createDocumentFragment();
-                    let lastIdx = 0;
-                    for (const m of matches) {
-                        if (m.start > lastIdx) {
-                            frag.appendChild(document.createTextNode(text.slice(lastIdx, m.start)));
-                        }
-                        const span = document.createElement('span');
-                        span.className = 'reader-ner-entity';
-                        span.setAttribute('data-entity-name', m.entity.name);
-                        span.setAttribute('data-entity-type', m.entity.type || '');
-                        span.style.borderBottom = '2px dashed ' + (m.entity.meta?.color || '#18a058');
-                        span.style.background = m.entity.meta?.bg || 'rgba(24, 160, 88, 0.08)';
-                        span.style.borderRadius = '2px';
-                        span.style.padding = '0 2px';
-                        span.style.cursor = 'pointer';
-                        span.textContent = text.slice(m.start, m.end);
-                        frag.appendChild(span);
-                        lastIdx = m.end;
-                    }
-                    if (lastIdx < text.length) {
-                        frag.appendChild(document.createTextNode(text.slice(lastIdx)));
-                    }
-                    node.parentNode.replaceChild(frag, node);
-                }
+                if (!result.applied) return html;
                 return root.innerHTML;
             } catch {
                 return html;
             }
+        });
+
+        // 关键词高亮：CSS Custom Highlight API（零 DOM 改动）；不支持的浏览器静默跳过，
+        // 行模式与不支持环境仍走 <mark> 分段。::highlight() 不支持 hover/事件，故只用于纯视觉层。
+        const keywordHighlightController = supportsHighlightApi()
+            ? new HighlightController({ document: globalThis.document, name: 'dictionary-keyword', limit: 500 })
+            : null;
+
+        const applyKeywordHighlights = () => {
+            if (!keywordHighlightController) return;
+            const container = markdownContainerRef.value;
+            if (!container || viewerMode.value !== ViewerMode.MARKDOWN) {
+                keywordHighlightController.clear();
+                return;
+            }
+            const query = highlightQuery.value;
+            if (!query || !query.trim()) {
+                keywordHighlightController.clear();
+                return;
+            }
+            keywordHighlightController.run(container, {
+                bundle: null,
+                keyword: query,
+                isRegex: isRegexHighlight.value,
+                limit: 500
+            });
+        };
+
+        watch([highlightQuery, isRegexHighlight, displayMarkdownHtml, viewerMode], () => {
+            if (viewerMode.value !== ViewerMode.MARKDOWN) {
+                keywordHighlightController?.clear();
+                return;
+            }
+            nextTick(() => applyKeywordHighlights());
+        });
+
+        // 动态页面：v-html 被替换、内容懒加载或插件改写 DOM 后，旧 Range 会失效，
+        // 用 MutationObserver 做防抖重算（不重扫字典实体，只重建关键词高亮层）。
+        const markdownMutationWatcher = new DomMutationWatcher({
+            MutationObserverCtor: typeof MutationObserver !== 'undefined' ? MutationObserver : null,
+            onChange: () => { if (viewerMode.value === ViewerMode.MARKDOWN) nextTick(() => applyKeywordHighlights()); },
+            debounceMs: 250
+        });
+        watch([markdownContainerRef, viewerMode], () => {
+            if (viewerMode.value === ViewerMode.MARKDOWN && markdownContainerRef.value) {
+                markdownMutationWatcher.attach(markdownContainerRef.value);
+            } else {
+                markdownMutationWatcher.detach();
+            }
+        }, { flush: 'post' });
+        onMounted(() => {
+            nextTick(() => {
+                if (viewerMode.value === ViewerMode.MARKDOWN && markdownContainerRef.value) {
+                    markdownMutationWatcher.attach(markdownContainerRef.value);
+                }
+            });
+        });
+
+        onUnmounted(() => {
+            markdownMutationWatcher.detach();
+            workerMatcherClient.terminate();
+            keywordHighlightController?.clear();
+            markdownHighlightController.clear();
         });
 
         // ------------------------------------------------------------------
@@ -2175,7 +2294,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const __returned__ = {
             blockHoveredEntityAsStopword, openNerCuration,
-            themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getHighlightSegments, getLineSegments,
+            themeVars, wrapLines, isMobile, lineTextStyle, lineGutterBaseStyle, lineRowBaseStyle, getLineSegments,
             virtualListRef, markdownContainerRef, currentPath, currentSource, fileName, totalLines, fileSizeBytes,
             isMarkdownFile, viewerMode, targetLine, selectedLine, highlightQuery, isRegexHighlight, lineJumpInput,
             isLinePulsing, loading, errorMessage, fileLines, rawContent, renderedHtml, displayMarkdownHtml,

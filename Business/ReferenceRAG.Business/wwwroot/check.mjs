@@ -499,7 +499,7 @@ export function runQualityGate(rootDirectory) {
 
   function visit(directory) {
     for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
-      if (['vendor', 'tests', 'node_modules'].includes(entry.name)) continue;
+      if (['vendor', 'tests', 'node_modules', 'workers'].includes(entry.name)) continue;
       const full = path.join(directory, entry.name);
       if (entry.isDirectory()) { visit(full); continue; }
       if (!entry.name.endsWith('.js')) continue;

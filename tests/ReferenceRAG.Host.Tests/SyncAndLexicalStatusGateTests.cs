@@ -91,4 +91,62 @@ public sealed class SyncAndLexicalStatusGateTests
         Assert.Contains("GetLexicalIndexStatusAsync", body);
         Assert.Contains("Bm25HasIndex = true", body);
     }
+
+    [Fact]
+    public async Task Gate_ContentlessLexicalFts5_DeduplicatesEmbeddingTextAndSearchesCleanly()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "refrg_fts_opt_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "kb.db");
+            using var store = new SqliteKnowledgeBaseStore("kb_fts_opt", dbPath);
+            await store.InitializeAsync();
+
+            var sampleText = "张三丰在武当山创立了太极拳，太极拳讲究以柔克刚。";
+            var doc = await store.CreateDocumentAsync("conn_1", "wudang.txt", "武当太极", sampleText);
+
+            // 1. 验证已停写冗余旧表 fts_chunks（0 行）且 fts_chunks_lexical 正常写入
+            using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+            {
+                await conn.OpenAsync();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM fts_chunks;";
+                Assert.Equal(0, Convert.ToInt64(await cmd.ExecuteScalarAsync()));
+
+                cmd.CommandText = "SELECT COUNT(*) FROM fts_chunks_lexical;";
+                Assert.True(Convert.ToInt64(await cmd.ExecuteScalarAsync()) > 0);
+            }
+
+            // 2. 验证 CreateChunkAsync 在 embeddingText == text 时存 NULL
+            await store.CreateChunkAsync(doc.Id, sampleText, sampleText);
+            using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+            {
+                await conn.OpenAsync();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM chunks WHERE embedding_text IS NOT NULL;";
+                Assert.Equal(0, Convert.ToInt64(await cmd.ExecuteScalarAsync()));
+            }
+
+            // 3. 验证 BM25 词法检索仍能精确命中并回表返回原文
+            var searchRes = await store.RecallAsync(new RecallRequest(
+                Query: "张三丰 太极拳",
+                TopK: 5,
+                UseLexicalTokenizer: true));
+            Assert.NotEmpty(searchRes.Items);
+            Assert.Contains("张三丰", searchRes.Items[0].Text);
+
+            // 4. 验证按文档删除后词法索引同步清理
+            await store.DeleteDocumentByIdAsync(doc.Id);
+            var afterDel = await store.RecallAsync(new RecallRequest(
+                Query: "张三丰 太极拳",
+                TopK: 5,
+                UseLexicalTokenizer: true));
+            Assert.Empty(afterDel.Items);
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }
