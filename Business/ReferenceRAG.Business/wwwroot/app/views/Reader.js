@@ -2908,7 +2908,20 @@ component.template = `
               </div>
             </n-tab-pane>
             <n-tab-pane name="toc" tab="大纲 (TOC)">
-              <div style="overflow-y: auto; height: 100%; padding-right: 4px">
+              <div v-if="findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0" style="display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 2px 4px 8px; font-size: 12px">
+                <n-tag size="small" type="warning" :bordered="false">
+                  {{ tocHitHeatmap.hitChapterCount }} 章命中 · {{ tocHitHeatmap.totalOccurrences }} 处{{ globalSearchTruncated ? '（前2万行）' : '' }}
+                </n-tag>
+                <n-button
+                  size="small"
+                  :type="tocFilterHitsOnly ? 'warning' : 'default'"
+                  secondary
+                  @click="tocFilterHitsOnly = !tocFilterHitsOnly"
+                >
+                  {{ tocFilterHitsOnly ? '显示全部' : '仅命中章' }}
+                </n-button>
+              </div>
+              <div :style="{ overflowY: 'auto', height: (findHits.length > 0 && tocHitHeatmap.hitChapterCount > 0) ? 'calc(100% - 38px)' : '100%', paddingRight: '4px' }">
                 <n-empty v-if="headings.length === 0" description="本文档无层级大纲" size="small" />
                 <div v-else style="display: flex; flex-direction: column; gap: 4px">
                   <div
