@@ -668,7 +668,7 @@ const component = /*@__PURE__*/ _defineComponent({
         const handleEncodingChange = async (val) => {
             selectedEncoding.value = val || 'auto';
             windowStrategy.reset();
-            const anchorLine = Math.max(1, Number(currentDisplayLine?.value || targetLine.value || 1));
+            const anchorLine = Math.max(1, Number(lineJumpInput.value || targetLine.value || windowStartLine.value || 1));
             await loadWindow(anchorLine);
         };
         const desktopSourceScrollRef = ref(null);
@@ -1151,7 +1151,7 @@ const component = /*@__PURE__*/ _defineComponent({
             const name = entity?.name;
             if (!name) return;
             await entityHoverService.requestHoverSummary(entity, {
-                computeWindowStats,
+                computeWindowStats: computeEntityWindowStats,
                 resolveMeta: resolveEntityMeta,
                 fetchSummary: (params) => graphApi.entitySummary(params),
                 onStateChange: (targetName, entry) => {
@@ -2628,6 +2628,7 @@ component.template = `
       :style="{
         display: 'flex',
         alignItems: 'center',
+        flexWrap: 'wrap',
         gap: '8px',
         padding: '6px 14px',
         background: themeVars.cardColor,
@@ -2643,7 +2644,7 @@ component.template = `
         placeholder="输入关键字搜索... (回车查找下一个)"
         size="small"
         clearable
-        style="width: 240px"
+        style="width: 240px; min-width: 140px; max-width: 100%; flex: 1 1 160px"
         @keydown.enter="handleFindNext"
         @update:value="executeFindSearch"
       />
