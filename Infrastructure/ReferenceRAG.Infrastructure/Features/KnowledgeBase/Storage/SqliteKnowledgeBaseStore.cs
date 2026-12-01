@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Infrastructure.Features.Graph.Services;
 using ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Infrastructure.Features.Search.Lexical;
 using ReferenceRAG.Core.Features.Search.Lexical;
@@ -191,6 +192,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 );
                 CREATE INDEX IF NOT EXISTS idx_graph_edges_from ON graph_edges(from_id);
                 CREATE INDEX IF NOT EXISTS idx_graph_edges_to   ON graph_edges(to_id);
+                CREATE INDEX IF NOT EXISTS idx_graph_nodes_title ON graph_nodes(title);
             ";
             await cmd.ExecuteNonQueryAsync(ct);
 
@@ -2934,45 +2936,6 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     private static string EscapeLikePattern(string pattern)
         => pattern.Replace(@"\", @"\\").Replace("%", @"\%").Replace("_", @"\_");
 
-    private static GraphNode? GetNodeInternal(string id, SqliteConnection conn)
-    {
-        using var cmd = conn.CreateCommand();
-        cmd.CommandText = "SELECT id, title, type, chunk_ids, metadata FROM graph_nodes WHERE id = @id";
-        cmd.Parameters.AddWithValue("@id", id);
-        using var reader = cmd.ExecuteReader();
-        return reader.Read() ? ReadNode(reader) : null;
-    }
-
-    private static List<GraphEdge> GetEdgesInternal(string id, string[]? types, SqliteConnection conn)
-    {
-        var edges = new List<GraphEdge>();
-        using var cmd = conn.CreateCommand();
-        if (types == null || types.Length == 0)
-        {
-            cmd.CommandText = "SELECT from_id, to_id, type, line_number FROM graph_edges WHERE from_id = @id OR to_id = @id";
-        }
-        else
-        {
-            var inClause = string.Join(",", types.Select((_, i) => $"@t{i}"));
-            cmd.CommandText = $"SELECT from_id, to_id, type, line_number FROM graph_edges WHERE (from_id = @id OR to_id = @id) AND type IN ({inClause})";
-            for (int i = 0; i < types.Length; i++)
-                cmd.Parameters.AddWithValue($"@t{i}", types[i]);
-        }
-        cmd.Parameters.AddWithValue("@id", id);
-        using var reader = cmd.ExecuteReader();
-        while (reader.Read())
-        {
-            edges.Add(new GraphEdge
-            {
-                FromId = reader.GetString(0),
-                ToId = reader.GetString(1),
-                Type = reader.GetString(2),
-                LineNumber = reader.GetInt32(3)
-            });
-        }
-        return edges;
-    }
-
     public async Task UpsertNodeAsync(GraphNode node, CancellationToken ct = default)
     {
         await InitializeAsync(ct);
@@ -3196,34 +3159,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             using var conn = CreateConnection();
-            depth = Math.Clamp(depth, 1, 3);
-            var result = new GraphTraversalResult { RootId = nodeId, Depth = depth };
-            var visited = new HashSet<string>();
-            var edgeSet = new HashSet<(string from, string to, string type)>();
-            var queue = new Queue<(string id, int remainingDepth)>();
-            queue.Enqueue((nodeId, depth));
-
-            while (queue.Count > 0)
-            {
-                var (current, remaining) = queue.Dequeue();
-                if (!visited.Add(current)) continue;
-
-                var node = GetNodeInternal(current, conn);
-                if (node != null) result.Nodes.Add(node);
-
-                if (remaining <= 0) continue;
-
-                var edges = GetEdgesInternal(current, edgeTypes, conn);
-                foreach (var e in edges)
-                {
-                    if (edgeSet.Add((e.FromId, e.ToId, e.Type)))
-                        result.Edges.Add(e);
-                    var neighbor = e.FromId == current ? e.ToId : e.FromId;
-                    if (!visited.Contains(neighbor))
-                        queue.Enqueue((neighbor, remaining - 1));
-                }
-            }
-            return result;
+            return GraphStoreQueryHelper.GetNeighbors(nodeId, depth, edgeTypes, conn, ReadNode);
         }
         finally { _writeGate.Release(); }
     }
@@ -3235,18 +3171,33 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         try
         {
             using var conn = CreateConnection();
-            var nodes = new List<GraphNode>();
-            using var cmd = conn.CreateCommand();
-            cmd.CommandText = """
-                SELECT id, title, type, chunk_ids, metadata FROM graph_nodes
-                WHERE title LIKE @q OR id LIKE @q
-                LIMIT @limit
-                """;
-            cmd.Parameters.AddWithValue("@q", $"%{query}%");
-            cmd.Parameters.AddWithValue("@limit", limit);
-            using var r = await cmd.ExecuteReaderAsync(ct);
-            while (await r.ReadAsync(ct)) nodes.Add(ReadNode(r));
-            return nodes;
+            return GraphStoreQueryHelper.SearchNodes(query, limit, includeIdLike: true, conn, ReadNode);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task<GraphEntitySummary?> GetEntitySummaryAsync(
+        string? nodeId, string? name, int relatedLimit = 6, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            return GraphStoreQueryHelper.GetEntitySummary(nodeId, name, relatedLimit, conn);
+        }
+        finally { _writeGate.Release(); }
+    }
+
+    public async Task<Dictionary<string, GraphEntitySummary>> GetEntitySummariesBatchAsync(
+        IEnumerable<string> nodeIds, int relatedLimit = 6, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            return GraphStoreQueryHelper.GetEntitySummariesBatch(nodeIds, relatedLimit, conn);
         }
         finally { _writeGate.Release(); }
     }
