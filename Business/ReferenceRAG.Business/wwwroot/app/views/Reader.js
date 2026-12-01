@@ -16,6 +16,7 @@ import { EntityHoverService } from '/app/services/reader/EntityHoverService.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
 import { VirtualListAdapter } from '/app/services/reader/VirtualListAdapter.js';
 import { ReaderViewportSentinel } from '/app/services/reader/ReaderViewportSentinel.js';
+import { TocSyncGuard, captureMarkdownAnchor } from '/app/services/reader/TocSyncGuard.js';
 import { ReaderWindowStrategy } from '/app/services/reader/ReaderWindowStrategy.js';
 import { resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '/app/services/reader/ContinuationPolicy.js';
 import { shouldPrefetch } from '/app/services/reader/PrefetchPolicy.js';
@@ -1428,9 +1429,12 @@ const component = /*@__PURE__*/ _defineComponent({
             const nextMax = windowStrategy.setMaxLines(value);
             writePreferenceValue(LayoutPreferenceKey.READER_WINDOW_MAX_LINES, nextMax);
         });
+        const tocSyncGuard = new TocSyncGuard();
         let lastProgressSyncAt = 0;
         const syncReadingProgressFromViewport = (snapshot, { force = false } = {}) => {
             if (!snapshot || loading.value || loadingMore.value || !currentPath.value) return;
+            // 编程式跳转保护期内禁止滚动回调反向覆写 targetLine / activeHeadingIndex
+            if (tocSyncGuard.isLocked()) return;
             const now = Date.now();
             if (!force && now - lastProgressSyncAt < 250) return;
             lastProgressSyncAt = now;
@@ -1443,14 +1447,12 @@ const component = /*@__PURE__*/ _defineComponent({
                 } catch {
                     // ignore when virtual list is transitioning
                 }
+            } else if (viewerMode.value === ViewerMode.MARKDOWN) {
+                const mdLine = captureMarkdownAnchor(markdownContainerRef.value);
+                if (mdLine && mdLine > 0) currentLine = mdLine;
             }
-            if (!currentLine) {
-                const maxScroll = Math.max(1, (snapshot.scrollHeight || 0) - (snapshot.clientHeight || 0));
-                const ratio = Math.min(1, Math.max(0, (snapshot.scrollTop || 0) / maxScroll));
-                const start = isStreamingWindow.value ? (windowStartLine.value || 1) : 1;
-                const end = isStreamingWindow.value ? (windowEndLine.value || start) : (totalLines.value || 1);
-                currentLine = Math.round(start + ratio * Math.max(0, end - start));
-            }
+            // 过渡帧未捕获到真实锚点时直接跳过，严禁回退为 scrollTop/maxScroll 线性估算覆写选中态
+            if (!currentLine || currentLine <= 0) return;
 
             const clamped = Math.min(Math.max(1, totalLines.value || 1), Math.max(1, currentLine));
             if (clamped !== targetLine.value) {
@@ -1461,6 +1463,9 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         const viewportSentinel = new ReaderViewportSentinel({
+            onUserInteract: () => {
+                tocSyncGuard.cancelLock();
+            },
             onReachEnd: () => {
                 // 窗口重置 / 任意行跳转期间禁止自动续读，避免定位滚动被误判为「贴底」
                 if (loading.value || !autoLoadEnabled.value || !isStreamingWindow.value || loadingMore.value) return false;
@@ -1530,6 +1535,7 @@ const component = /*@__PURE__*/ _defineComponent({
         // 平滑滚动定位目标行（统一走 VirtualListAdapter，杜绝静默失败）
         const scrollToTargetLine = async (lineNum, highlight = false) => {
             if (!lineNum || lineNum < 1) return;
+            const jumpSeq = tocSyncGuard.beginJump(lineNum);
             targetLine.value = lineNum;
             lineJumpInput.value = lineNum;
             if (currentPath.value) {
@@ -1548,6 +1554,7 @@ const component = /*@__PURE__*/ _defineComponent({
             if (paginationMode.value === 'paged' && viewerMode.value !== ViewerMode.BINARY && pagedInnerRef.value) {
                 pendingPagedAnchorLine = lineNum;
                 await measurePagedLayout({ targetLine: lineNum });
+                if (tocSyncGuard.isStale(jumpSeq)) return;
             } else if (ReaderStrategyFactory.isLineBasedMode(viewerMode.value)) {
                 const itemIndex = findReflowedLineIndex(displayLines.value, lineNum);
                 if (itemIndex >= 0) {
@@ -1614,6 +1621,20 @@ const component = /*@__PURE__*/ _defineComponent({
                 await scrollToTargetLine(heading.lineNumber, true);
             }
         };
+
+        watch(activeHeadingIndex, async (idx) => {
+            if (idx < 0) return;
+            await nextTick();
+            const containers = [desktopTocScrollRef.value];
+            if (mobileDrawerVisible.value && mobileTocScrollRef.value) {
+                containers.push(mobileTocScrollRef.value);
+            }
+            for (const container of containers) {
+                if (!container) continue;
+                const activeEl = container.querySelector(`[data-toc-idx="${idx}"]`);
+                activeEl?.scrollIntoView?.({ block: 'nearest', behavior: 'auto' });
+            }
+        });
 
         const handleSelectSibling = (file) => {
             if (!file || file.isDirectory) return;
@@ -2028,6 +2049,7 @@ const component = /*@__PURE__*/ _defineComponent({
             stateMachine.abortPending();
             windowStrategy.reset();
             viewportSentinel.disarm();
+            tocSyncGuard.reset();
 
             currentPath.value = targetPath;
             currentSource.value = (cleanSource && cleanSource !== targetPath) ? cleanSource : '';
@@ -2293,6 +2315,7 @@ const component = /*@__PURE__*/ _defineComponent({
             document.removeEventListener('fullscreenchange', handleFullscreenChange);
             stateMachine.abortPending();
             viewportSentinel.destroy();
+            tocSyncGuard.reset();
         });
 
         const blockHoveredEntityAsStopword = async (entityName) => {
@@ -2814,6 +2837,7 @@ component.template = `
                 <div
                   v-for="item in visibleTocHeadings"
                   :key="item.origIdx"
+                  :data-toc-idx="item.origIdx"
                   :style="{
                     padding: '4px 8px',
                     paddingLeft: Math.min(28, (item.heading.level - 1) * 12 + 6) + 'px',
@@ -2989,6 +3013,7 @@ component.template = `
                   <div
                     v-for="item in visibleTocHeadings"
                     :key="item.origIdx"
+                    :data-toc-idx="item.origIdx"
                     :style="{
                       padding: '8px',
                       paddingLeft: Math.min(28, (item.heading.level - 1) * 12 + 8) + 'px',

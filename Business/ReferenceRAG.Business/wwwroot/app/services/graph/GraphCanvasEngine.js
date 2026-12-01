@@ -8,6 +8,7 @@
  */
 import { stepGraphPhysics, cullOverlappingLabels } from './graph-physics-core.js';
 import { isNodeVisibleWithAnchorExemption } from './GraphSelectionPolicy.js';
+import { GraphGestureController } from './GraphGestureController.js';
 
 export const NODE_PALETTE = Object.freeze({
     document: '#18a058',
@@ -351,9 +352,9 @@ export class Canvas2DGraphRenderer {
         };
     }
 
-    _findNodeAt(sx, sy) {
+    _findNodeAt(sx, sy, extraPadPx = 0) {
         const { x, y } = this._screenToWorld(sx, sy);
-        const hitPad = 6 / this.transform.scale;
+        const hitPad = (6 + extraPadPx) / this.transform.scale;
         const isoSet = (this.focusMode === 'isolate' && this.selectedNode)
             ? computeFocusSet(this.selectedNode, this.neighbors, this.focusDepth)
             : null;
@@ -537,143 +538,59 @@ export class Canvas2DGraphRenderer {
 
     _bindEvents() {
         const c = this.canvas;
-        this._onPointerDown = (e) => {
-            if (e.button === 1) e.preventDefault();
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            this.pointerDownPos = { x: sx, y: sy };
-            this.lastPointerPos = { x: sx, y: sy };
-            this.panButton = e.button;
-            if (e.button === 1) {
-                // 鼠标滚轮按下：无论是否命中节点均平移画布
-                this.panning = true;
-                c.style.cursor = 'grabbing';
-            } else {
-                const hit = this._findNodeAt(sx, sy);
-                if (hit) {
-                    this.draggingNode = hit;
-                    hit.pinned = true;
-                    this.layout.reheat(0.3);
-                    this._startLoop();
-                } else {
-                    this.panning = true;
-                    c.style.cursor = 'grabbing';
-                }
-            }
-            c.setPointerCapture?.(e.pointerId);
-        };
-
-        this._onPointerMove = (e) => {
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-
-            if (this.draggingNode) {
+        this._gesture = new GraphGestureController(c, {
+            minScale: 0.12,
+            maxScale: 4.5,
+            immediateDragOnMouse: true,
+            getTransform: () => this.transform,
+            draw: () => this.draw(),
+            markUserInteracted: () => { this.userInteracted = true; },
+            findNodeAt: (sx, sy, extraPad) => this._findNodeAt(sx, sy, extraPad),
+            onPrepareNodeDrag: (hit) => {
+                hit.pinned = true;
+                this.layout.reheat(0.3);
+                this._startLoop();
+            },
+            onStartNodeDrag: (hit) => {
+                hit.pinned = true;
+                this.layout.reheat(0.3);
+                this._startLoop();
+            },
+            onMoveNodeDrag: (hit, sx, sy) => {
                 const wPos = this._screenToWorld(sx, sy);
-                this.draggingNode.x = wPos.x;
-                this.draggingNode.y = wPos.y;
+                hit.x = wPos.x;
+                hit.y = wPos.y;
                 this.draw();
-                return;
-            }
-            if (this.panning && this.lastPointerPos) {
-                this.userInteracted = true;
-                this.transform.x += sx - this.lastPointerPos.x;
-                this.transform.y += sy - this.lastPointerPos.y;
-                this.lastPointerPos = { x: sx, y: sy };
+            },
+            onEndNodeDrag: (hit) => {
+                hit.pinned = false;
+            },
+            onSelectNode: (hit) => {
+                this.selectedNode = hit;
+                if (this.onSelectNode) this.onSelectNode(hit);
                 this.draw();
-                return;
-            }
-
-            const hit = this._findNodeAt(sx, sy);
-            if (hit !== this.hoveredNode) {
-                this.hoveredNode = hit;
-                c.style.cursor = hit ? 'pointer' : 'grab';
-                if (this.onHoverNode) this.onHoverNode(hit);
-                this.draw();
-            }
-        };
-
-        this._onPointerUp = (e) => {
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            const moved = this.pointerDownPos
-                ? Math.hypot(sx - this.pointerDownPos.x, sy - this.pointerDownPos.y)
-                : 0;
-
-            if (this.draggingNode) {
-                this.draggingNode.pinned = false;
-                if (moved < 5) {
-                    this.selectedNode = this.draggingNode;
-                    if (this.onSelectNode) this.onSelectNode(this.draggingNode);
+            },
+            onActivateNode: (hit) => {
+                if (this.onActivateNode) this.onActivateNode(hit);
+            },
+            onPointerHover: (sx, sy) => {
+                const hit = this._findNodeAt(sx, sy);
+                if (hit !== this.hoveredNode) {
+                    this.hoveredNode = hit;
+                    c.style.cursor = hit ? 'pointer' : 'grab';
+                    if (this.onHoverNode) this.onHoverNode(hit);
                     this.draw();
                 }
-                this.draggingNode = null;
-            } else if (this.panning && moved < 5 && this.panButton !== 1) {
-                this.selectedNode = null;
-                if (this.onSelectNode) this.onSelectNode(null);
-                this.draw();
-            }
-            this.panning = false;
-            this.panButton = 0;
-            this.pointerDownPos = null;
-            this.lastPointerPos = null;
-            c.style.cursor = this.hoveredNode ? 'pointer' : 'grab';
-        };
-
-        this._onDblClick = (e) => {
-            const rect = c.getBoundingClientRect();
-            const hit = this._findNodeAt(e.clientX - rect.left, e.clientY - rect.top);
-            if (hit && this.onActivateNode) {
-                this.onActivateNode(hit);
-            }
-        };
-
-        this._onWheel = (e) => {
-            e.preventDefault();
-            this.userInteracted = true;
-            this.userInteracted = true;
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            const factor = e.deltaY < 0 ? 1.12 : 0.89;
-            const nextScale = Math.min(4.5, Math.max(0.12, this.transform.scale * factor));
-            const ratio = nextScale / this.transform.scale;
-            this.transform.x = sx - (sx - this.transform.x) * ratio;
-            this.transform.y = sy - (sy - this.transform.y) * ratio;
-            this.transform.scale = nextScale;
-            this.draw();
-        };
-
-        this._onMouseDown = (e) => {
-            if (e.button === 1) e.preventDefault();
-        };
-        this._onAuxClick = (e) => {
-            if (e.button === 1) e.preventDefault();
-        };
-
-        c.addEventListener('pointerdown', this._onPointerDown);
-        c.addEventListener('pointermove', this._onPointerMove);
-        c.addEventListener('pointerup', this._onPointerUp);
-        c.addEventListener('mousedown', this._onMouseDown);
-        c.addEventListener('auxclick', this._onAuxClick);
-        c.addEventListener('dblclick', this._onDblClick);
-        c.addEventListener('wheel', this._onWheel, { passive: false });
+            },
+            getIdleCursor: () => (this.hoveredNode ? 'pointer' : 'grab')
+        }, { minScale: 0.12, maxScale: 4.5 });
     }
 
     destroy() {
         this.destroyed = true;
         if (this.rafId) cancelAnimationFrame(this.rafId);
         this._resizeObserver?.disconnect();
-        const c = this.canvas;
-        c.removeEventListener('pointerdown', this._onPointerDown);
-        c.removeEventListener('pointermove', this._onPointerMove);
-        c.removeEventListener('pointerup', this._onPointerUp);
-        c.removeEventListener('mousedown', this._onMouseDown);
-        c.removeEventListener('auxclick', this._onAuxClick);
-        c.removeEventListener('dblclick', this._onDblClick);
-        c.removeEventListener('wheel', this._onWheel);
+        this._gesture?.destroy();
     }
 }
 
@@ -996,9 +913,9 @@ export class WebGLGraphRenderer {
         };
     }
 
-    _findNodeAt(sx, sy) {
+    _findNodeAt(sx, sy, extraPadPx = 0) {
         const { x, y } = this._screenToWorld(sx, sy);
-        const hitPad = 6 / this.transform.scale;
+        const hitPad = (6 + extraPadPx) / this.transform.scale;
         const isoSet = (this.focusMode === 'isolate' && this.selectedNode)
             ? computeFocusSet(this.selectedNode, this.neighbors, this.focusDepth)
             : null;
@@ -1193,139 +1110,55 @@ export class WebGLGraphRenderer {
 
     _bindEvents() {
         const c = this.glCanvas;
-        this._onPointerDown = (e) => {
-            if (e.button === 1) e.preventDefault();
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            this.pointerDownPos = { x: sx, y: sy };
-            this.lastPointerPos = { x: sx, y: sy };
-            this.panButton = e.button;
-            if (e.button === 1) {
-                // 鼠标滚轮按下：无论是否命中节点均平移画布
-                this.panning = true;
-                c.style.cursor = 'grabbing';
-            } else {
+        this._gesture = new GraphGestureController(c, {
+            immediateDragOnMouse: false,
+            getTransform: () => this.transform,
+            draw: () => this.draw(),
+            markUserInteracted: () => { this.userInteracted = true; },
+            findNodeAt: (sx, sy, extraPad) => this._findNodeAt(sx, sy, extraPad),
+            onStartNodeDrag: (hit) => {
+                hit.pinned = true;
+                if (this.worker) {
+                    this.worker.postMessage({ type: 'pin', index: hit._idx, pinned: true, x: hit.x, y: hit.y });
+                    this.worker.postMessage({ type: 'reheat', alpha: 0.22 });
+                }
+            },
+            onMoveNodeDrag: (hit, sx, sy) => {
+                const wPos = this._screenToWorld(sx, sy);
+                hit.x = wPos.x;
+                hit.y = wPos.y;
+                if (this.worker) {
+                    this.worker.postMessage({ type: 'pin', index: hit._idx, pinned: true, x: wPos.x, y: wPos.y });
+                }
+                this.draw();
+            },
+            onEndNodeDrag: (hit, dragStarted) => {
+                if (dragStarted) {
+                    hit.pinned = false;
+                    if (this.worker) {
+                        this.worker.postMessage({ type: 'pin', index: hit._idx, pinned: false });
+                    }
+                }
+            },
+            onSelectNode: (hit) => {
+                this.selectedNode = hit;
+                if (this.onSelectNode) this.onSelectNode(hit);
+                this.draw();
+            },
+            onActivateNode: (hit) => {
+                if (this.onActivateNode) this.onActivateNode(hit);
+            },
+            onPointerHover: (sx, sy) => {
                 const hit = this._findNodeAt(sx, sy);
-                if (hit) {
-                    this.draggingNode = hit;
-                    this.dragStarted = false;
-                } else {
-                    this.panning = true;
-                    c.style.cursor = 'grabbing';
-                }
-            }
-            c.setPointerCapture?.(e.pointerId);
-        };
-
-        this._onPointerMove = (e) => {
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            if (this.draggingNode) {
-                if (!this.dragStarted && this.pointerDownPos && Math.hypot(sx - this.pointerDownPos.x, sy - this.pointerDownPos.y) >= 4) {
-                    this.dragStarted = true;
-                    this.draggingNode.pinned = true;
-                    if (this.worker) {
-                        this.worker.postMessage({ type: 'pin', index: this.draggingNode._idx, pinned: true, x: this.draggingNode.x, y: this.draggingNode.y });
-                        this.worker.postMessage({ type: 'reheat', alpha: 0.22 });
-                    }
-                }
-                if (this.dragStarted) {
-                    const wPos = this._screenToWorld(sx, sy);
-                    this.draggingNode.x = wPos.x;
-                    this.draggingNode.y = wPos.y;
-                    if (this.worker) {
-                        this.worker.postMessage({ type: 'pin', index: this.draggingNode._idx, pinned: true, x: wPos.x, y: wPos.y });
-                    }
+                if (hit !== this.hoveredNode) {
+                    this.hoveredNode = hit;
+                    c.style.cursor = hit ? 'pointer' : 'grab';
+                    if (this.onHoverNode) this.onHoverNode(hit);
                     this.draw();
                 }
-                return;
-            }
-            if (this.panning && this.lastPointerPos) {
-                this.userInteracted = true;
-                this.transform.x += sx - this.lastPointerPos.x;
-                this.transform.y += sy - this.lastPointerPos.y;
-                this.lastPointerPos = { x: sx, y: sy };
-                this.draw();
-                return;
-            }
-            const hit = this._findNodeAt(sx, sy);
-            if (hit !== this.hoveredNode) {
-                this.hoveredNode = hit;
-                c.style.cursor = hit ? 'pointer' : 'grab';
-                if (this.onHoverNode) this.onHoverNode(hit);
-                this.draw();
-            }
-        };
-
-        this._onPointerUp = (e) => {
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            const moved = this.pointerDownPos ? Math.hypot(sx - this.pointerDownPos.x, sy - this.pointerDownPos.y) : 0;
-            if (this.draggingNode) {
-                if (this.dragStarted) {
-                    this.draggingNode.pinned = false;
-                    if (this.worker) {
-                        this.worker.postMessage({ type: 'pin', index: this.draggingNode._idx, pinned: false });
-                    }
-                }
-                if (moved < 5) {
-                    this.selectedNode = this.draggingNode;
-                    if (this.onSelectNode) this.onSelectNode(this.draggingNode);
-                    this.draw();
-                }
-                this.draggingNode = null;
-                this.dragStarted = false;
-            } else if (this.panning && moved < 5 && this.panButton !== 1) {
-                this.selectedNode = null;
-                if (this.onSelectNode) this.onSelectNode(null);
-                this.draw();
-            }
-            this.panning = false;
-            this.panButton = 0;
-            this.pointerDownPos = null;
-            this.lastPointerPos = null;
-            c.style.cursor = this.hoveredNode ? 'pointer' : 'grab';
-        };
-
-        this._onDblClick = (e) => {
-            const rect = c.getBoundingClientRect();
-            const hit = this._findNodeAt(e.clientX - rect.left, e.clientY - rect.top);
-            if (hit && this.onActivateNode) this.onActivateNode(hit);
-        };
-
-        this._onWheel = (e) => {
-            e.preventDefault();
-            this.userInteracted = true;
-            this.userInteracted = true;
-            const rect = c.getBoundingClientRect();
-            const sx = e.clientX - rect.left;
-            const sy = e.clientY - rect.top;
-            const factor = e.deltaY < 0 ? 1.12 : 0.89;
-            const nextScale = Math.min(4.5, Math.max(0.015, this.transform.scale * factor));
-            const ratio = nextScale / this.transform.scale;
-            this.transform.x = sx - (sx - this.transform.x) * ratio;
-            this.transform.y = sy - (sy - this.transform.y) * ratio;
-            this.transform.scale = nextScale;
-            this.draw();
-        };
-
-        this._onMouseDown = (e) => {
-            if (e.button === 1) e.preventDefault();
-        };
-        this._onAuxClick = (e) => {
-            if (e.button === 1) e.preventDefault();
-        };
-
-        c.addEventListener('pointerdown', this._onPointerDown);
-        c.addEventListener('pointermove', this._onPointerMove);
-        c.addEventListener('pointerup', this._onPointerUp);
-        c.addEventListener('mousedown', this._onMouseDown);
-        c.addEventListener('auxclick', this._onAuxClick);
-        c.addEventListener('dblclick', this._onDblClick);
-        c.addEventListener('wheel', this._onWheel, { passive: false });
+            },
+            getIdleCursor: () => (this.hoveredNode ? 'pointer' : 'grab')
+        }, { minScale: 0.015, maxScale: 4.5 });
     }
 
     destroy() {
@@ -1333,14 +1166,7 @@ export class WebGLGraphRenderer {
         if (this.rafId) cancelAnimationFrame(this.rafId);
         this.worker?.terminate();
         this._resizeObserver?.disconnect();
-        const c = this.glCanvas;
-        c.removeEventListener('pointerdown', this._onPointerDown);
-        c.removeEventListener('pointermove', this._onPointerMove);
-        c.removeEventListener('pointerup', this._onPointerUp);
-        c.removeEventListener('mousedown', this._onMouseDown);
-        c.removeEventListener('auxclick', this._onAuxClick);
-        c.removeEventListener('dblclick', this._onDblClick);
-        c.removeEventListener('wheel', this._onWheel);
+        this._gesture?.destroy();
         this.glCanvas.remove();
         this.labelCanvas.remove();
     }

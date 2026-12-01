@@ -1,6 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { EntityHoverService, HoverState } from '../app/services/reader/EntityHoverService.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const resolveMeta = (type) => ({ label: type.toUpperCase(), tagType: 'success' });
 
@@ -106,4 +111,10 @@ test('EntityHoverService: LRU cache evicts oldest entry beyond maxEntries', () =
     assert.equal(svc.getCached('B'), null, 'Least recently used B should be evicted');
     assert.equal(svc.getCached('A')?.docCount, 1);
     assert.equal(svc.getCached('C')?.docCount, 3);
+});
+
+test('Reader.js: ensureEntityHoverDetails binds computeEntityWindowStats without undefined shorthand', () => {
+    const readerSrc = fs.readFileSync(path.resolve(__dirname, '../app/views/Reader.js'), 'utf8');
+    assert.match(readerSrc, /computeWindowStats:\s*computeEntityWindowStats/);
+    assert.doesNotMatch(readerSrc, /requestHoverSummary\([^)]*\{\s*computeWindowStats\s*,/);
 });

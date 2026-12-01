@@ -20,7 +20,8 @@ export class ReaderViewportSentinel {
         cooldownMs = 400,
         onReachEnd = null,
         onReachStart = null,
-        onScroll = null
+        onScroll = null,
+        onUserInteract = null
     } = {}) {
         this.endThreshold = endThreshold;
         this.startThreshold = startThreshold;
@@ -28,8 +29,10 @@ export class ReaderViewportSentinel {
         this.onReachEnd = onReachEnd;
         this.onReachStart = onReachStart;
         this.onScroll = onScroll;
+        this.onUserInteract = onUserInteract;
         this._container = null;
         this._handler = null;
+        this._interactHandler = null;
         this._lastTriggerAt = 0;
         this._armed = true;
     }
@@ -42,15 +45,27 @@ export class ReaderViewportSentinel {
             this._armed = true;
             this.evaluate();
         };
+        this._interactHandler = () => {
+            if (this.onUserInteract) this.onUserInteract();
+        };
         container.addEventListener('scroll', this._handler, { passive: true });
+        container.addEventListener('wheel', this._interactHandler, { passive: true });
+        container.addEventListener('touchstart', this._interactHandler, { passive: true });
+        container.addEventListener('pointerdown', this._interactHandler, { passive: true });
     }
 
     detach() {
         if (this._container && this._handler) {
             this._container.removeEventListener('scroll', this._handler);
         }
+        if (this._container && this._interactHandler) {
+            this._container.removeEventListener('wheel', this._interactHandler);
+            this._container.removeEventListener('touchstart', this._interactHandler);
+            this._container.removeEventListener('pointerdown', this._interactHandler);
+        }
         this._container = null;
         this._handler = null;
+        this._interactHandler = null;
     }
 
     /** 加载期间解除武装，避免「加载完成后视口仍贴底」导致连续自动加载 */
@@ -112,5 +127,6 @@ export class ReaderViewportSentinel {
         this.onReachEnd = null;
         this.onReachStart = null;
         this.onScroll = null;
+        this.onUserInteract = null;
     }
 }

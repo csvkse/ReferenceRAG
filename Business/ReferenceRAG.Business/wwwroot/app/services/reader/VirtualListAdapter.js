@@ -15,11 +15,17 @@ export const SCROLL_DEFAULTS = Object.freeze({
 
 /** 纯函数：从一组行元素的几何位置中选出视口锚点，便于单测 */
 export function pickAnchorRow(rows, containerTop) {
+    const valid = [];
     for (const row of rows || []) {
         const line = Number(String(row.id || '').replace(/^line-/, ''));
         if (!Number.isFinite(line) || line <= 0) continue;
+        valid.push({ line, top: row.top, bottom: row.bottom });
+    }
+    // 虚拟列表节点池复用时 DOM 顺序可能与视觉位置不一致，必须按 top 升序排列后再判定
+    valid.sort((a, b) => a.top - b.top);
+    for (const row of valid) {
         if (row.bottom > containerTop + 1) {
-            return { line, delta: row.top - containerTop };
+            return { line: row.line, delta: row.top - containerTop };
         }
     }
     return null;
