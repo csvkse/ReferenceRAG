@@ -79,4 +79,20 @@ public interface IGraphStore
 
     /// <summary>查询裁剪后的关系图谱视图（支持按文档、路径前缀、类型、孤立点与度数 Top-N 过滤）。</summary>
     Task<GraphViewResult> GetGraphViewAsync(GraphViewFilter filter, CancellationToken ct = default);
+
+    /// <summary>轻量聚合单个实体的图谱关联摘要（文档数、章节数及 Top-N 关联实体）。</summary>
+    Task<GraphEntitySummary?> GetEntitySummaryAsync(string? nodeId, string? name, int relatedLimit = 6, CancellationToken ct = default);
+
+    /// <summary>批量轻量聚合多个实体的图谱关联摘要（供阅读器随文预加载）。</summary>
+    Task<Dictionary<string, GraphEntitySummary>> GetEntitySummariesBatchAsync(IEnumerable<string> nodeIds, int relatedLimit = 6, CancellationToken ct = default);
 }
+
+public sealed record GraphRelatedEntitySummary(string Name, string Type);
+
+public sealed record GraphEntitySummary(
+    string NodeId,
+    string Name,
+    string Type,
+    int DocCount,
+    int ChapterCount,
+    IReadOnlyList<GraphRelatedEntitySummary> RelatedEntities);

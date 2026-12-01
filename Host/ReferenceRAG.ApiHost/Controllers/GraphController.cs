@@ -45,6 +45,24 @@ public class GraphController : ControllerBase
     private static readonly SemaphoreSlim _rebuildLock = new(1, 1);
     private static readonly GraphBuildStateMachine _buildStateMachine = new();
     private static readonly EntityNerExtractor _fallbackNerExtractor = new();
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset ExpiresAt, GraphEntitySummary? Summary)> _entitySummaryCache =
+        new(StringComparer.Ordinal);
+    private static readonly TimeSpan EntitySummaryCacheTtl = TimeSpan.FromSeconds(60);
+
+    internal static void InvalidateEntitySummaryCache(string? kbId = null)
+    {
+        if (string.IsNullOrWhiteSpace(kbId))
+        {
+            _entitySummaryCache.Clear();
+            return;
+        }
+        var prefix = $"{kbId}::";
+        foreach (var key in _entitySummaryCache.Keys)
+        {
+            if (key.StartsWith(prefix, StringComparison.Ordinal) || key.StartsWith("*::", StringComparison.Ordinal))
+                _entitySummaryCache.TryRemove(key, out _);
+        }
+    }
 
     internal static Func<Task>? BeforeGraphClearHook { get; set; }
 
@@ -400,7 +418,12 @@ public class GraphController : ControllerBase
             {
                 _jobCoordinator?.Unregister(jobId);
                 cts.Dispose();
-                foreach (var id in scope.Ids) _rebuildingByKb.TryRemove(id, out _);
+                foreach (var id in scope.Ids)
+                {
+                    _rebuildingByKb.TryRemove(id, out _);
+                    InvalidateEntitySummaryCache(id);
+                }
+                if (scope.Ids.Count == 0) InvalidateEntitySummaryCache();
                 _rebuildLock.Release();
             }
         });
@@ -642,6 +665,8 @@ public class GraphController : ControllerBase
                 // 单库时保留原 RootId 语义；全量时 root 可能只存在于某一个库，取第一个命中即可。
                 if (!string.IsNullOrEmpty(result.RootId) && string.IsNullOrEmpty(merged.RootId))
                     merged.RootId = result.RootId;
+                if (result.Nodes.Count > 0 && !string.IsNullOrWhiteSpace(kbId))
+                    break;
             }
             merged.RootId = nodeId;
             return Ok(merged);
@@ -691,6 +716,97 @@ public class GraphController : ControllerBase
         if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
         var legacyNodes = await _graphStore.SearchNodesAsync(q, limit);
         return Ok(legacyNodes);
+    }
+
+    /// <summary>
+    /// 轻量聚合单个实体的图谱关联摘要（供阅读器悬浮卡片单次直查，替代 search + neighbors 瀑布流）。
+    /// </summary>
+    [HttpGet("entity-summary")]
+    public async Task<IActionResult> GetEntitySummary(
+        [FromQuery] string? nodeId = null,
+        [FromQuery] string? name = null,
+        [FromQuery] string? kbId = null,
+        [FromQuery] int relatedLimit = 6,
+        CancellationToken ct = default)
+    {
+        if (string.IsNullOrWhiteSpace(nodeId) && string.IsNullOrWhiteSpace(name))
+            return BadRequest(new { error = "nodeId 与 name 不能同时为空" });
+
+        relatedLimit = Math.Clamp(relatedLimit, 1, 20);
+        var (scope, scopeErr) = await ResolveAuthorizedReadScopeAsync(kbId);
+        if (scopeErr != null) return scopeErr!;
+
+        var scopeKey = string.IsNullOrWhiteSpace(kbId) ? "*" : kbId.Trim();
+        var cacheKey = $"{scopeKey}::{nodeId ?? ""}::{name ?? ""}::{relatedLimit}";
+        var now = DateTimeOffset.UtcNow;
+        if (_entitySummaryCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > now)
+        {
+            if (cached.Summary == null)
+                return Ok(new { found = false, kbId = (string?)null, nodeId, name, docCount = 0, chapterCount = 0, relatedEntities = Array.Empty<GraphRelatedEntitySummary>() });
+
+            return Ok(new
+            {
+                found = true,
+                kbId = cached.Summary.NodeId == nodeId ? scopeKey : (string?)null,
+                nodeId = cached.Summary.NodeId,
+                name = cached.Summary.Name,
+                type = cached.Summary.Type,
+                docCount = cached.Summary.DocCount,
+                chapterCount = cached.Summary.ChapterCount,
+                relatedEntities = cached.Summary.RelatedEntities
+            });
+        }
+
+        GraphEntitySummary? summary = null;
+        string? matchedKbId = null;
+
+        if (_kbStorageManager != null && scope.Ids.Count > 0)
+        {
+            foreach (var id in scope.Ids)
+            {
+                if (!await _kbStorageManager.ExistsAsync(id)) continue;
+                await using var lease = await _kbStorageManager.AcquireLeaseAsync(id, StorageAccess.ReadOnly, ct);
+                summary = await lease.Store.GraphStore.GetEntitySummaryAsync(nodeId, name, relatedLimit, ct);
+                if (summary != null)
+                {
+                    matchedKbId = id;
+                    break;
+                }
+            }
+        }
+        else if (!LegacyGraphUnavailable())
+        {
+            summary = await _graphStore.GetEntitySummaryAsync(nodeId, name, relatedLimit, ct);
+        }
+
+        if (_entitySummaryCache.Count > 2048) _entitySummaryCache.Clear();
+        _entitySummaryCache[cacheKey] = (now + EntitySummaryCacheTtl, summary);
+
+        if (summary == null)
+        {
+            return Ok(new
+            {
+                found = false,
+                kbId = matchedKbId,
+                nodeId,
+                name,
+                docCount = 0,
+                chapterCount = 0,
+                relatedEntities = Array.Empty<GraphRelatedEntitySummary>()
+            });
+        }
+
+        return Ok(new
+        {
+            found = true,
+            kbId = matchedKbId,
+            nodeId = summary.NodeId,
+            name = summary.Name,
+            type = summary.Type,
+            docCount = summary.DocCount,
+            chapterCount = summary.ChapterCount,
+            relatedEntities = summary.RelatedEntities
+        });
     }
 
     [HttpPost("subgraph")]
@@ -862,10 +978,12 @@ public class GraphController : ControllerBase
         {
             await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadWrite, ct);
             await lease.Store.GraphStore.UpsertNodeAsync(node, ct);
+            InvalidateEntitySummaryCache(targetKbId);
             return Ok(node);
         }
 
         await _graphStore.UpsertNodeAsync(node, ct);
+        InvalidateEntitySummaryCache();
         return Ok(node);
     }
 
@@ -894,10 +1012,12 @@ public class GraphController : ControllerBase
         {
             await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadWrite, ct);
             await lease.Store.GraphStore.DeleteNodeAsync(nodeId, ct);
+            InvalidateEntitySummaryCache(targetKbId);
             return NoContent();
         }
 
         await _graphStore.DeleteNodeAsync(nodeId, ct);
+        InvalidateEntitySummaryCache();
         return NoContent();
     }
 
@@ -927,10 +1047,12 @@ public class GraphController : ControllerBase
         {
             await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadWrite, ct);
             await lease.Store.GraphStore.UpsertEdgesAsync(new[] { edge }, ct);
+            InvalidateEntitySummaryCache(targetKbId);
             return Ok(edge);
         }
 
         await _graphStore.UpsertEdgesAsync(new[] { edge }, ct);
+        InvalidateEntitySummaryCache();
         return Ok(edge);
     }
 
@@ -954,10 +1076,12 @@ public class GraphController : ControllerBase
         {
             await using var lease = await _kbStorageManager.AcquireLeaseAsync(targetKbId, StorageAccess.ReadWrite, ct);
             var ok = await lease.Store.GraphStore.DeleteEdgeAsync(fromId, toId, edgeType, ct);
+            InvalidateEntitySummaryCache(targetKbId);
             return Ok(new { success = ok });
         }
 
         var legacyOk = await _graphStore.DeleteEdgeAsync(fromId, toId, edgeType, ct);
+        InvalidateEntitySummaryCache();
         return Ok(new { success = legacyOk });
     }
 
@@ -1040,31 +1164,47 @@ public class GraphController : ControllerBase
 
         try
         {
-            IGraphStore targetStore = _graphStore;
+            async Task PopulateFromStoreAsync(IGraphStore store, string? storeKbId)
+            {
+                foreach (var nodeKey in candidateNodeIds)
+                {
+                    var traversal = await store.GetNeighborsAsync(nodeKey, depth: 1, ct: ct);
+                    var matchedNodes = traversal.Nodes
+                        .Where(n => n.Type is "person" or "location" or "org" or "term")
+                        .ToList();
+                    if (matchedNodes.Count == 0) continue;
+
+                    var summaries = await store.GetEntitySummariesBatchAsync(
+                        matchedNodes.Select(n => n.Id).Take(limit),
+                        relatedLimit: 6,
+                        ct: ct);
+
+                    foreach (var n in matchedNodes)
+                    {
+                        summaries.TryGetValue(n.Id, out var summary);
+                        entities.Add(new DocumentEntityDto(
+                            n.Title,
+                            n.Type.ToUpperInvariant(),
+                            n.ChunkIds?.Count ?? 1,
+                            $"知识图谱实体 ({n.Type})",
+                            NodeId: n.Id,
+                            KbId: storeKbId,
+                            DocCount: summary?.DocCount ?? 0,
+                            ChapterCount: summary?.ChapterCount ?? 0,
+                            RelatedEntities: summary?.RelatedEntities));
+                    }
+                    break;
+                }
+            }
+
             if (!string.IsNullOrWhiteSpace(resolvedKbId) && _kbStorageManager != null)
             {
                 await using var lease = await _kbStorageManager.AcquireLeaseAsync(resolvedKbId, StorageAccess.ReadOnly, ct);
-                foreach (var nodeKey in candidateNodeIds)
-                {
-                    var traversal = await lease.Store.GraphStore.GetNeighborsAsync(nodeKey, depth: 1, ct: ct);
-                    foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
-                    {
-                        entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
-                    }
-                    if (entities.Count > 0) break;
-                }
+                await PopulateFromStoreAsync(lease.Store.GraphStore, resolvedKbId);
             }
             else
             {
-                foreach (var nodeKey in candidateNodeIds)
-                {
-                    var traversal = await targetStore.GetNeighborsAsync(nodeKey, depth: 1, ct: ct);
-                    foreach (var n in traversal.Nodes.Where(n => n.Type is "person" or "location" or "org" or "term"))
-                    {
-                        entities.Add(new DocumentEntityDto(n.Title, n.Type.ToUpperInvariant(), n.ChunkIds?.Count ?? 1, $"知识图谱实体 ({n.Type})"));
-                    }
-                    if (entities.Count > 0) break;
-                }
+                await PopulateFromStoreAsync(_graphStore, resolvedKbId);
             }
         }
         catch (Exception ex)
@@ -1120,7 +1260,7 @@ public class GraphController : ControllerBase
                 var type = (readerRules.TypeOverrides.GetValueOrDefault(name) ?? ent.Type).ToUpperInvariant();
                 merged[name] = merged.TryGetValue(name, out var prev)
                     ? prev with { Frequency = prev.Frequency + ent.Frequency }
-                    : new DocumentEntityDto(name, type, ent.Frequency, ent.Description);
+                    : ent with { Name = name, Type = type };
             }
             foreach (var wl in readerRules.Whitelist)
             {
@@ -1299,7 +1439,16 @@ public class GraphController : ControllerBase
 
 public sealed record GraphBenchmarkRequest(string KbId, string DocumentId, string[]? Strategies = null, string? Tier = "auto");
 
-public sealed record DocumentEntityDto(string Name, string Type, int Frequency, string Description);
+public sealed record DocumentEntityDto(
+    string Name,
+    string Type,
+    int Frequency,
+    string Description,
+    string? NodeId = null,
+    string? KbId = null,
+    int DocCount = 0,
+    int ChapterCount = 0,
+    IReadOnlyList<GraphRelatedEntitySummary>? RelatedEntities = null);
 
 public class SubgraphRequest
 {

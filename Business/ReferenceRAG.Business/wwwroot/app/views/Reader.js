@@ -12,6 +12,7 @@ import {
 import { marked } from 'marked';
 import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi, nerCurationApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
+import { EntityHoverService } from '/app/services/reader/EntityHoverService.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
 import { VirtualListAdapter } from '/app/services/reader/VirtualListAdapter.js';
 import { ReaderViewportSentinel } from '/app/services/reader/ReaderViewportSentinel.js';
@@ -986,19 +987,36 @@ const component = /*@__PURE__*/ _defineComponent({
                 const res = await graphApi.documentEntities(targetPath, undefined, 80);
                 if (gen !== nerGeneration || targetPath !== currentPath.value) return;
                 const list = res.data?.entities || [];
+                const resolvedKbId = res.data?.kbId ?? null;
                 knownEntities.value = list.map(e => {
                     const name = e.name ?? e.Name ?? '';
                     const type = e.type ?? e.Type ?? 'TERM';
                     const frequency = e.frequency ?? e.Frequency ?? 1;
                     const description = e.description ?? e.Description ?? '文档关联实体';
+                    const nodeId = e.nodeId ?? e.NodeId ?? null;
+                    const kbId = e.kbId ?? e.KbId ?? resolvedKbId;
+                    const docCount = e.docCount ?? e.DocCount ?? 0;
+                    const chapterCount = e.chapterCount ?? e.ChapterCount ?? 0;
+                    const relatedEntities = e.relatedEntities ?? e.RelatedEntities ?? null;
                     return {
                         name,
                         type,
                         frequency,
                         description,
+                        nodeId,
+                        kbId,
+                        hasGraphNode: Boolean(nodeId),
+                        docCount,
+                        chapterCount,
+                        relatedEntities,
                         meta: resolveEntityMeta(type)
                     };
                 }).filter(e => e.name);
+                entityHoverDetails.value = entityHoverService.seedFromDocumentEntities(
+                    knownEntities.value,
+                    resolvedKbId,
+                    resolveEntityMeta
+                );
             } catch (e) {
                 console.debug('获取文档实体失败（静默降级）:', e?.message);
             } finally {
@@ -1024,6 +1042,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 globalSearchTruncated.value = false;
                 tocFilterHitsOnly.value = false;
                 knownEntities.value = [];
+                entityHoverService.resetForDocument(null);
                 entityHoverDetails.value = {};
                 hoveredEntityCard.value = { visible: false, x: 0, y: 0, entity: null };
                 if (nerEnabled.value && newPath) {
@@ -1054,6 +1073,7 @@ const component = /*@__PURE__*/ _defineComponent({
             return map;
         });
 
+        const entityHoverService = new EntityHoverService({ maxEntries: 200 });
         const entityHoverDetails = ref({});
         const hoveredEntityCard = ref({ visible: false, x: 0, y: 0, entity: null });
         let entityHoverOpenTimer = null;
@@ -1081,83 +1101,25 @@ const component = /*@__PURE__*/ _defineComponent({
         const ensureEntityHoverDetails = async (entity) => {
             const name = entity?.name;
             if (!name) return;
-            const existing = entityHoverDetails.value[name];
-            if (existing && (existing.loaded || existing.loading)) return;
-
-            const windowStats = computeEntityWindowStats(name);
-            entityHoverDetails.value = {
-                ...entityHoverDetails.value,
-                [name]: {
-                    loading: true,
-                    loaded: false,
-                    ...windowStats,
-                    relatedEntities: [],
-                    docCount: 0,
-                    chapterCount: 0
-                }
-            };
-
-            try {
-                const searchRes = await graphApi.search(name, 8);
-                const nodes = searchRes.data?.nodes || searchRes.data || [];
-                const matchedNode = Array.isArray(nodes)
-                    ? nodes.find(n => (n.title || n.Title) === name && !['document', 'heading'].includes((n.type || n.Type || '').toLowerCase()))
-                      || nodes.find(n => (n.title || n.Title)?.includes(name) && !['document', 'heading'].includes((n.type || n.Type || '').toLowerCase()))
-                    : null;
-
-                let relatedEntities = [];
-                let docCount = 0;
-                let chapterCount = 0;
-
-                if (matchedNode?.id || matchedNode?.Id) {
-                    const nodeId = matchedNode.id || matchedNode.Id;
-                    const nbRes = await graphApi.neighbors(nodeId, 1);
-                    const nbNodes = nbRes.data?.nodes || [];
-                    const seenNames = new Set([name]);
-                    for (const n of nbNodes) {
-                        const nType = (n.type || n.Type || '').toLowerCase();
-                        const nTitle = n.title || n.Title || '';
-                        if (nType === 'document') docCount++;
-                        else if (nType === 'heading') chapterCount++;
-                        else if (nTitle && !seenNames.has(nTitle) && ['person', 'location', 'org', 'organization', 'term', 'concept'].includes(nType)) {
-                            seenNames.add(nTitle);
-                            if (relatedEntities.length < 6) {
-                                const meta = resolveEntityMeta(nType);
-                                relatedEntities.push({
-                                    name: nTitle,
-                                    type: nType,
-                                    label: meta.label,
-                                    tagType: meta.tagType
-                                });
-                            }
+            await entityHoverService.requestHoverSummary(entity, {
+                computeWindowStats,
+                resolveMeta: resolveEntityMeta,
+                fetchSummary: (params) => graphApi.entitySummary(params),
+                onStateChange: (targetName, entry) => {
+                    if (!entry) {
+                        if (entityHoverDetails.value[targetName]?.loading) {
+                            const next = { ...entityHoverDetails.value };
+                            delete next[targetName];
+                            entityHoverDetails.value = next;
                         }
+                        return;
                     }
+                    entityHoverDetails.value = {
+                        ...entityHoverDetails.value,
+                        [targetName]: entry
+                    };
                 }
-
-                entityHoverDetails.value = {
-                    ...entityHoverDetails.value,
-                    [name]: {
-                        loading: false,
-                        loaded: true,
-                        ...windowStats,
-                        relatedEntities,
-                        docCount,
-                        chapterCount
-                    }
-                };
-            } catch {
-                entityHoverDetails.value = {
-                    ...entityHoverDetails.value,
-                    [name]: {
-                        loading: false,
-                        loaded: true,
-                        ...windowStats,
-                        relatedEntities: [],
-                        docCount: 0,
-                        chapterCount: 0
-                    }
-                };
-            }
+            });
         };
 
         const cancelEntityHoverClose = () => {
@@ -1173,6 +1135,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 clearTimeout(entityHoverOpenTimer);
                 entityHoverOpenTimer = null;
             }
+            entityHoverService.cancelActive();
             entityHoverCloseTimer = setTimeout(() => {
                 hoveredEntityCard.value = { visible: false, x: 0, y: 0, entity: null };
             }, 180);
@@ -1386,6 +1349,15 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         onUnmounted(() => {
+            if (entityHoverOpenTimer) {
+                clearTimeout(entityHoverOpenTimer);
+                entityHoverOpenTimer = null;
+            }
+            if (entityHoverCloseTimer) {
+                clearTimeout(entityHoverCloseTimer);
+                entityHoverCloseTimer = null;
+            }
+            entityHoverService.cancelActive();
             markdownMutationWatcher.detach();
             workerMatcherClient.terminate();
             keywordHighlightController?.clear();
