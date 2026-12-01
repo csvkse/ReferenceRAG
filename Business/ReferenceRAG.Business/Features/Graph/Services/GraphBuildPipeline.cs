@@ -497,6 +497,7 @@ public sealed class GraphBuildPipeline
         int approxLineCount = 1;
         for (int i = 0; i < content.Length; i++) if (content[i] == '\n') approxLineCount++;
         int maxHeadings = EntityNerExtractor.ResolveAdaptiveMaxHeadings(approxLineCount);
+        if (!isMd) maxHeadings = Math.Min(maxHeadings, 40); // 小说长文档章节折叠：图谱保留前 40 个关键章节，完整章节路径保留在 chunks.heading_path
         var starts = new List<int>();
         bool inCode = false;
         int lineStart = 0;
@@ -565,6 +566,7 @@ public sealed class GraphBuildPipeline
         int approxLineCount = 1;
         for (int i = 0; i < content.Length; i++) if (content[i] == '\n') approxLineCount++;
         int maxHeadings = EntityNerExtractor.ResolveAdaptiveMaxHeadings(approxLineCount);
+        if (!isMd) maxHeadings = Math.Min(maxHeadings, 40); // 小说长文档章节折叠：图谱保留前 40 个关键章节，完整章节路径保留在 chunks.heading_path
         int headingCount = 0;
         bool inCode = false;
         int lineStart = 0;
@@ -681,12 +683,21 @@ public sealed class GraphBuildPipeline
             });
         }
 
-        foreach (var co in nerOutput.Cooccurrences)
+        // 显著性裁剪与度数封顶：按权重降序保留，单实体共现边封顶 25 条，防止百万级边爆炸
+        var coDegree = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var co in nerOutput.Cooccurrences.OrderByDescending(c => c.Weight))
         {
+            var srcId = $"entity:{co.SourceType}:{co.SourceName}";
+            var dstId = $"entity:{co.TargetType}:{co.TargetName}";
+            coDegree.TryGetValue(srcId, out int sd);
+            coDegree.TryGetValue(dstId, out int dd);
+            if (sd >= 25 || dd >= 25) continue;
+            coDegree[srcId] = sd + 1;
+            coDegree[dstId] = dd + 1;
             edges.Add(new GraphEdge
             {
-                FromId = $"entity:{co.SourceType}:{co.SourceName}",
-                ToId = $"entity:{co.TargetType}:{co.TargetName}",
+                FromId = srcId,
+                ToId = dstId,
                 Type = "co_occurs",
                 LineNumber = co.Weight
             });

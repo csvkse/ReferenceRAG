@@ -149,4 +149,48 @@ public sealed class SyncAndLexicalStatusGateTests
             try { Directory.Delete(tempDir, recursive: true); } catch { }
         }
     }
+
+    [Fact]
+    public async Task Gate_BrotliChunkCompressionAndFp16VectorQuantization_RoundTripAccurately()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), "refrg_codec_" + Guid.NewGuid().ToString("N")[..8]);
+        Directory.CreateDirectory(tempDir);
+        try
+        {
+            var dbPath = Path.Combine(tempDir, "kb.db");
+            using var store = new SqliteKnowledgeBaseStore("kb_codec", dbPath);
+            await store.InitializeAsync();
+
+            var longText = string.Join(" ", Enumerable.Repeat("张三丰在武当山紫霄宫创立了太极拳，讲究以柔克刚、四两拨千斤。", 20));
+            Assert.True(longText.Length > ChunkTextCodec.CompressionThresholdChars);
+
+            var doc = await store.CreateDocumentAsync("conn_1", "long_novel.txt", "武当长篇", longText);
+            var (chunks, total) = await store.GetChunksAsync(doc.Id, 1, 50);
+            Assert.True(total >= 1);
+            Assert.Contains("张三丰", chunks[0].Text);
+
+            // 验证 chunks 表确实写入了 text_blob 压缩列且清空了明文 text
+            using (var conn = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={dbPath}"))
+            {
+                await conn.OpenAsync();
+                using var cmd = conn.CreateCommand();
+                cmd.CommandText = "SELECT COUNT(*) FROM chunks WHERE text_blob IS NOT NULL AND LENGTH(text) = 0;";
+                Assert.True(Convert.ToInt64(await cmd.ExecuteScalarAsync()) >= 1);
+            }
+
+            // 验证 FP16 向量量化往返精度与 50% 体积缩减
+            var rawVec = new float[] { 0.5f, -0.25f, 0.75f, 0.125f };
+            var fp16Bytes = SqliteKnowledgeBaseStore.FloatsToBytes(rawVec);
+            Assert.Equal(4 + rawVec.Length * 2, fp16Bytes.Length);
+            var decoded = SqliteKnowledgeBaseStore.BytesToFloats(fp16Bytes);
+            for (int i = 0; i < rawVec.Length; i++)
+            {
+                Assert.InRange(Math.Abs(rawVec[i] - decoded[i]), 0f, 0.002f);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempDir, recursive: true); } catch { }
+        }
+    }
 }

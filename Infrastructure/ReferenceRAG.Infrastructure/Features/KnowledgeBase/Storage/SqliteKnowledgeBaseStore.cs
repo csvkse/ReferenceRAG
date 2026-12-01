@@ -130,6 +130,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     document_version INTEGER NOT NULL,
                     ordinal INTEGER NOT NULL,
                     text TEXT NOT NULL,
+                    text_blob BLOB,
                     token_count INTEGER NOT NULL,
                     embedding_text TEXT,
                     start_line INTEGER NOT NULL DEFAULT 0,
@@ -249,6 +250,12 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 using var alterEntityGen = conn.CreateCommand();
                 alterEntityGen.CommandText = "ALTER TABLE kb_manifest ADD COLUMN entity_generation INTEGER NOT NULL DEFAULT 0;";
                 await alterEntityGen.ExecuteNonQueryAsync(ct);
+            } catch (SqliteException) { }
+
+            try {
+                using var alterTextBlob = conn.CreateCommand();
+                alterTextBlob.CommandText = "ALTER TABLE chunks ADD COLUMN text_blob BLOB;";
+                await alterTextBlob.ExecuteNonQueryAsync(ct);
             } catch (SqliteException) { }
 
             using (var ensureTitle = conn.CreateCommand())
@@ -683,7 +690,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var conn = CreateConnection(readOnly: true);
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            SELECT c.rowid, c.id, c.document_id, d.source_key, c.text
+            SELECT c.rowid, c.id, c.document_id, d.source_key, c.text, c.text_blob
             FROM chunks c JOIN documents d ON d.id = c.document_id
             WHERE c.rowid > @last ORDER BY c.rowid LIMIT @lim";
         cmd.Parameters.AddWithValue("@last", afterRowId);
@@ -691,7 +698,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4)));
+            var rawText = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
+            var blob = reader.IsDBNull(5) ? null : (byte[])reader.GetValue(5);
+            rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), ChunkTextCodec.Decode(rawText, blob)));
         }
         return rows;
     }
@@ -1249,7 +1258,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             {
                 select.Transaction = tx;
                 select.CommandText = @"
-                    SELECT c.rowid, c.id, c.document_id, d.source_key, c.text 
+                    SELECT c.rowid, c.id, c.document_id, d.source_key, c.text, c.text_blob
                     FROM chunks c 
                     JOIN documents d ON d.id = c.document_id
                     WHERE c.rowid > @last 
@@ -1258,7 +1267,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 using var reader = await select.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct))
                 {
-                    rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), reader.GetString(4)));
+                    var rawText = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
+                    var blob = reader.IsDBNull(5) ? null : (byte[])reader.GetValue(5);
+                    rows.Add((reader.GetInt64(0), reader.GetString(1), reader.GetString(2), reader.GetString(3), ChunkTextCodec.Decode(rawText, blob)));
                 }
             }
             if (rows.Count == 0) break;
@@ -1401,16 +1412,17 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             for (int i = 0; i < batch.Chunks.Count; i++)
             {
                 var chunk = batch.Chunks[i];
+                var (storedText, storedBlob) = ChunkTextCodec.Encode(chunk.Text);
                 using var insertChunkCmd = conn.CreateCommand();
                 insertChunkCmd.Transaction = tx;
                 insertChunkCmd.CommandText = @"
                     INSERT INTO chunks (
                         id, document_id, document_version, ordinal,
-                        text, token_count, embedding_text,
+                        text, text_blob, token_count, embedding_text,
                         start_line, end_line, heading_path
                     ) VALUES (
                         @id, @doc_id, @ver, @ordinal,
-                        @text, @tokens, @emb_text,
+                        @text, @text_blob, @tokens, @emb_text,
                         @start_line, @end_line, @heading_path
                     );
                 ";
@@ -1418,7 +1430,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 insertChunkCmd.Parameters.AddWithValue("@doc_id", docId);
                 insertChunkCmd.Parameters.AddWithValue("@ver", nextDocVersion);
                 insertChunkCmd.Parameters.AddWithValue("@ordinal", chunk.Ordinal);
-                insertChunkCmd.Parameters.AddWithValue("@text", chunk.Text);
+                insertChunkCmd.Parameters.AddWithValue("@text", storedText);
+                insertChunkCmd.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 insertChunkCmd.Parameters.AddWithValue("@tokens", chunk.TokenCount);
                 insertChunkCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(chunk.Text, chunk.EmbeddingText));
                 insertChunkCmd.Parameters.AddWithValue("@start_line", chunk.StartLine);
@@ -1780,7 +1793,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     cmd.CommandText = documentScoped
                         ? $@"SELECT c.id, c.document_id, d.source_key, c.text,
                                     c.document_version, d.connector_id, d.locator,
-                                    c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score
+                                    c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score, c.text_blob
                              FROM {table}
                              JOIN chunks c ON c.id = {table}.chunk_id
                              JOIN documents d ON d.id = c.document_id
@@ -1873,7 +1886,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         SELECT c.id, c.document_id, d.source_key, c.text,
                                c.document_version, d.connector_id, d.locator,
                                c.start_line, c.end_line, c.heading_path,
-                               f.score
+                               f.score, c.text_blob
                         FROM (
                             SELECT chunk_id, {scoreExpr} AS score
                             FROM {table}
@@ -1946,7 +1959,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         cmd.CommandText = $@"
             SELECT c.id, c.document_id, d.source_key, c.text,
                    c.document_version, d.connector_id, d.locator,
-                   c.start_line, c.end_line, c.heading_path
+                   c.start_line, c.end_line, c.heading_path, c.text_blob
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.enabled = 1
@@ -1977,12 +1990,27 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
     /// 任何一条 SQL 改列序都必须同步这里，否则 ConnectorId / StartLine 会静默错位。
     /// </para>
     /// </summary>
+    private static string DecodeChunkTextIfCompressed(SqliteDataReader reader, int textOrdinal)
+    {
+        var text = reader.IsDBNull(textOrdinal) ? string.Empty : reader.GetString(textOrdinal);
+        if (!string.IsNullOrEmpty(text)) return text;
+        for (int i = 0; i < reader.FieldCount; i++)
+        {
+            if (string.Equals(reader.GetName(i), "text_blob", StringComparison.OrdinalIgnoreCase))
+            {
+                var blob = reader.IsDBNull(i) ? null : (byte[])reader.GetValue(i);
+                return ChunkTextCodec.Decode(text, blob);
+            }
+        }
+        return text;
+    }
+
     private static RecallItem ReadRecallItem(SqliteDataReader reader, double score, ScoreKind kind)
         => new(
             ChunkId: reader.GetString(0),
             DocumentId: reader.GetString(1),
             SourceKey: reader.GetString(2),
-            Text: reader.GetString(3),
+            Text: DecodeChunkTextIfCompressed(reader, 3),
             Score: score,
             ScoreKind: kind,
             DocumentVersion: reader.GetInt64(4),
@@ -2348,7 +2376,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                     vecCmd.CommandText = @"
                         SELECT v.chunk_id, v.document_id, d.source_key, c.text,
                                v.vector_blob, c.document_version, d.connector_id, d.locator,
-                               c.start_line, c.end_line, c.heading_path
+                               c.start_line, c.end_line, c.heading_path, c.text_blob
                         FROM chunk_vectors v
                         JOIN chunks c ON c.id = v.chunk_id
                         JOIN documents d ON d.id = c.document_id
@@ -2364,7 +2392,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         var chunkId = reader.GetString(0);
                         var docId = reader.GetString(1);
                         var sourceKey = reader.GetString(2);
-                        var text = reader.GetString(3);
+                        var rawText = reader.IsDBNull(3) ? string.Empty : reader.GetString(3);
+                        var textBlob = reader.IsDBNull(11) ? null : (byte[])reader.GetValue(11);
+                        var text = ChunkTextCodec.Decode(rawText, textBlob);
                         var blob = (byte[])reader.GetValue(4);
                         var docVer = reader.GetInt64(5);
                         var connId = reader.GetString(6);
@@ -2372,8 +2402,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                         var endLine = reader.IsDBNull(9) ? 0 : reader.GetInt32(9);
                         var headingPath = reader.IsDBNull(10) ? null : reader.GetString(10);
 
-                        var docSpan = MemoryMarshal.Cast<byte, float>(blob.AsSpan());
-                        var sim = CosineSimilarity(request.QueryVector.AsSpan(), docSpan);
+                        var docVec = BytesToFloats(blob);
+                        var sim = CosineSimilarity(request.QueryVector.AsSpan(), docVec.AsSpan());
                         if (sim > 0.0)
                         {
                             vectorItems.Add(new RecallItem(
@@ -2426,18 +2456,41 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
 
     }
 
+    private static readonly byte[] Fp16Magic = [(byte)'F', (byte)'P', (byte)'1', (byte)'6'];
+
     public static byte[] FloatsToBytes(float[] floats)
     {
-        var bytes = new byte[floats.Length * sizeof(float)];
-        Buffer.BlockCopy(floats, 0, bytes, 0, bytes.Length);
+        // FP16 (System.Half) 标量量化：每维 2 字节（较 float32 节省 50% 向量存储与 I/O）
+        var bytes = new byte[4 + floats.Length * 2];
+        Fp16Magic.CopyTo(bytes, 0);
+        var halfSpan = MemoryMarshal.Cast<byte, Half>(bytes.AsSpan(4));
+        for (int i = 0; i < floats.Length; i++)
+        {
+            halfSpan[i] = (Half)floats[i];
+        }
         return bytes;
     }
 
     public static float[] BytesToFloats(byte[] bytes)
     {
-        var floats = new float[bytes.Length / sizeof(float)];
-        Buffer.BlockCopy(bytes, 0, floats, 0, bytes.Length);
-        return floats;
+        if (bytes.Length >= 4 &&
+            bytes[0] == Fp16Magic[0] &&
+            bytes[1] == Fp16Magic[1] &&
+            bytes[2] == Fp16Magic[2] &&
+            bytes[3] == Fp16Magic[3])
+        {
+            var halfSpan = MemoryMarshal.Cast<byte, Half>(bytes.AsSpan(4));
+            var floats = new float[halfSpan.Length];
+            for (int i = 0; i < halfSpan.Length; i++)
+            {
+                floats[i] = (float)halfSpan[i];
+            }
+            return floats;
+        }
+
+        var legacy = new float[bytes.Length / sizeof(float)];
+        Buffer.BlockCopy(bytes, 0, legacy, 0, bytes.Length);
+        return legacy;
     }
 
     public static double CosineSimilarity(float[] v1, float[] v2)
@@ -3842,16 +3895,18 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             foreach (var (chunkText, sLine, eLine, hPath) in chunkList)
             {
                 var chunkId = Guid.NewGuid().ToString("N");
+                var (storedText, storedBlob) = ChunkTextCodec.Encode(chunkText);
                 using var insertChunk = conn.CreateCommand();
                 insertChunk.Transaction = tx;
                 insertChunk.CommandText = @"
-                    INSERT INTO chunks (id, document_id, document_version, ordinal, text, token_count, enabled, start_line, end_line, heading_path)
-                    VALUES (@id, @doc_id, 1, @ord, @text, @tokens, 1, @s_line, @e_line, @h_path);
+                    INSERT INTO chunks (id, document_id, document_version, ordinal, text, text_blob, token_count, enabled, start_line, end_line, heading_path)
+                    VALUES (@id, @doc_id, 1, @ord, @text, @text_blob, @tokens, 1, @s_line, @e_line, @h_path);
                 ";
                 insertChunk.Parameters.AddWithValue("@id", chunkId);
                 insertChunk.Parameters.AddWithValue("@doc_id", docId);
                 insertChunk.Parameters.AddWithValue("@ord", ordinal++);
-                insertChunk.Parameters.AddWithValue("@text", chunkText);
+                insertChunk.Parameters.AddWithValue("@text", storedText);
+                insertChunk.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 insertChunk.Parameters.AddWithValue("@tokens", chunkText.Length);
                 insertChunk.Parameters.AddWithValue("@s_line", sLine);
                 insertChunk.Parameters.AddWithValue("@e_line", eLine);
@@ -3967,7 +4022,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                        c.token_count, c.embedding_text,
                        (CASE WHEN v.chunk_id IS NOT NULL THEN 1 ELSE 0 END) AS has_vector,
                        c.enabled, d.source_key,
-                       c.start_line, c.end_line, c.heading_path
+                       c.start_line, c.end_line, c.heading_path, c.text_blob
                 FROM chunks c
                 LEFT JOIN chunk_vectors v ON v.chunk_id = c.id
                 LEFT JOIN documents d ON d.id = c.document_id
@@ -3983,12 +4038,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             using var reader = await queryCmd.ExecuteReaderAsync(ct);
             while (await reader.ReadAsync(ct))
             {
+                var rawText = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
+                var textBlob = reader.IsDBNull(13) ? null : (byte[])reader.GetValue(13);
                 list.Add(new KnowledgeBaseChunkRecord(
                     Id: reader.GetString(0),
                     DocumentId: reader.GetString(1),
                     DocumentVersion: reader.GetInt64(2),
                     Ordinal: reader.GetInt32(3),
-                    Text: reader.GetString(4),
+                    Text: ChunkTextCodec.Decode(rawText, textBlob),
                     TokenCount: reader.GetInt32(5),
                     EmbeddingText: reader.IsDBNull(6) ? null : reader.GetString(6),
                     HasVector: reader.GetInt32(7) == 1,
@@ -4013,7 +4070,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                    c.token_count, c.embedding_text,
                    (CASE WHEN v.chunk_id IS NOT NULL THEN 1 ELSE 0 END) AS has_vector,
                    c.enabled, d.source_key,
-                   c.start_line, c.end_line, c.heading_path
+                   c.start_line, c.end_line, c.heading_path, c.text_blob
             FROM chunks c
             LEFT JOIN chunk_vectors v ON v.chunk_id = c.id
             LEFT JOIN documents d ON d.id = c.document_id
@@ -4023,12 +4080,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var reader = await queryCmd.ExecuteReaderAsync(ct);
         if (await reader.ReadAsync(ct))
         {
+            var rawText = reader.IsDBNull(4) ? string.Empty : reader.GetString(4);
+            var textBlob = reader.IsDBNull(13) ? null : (byte[])reader.GetValue(13);
             return new KnowledgeBaseChunkRecord(
                 Id: reader.GetString(0),
                 DocumentId: reader.GetString(1),
                 DocumentVersion: reader.GetInt64(2),
                 Ordinal: reader.GetInt32(3),
-                Text: reader.GetString(4),
+                Text: ChunkTextCodec.Decode(rawText, textBlob),
                 TokenCount: reader.GetInt32(5),
                 EmbeddingText: reader.IsDBNull(6) ? null : reader.GetString(6),
                 HasVector: reader.GetInt32(7) == 1,
@@ -4086,17 +4145,19 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var chunkId = Guid.NewGuid().ToString("N");
             var tokenCount = text.Length;
 
+            var (storedText, storedBlob) = ChunkTextCodec.Encode(text);
             using (var insertChunk = conn.CreateCommand())
             {
                 insertChunk.Transaction = tx;
                 insertChunk.CommandText = @"
-                    INSERT INTO chunks (id, document_id, document_version, ordinal, text, token_count, embedding_text, enabled)
-                    VALUES (@id, @doc_id, 1, @ordinal, @text, @tokens, @emb_text, 1);
+                    INSERT INTO chunks (id, document_id, document_version, ordinal, text, text_blob, token_count, embedding_text, enabled)
+                    VALUES (@id, @doc_id, 1, @ordinal, @text, @text_blob, @tokens, @emb_text, 1);
                 ";
                 insertChunk.Parameters.AddWithValue("@id", chunkId);
                 insertChunk.Parameters.AddWithValue("@doc_id", documentId);
                 insertChunk.Parameters.AddWithValue("@ordinal", nextOrdinal);
-                insertChunk.Parameters.AddWithValue("@text", text);
+                insertChunk.Parameters.AddWithValue("@text", storedText);
+                insertChunk.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 insertChunk.Parameters.AddWithValue("@tokens", tokenCount);
                 insertChunk.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(text, embeddingText));
                 await insertChunk.ExecuteNonQueryAsync(ct);
@@ -4214,15 +4275,18 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             // 1. 更新 chunks
             using (var uCmd = conn.CreateCommand())
             {
+                var (storedText, storedBlob) = ChunkTextCodec.Encode(newText);
                 uCmd.Transaction = tx;
                 uCmd.CommandText = @"
                     UPDATE chunks
                     SET text = @text,
+                        text_blob = @text_blob,
                         token_count = @tokens,
                         embedding_text = @emb_text
                     WHERE id = @id;
                 ";
-                uCmd.Parameters.AddWithValue("@text", newText);
+                uCmd.Parameters.AddWithValue("@text", storedText);
+                uCmd.Parameters.AddWithValue("@text_blob", (object?)storedBlob ?? DBNull.Value);
                 uCmd.Parameters.AddWithValue("@tokens", tokenCount);
                 uCmd.Parameters.AddWithValue("@emb_text", NormalizeStoredEmbeddingText(newText, embeddingText));
                 uCmd.Parameters.AddWithValue("@id", chunkId);
@@ -4924,7 +4988,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var conn = CreateConnection();
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
-            SELECT d.source_key, c.text
+            SELECT d.source_key, c.text, c.text_blob
             FROM documents d
             INNER JOIN chunks c ON c.document_id = d.id
             WHERE c.enabled = 1
@@ -4939,7 +5003,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         while (await reader.ReadAsync(ct))
         {
             var key = reader.GetString(0);
-            var chunkText = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+            var rawText = reader.IsDBNull(1) ? string.Empty : reader.GetString(1);
+            var textBlob = reader.IsDBNull(2) ? null : (byte[])reader.GetValue(2);
+            var chunkText = ChunkTextCodec.Decode(rawText, textBlob);
             if (currentKey == null)
             {
                 currentKey = key;
