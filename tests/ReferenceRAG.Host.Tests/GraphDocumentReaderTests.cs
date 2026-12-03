@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Data.Sqlite;
@@ -7,6 +8,7 @@ using ReferenceRAG.ApiHost.Controllers;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Models;
+using ReferenceRAG.Service.Controllers;
 using Xunit;
 
 namespace ReferenceRAG.Host.Tests;
@@ -25,18 +27,25 @@ public sealed class GraphDocumentReaderTests
             await catalog.InitializeAsync();
             var now = DateTime.UtcNow;
             await catalog.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition("books", "Books", null, true, 1, 1, "default", now, now));
+            const string entityId = "entity:person:Example";
             await using (var lease = await storage.AcquireLeaseAsync("books", StorageAccess.ReadWrite))
             {
-                foreach (var source in new[] { "first", "second" })
+                await lease.Store.GraphStore.UpsertNodeAsync(new GraphNode { Id = entityId, Title = "Example", Type = "person" });
+                foreach (var (source, kind) in new[] { ("first", "Folder"), ("second", "LocalFolder") })
                 {
                     var folder = Path.Combine(root, source);
-                    Directory.CreateDirectory(folder);
-                    var path = Path.Combine(folder, "same.txt");
-                    await File.WriteAllTextAsync(path, $"content from {source}");
-                    await catalog.SaveConnectorAsync(new ConnectorDefinition(source, "books", "Folder", folder, "*.txt", 1, true, now, now));
-                    var commit = await lease.Store.CommitDocumentAsync(new IndexBatch("books", 1, 0,
-                        source, "same.txt", path, null, source, [new ChunkData(source, 0, source, 1)]));
-                    Assert.True(commit.Success, commit.ErrorMessage);
+                    Directory.CreateDirectory(Path.Combine(folder, source));
+                    await catalog.SaveConnectorAsync(new ConnectorDefinition(source, "books", kind, folder, "*.txt", 1, true, now, now));
+                    foreach (var key in new[] { "same.txt", $"{source}/same.txt" })
+                    {
+                        var path = Path.Combine(folder, key);
+                        await File.WriteAllTextAsync(path, $"content from {source}");
+                        var commit = await lease.Store.CommitDocumentAsync(new IndexBatch("books", 1, 0,
+                            source, key, path, null, "Same title", [new ChunkData($"{source}:{key}", 0, source, 1)]));
+                        Assert.True(commit.Success, commit.ErrorMessage);
+                        await lease.Store.GraphStore.UpsertNodeAsync(new GraphNode { Id = key, Title = "Same title", Type = "document" });
+                        await lease.Store.GraphStore.UpsertEdgesAsync([new GraphEdge { FromId = key, ToId = entityId, Type = "mentions" }]);
+                    }
                 }
             }
 
@@ -50,21 +59,36 @@ public sealed class GraphDocumentReaderTests
             };
             await using var readLease = await storage.AcquireLeaseAsync("books");
             var (docs, _) = await readLease.Store.GetDocumentsAsync();
+            var graph = new GraphController(readLease.Store.GraphStore, null!, null!, NullLogger<GraphController>.Instance,
+                kbStorageManager: storage, catalogStore: catalog)
+            {
+                ControllerContext = controller.ControllerContext
+            };
+            var appearanceResult = Assert.IsType<OkObjectResult>(await graph.GetExplorerAppearances("books", entityId, null));
+            var appearances = JsonSerializer.SerializeToElement(appearanceResult.Value, new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("items");
+            Assert.Equal(2, appearances.GetArrayLength());
+            foreach (var row in appearances.EnumerateArray())
+            {
+                var document = Assert.Single(docs, doc => doc.Id == row.GetProperty("documentId").GetString());
+                Assert.Equal($"{document.ConnectorId}/same.txt", row.GetProperty("relativePath").GetString());
+                Assert.Equal("Folder", row.GetProperty("sourceLabel").GetString());
+                Assert.True(row.GetProperty("readerAvailable").GetBoolean());
+            }
             foreach (var doc in docs)
             {
                 var response = Assert.IsType<OkObjectResult>(await controller.ReadDocumentText("books", doc.Id, default));
                 var payload = Assert.IsType<ReadTextResponse>(response.Value);
                 Assert.Equal($"content from {doc.ConnectorId}", payload.Content);
-                Assert.Equal("same.txt", payload.Path);
+                Assert.Equal(doc.SourceKey, payload.Path);
                 var metadata = Assert.IsType<FileMetadataResult>(Assert.IsType<OkObjectResult>(
                     await controller.GetDocumentMetadata("books", doc.Id, null, default)).Value);
-                Assert.Equal("same.txt", metadata.Path);
+                Assert.Equal(doc.SourceKey, metadata.Path);
                 var lines = Assert.IsType<FileLineRangeResult>(Assert.IsType<OkObjectResult>(
                     await controller.ReadDocumentRange("books", doc.Id, null, 1, 1)).Value);
-                Assert.Equal("same.txt", lines.Path);
+                Assert.Equal(doc.SourceKey, lines.Path);
                 Assert.Equal(payload.Content, Assert.Single(lines.Lines));
             }
-            var selected = Assert.Single(docs, doc => doc.ConnectorId == "second");
+            var selected = Assert.Single(docs, doc => doc.ConnectorId == "second" && doc.SourceKey == "same.txt");
             controller.HttpContext.Items["CurrentApiKey"] = new ApiKeyEntity
             {
                 SourceScopeMode = "custom",

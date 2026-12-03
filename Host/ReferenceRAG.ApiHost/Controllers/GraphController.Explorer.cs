@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.WebUtilities;
+using ReferenceRAG.ApiHost.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Models;
@@ -59,8 +60,9 @@ public partial class GraphController
             return ExplorerPage(rows.Select(row =>
             {
                 var connector = connectors.GetValueOrDefault(row.ConnectorId);
-                return new ExplorerAppearance(row.DocumentId, row.Title, connector?.Kind, row.RelativePath,
-                    fileAllowed && connector is { Enabled: true, Kind: "Folder" or "File" });
+                var localKind = DocumentSourceKind.NormalizeLocal(connector?.Kind);
+                return new ExplorerAppearance(row.DocumentId, row.Title, localKind ?? connector?.Kind, row.RelativePath,
+                    fileAllowed && connector?.Enabled == true && localKind != null);
             }).ToList(), limit, key, row => [row.Title, row.DocumentId]);
         }, ct);
     }

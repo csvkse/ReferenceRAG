@@ -68,7 +68,8 @@ public sealed partial class FileSystemController
         var connector = await catalog.GetConnectorAsync(document.ConnectorId, ct);
         if (connector == null || !connector.Enabled || connector.KnowledgeBaseId != lease.KnowledgeBaseId)
             return NotFound(new { error = "文档来源已不可用。" });
-        if (connector.Kind is not ("File" or "Folder"))
+        var localKind = DocumentSourceKind.NormalizeLocal(connector.Kind);
+        if (localKind == null)
             return Conflict(new { error = "当前来源不支持阅读器定位。" });
 
         var sourceKey = document.SourceKey;
@@ -79,10 +80,11 @@ public sealed partial class FileSystemController
         try
         {
             var target = FileBrowserPath.Normalize(connector.TargetPath);
-            var root = connector.Kind == "Folder" ? target : Path.GetDirectoryName(target);
-            if (root == null || (connector.Kind == "File" && !string.Equals(Path.GetFileName(target), sourceKey, StringComparison.Ordinal)))
+            var isFolder = localKind == DocumentSourceKind.Folder;
+            var root = isFolder ? target : Path.GetDirectoryName(target);
+            if (root == null || (!isFolder && !string.Equals(Path.GetFileName(target), sourceKey, StringComparison.Ordinal)))
                 return Conflict(new { error = "文档无法唯一定位。" });
-            var path = connector.Kind == "Folder" ? FileBrowserPath.Normalize(Path.Combine(root, sourceKey)) : target;
+            var path = isFolder ? FileBrowserPath.Normalize(Path.Combine(root, sourceKey)) : target;
             var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
             if (!string.IsNullOrWhiteSpace(document.Locator) &&
                 !string.Equals(FileBrowserPath.Normalize(document.Locator), path, comparison))

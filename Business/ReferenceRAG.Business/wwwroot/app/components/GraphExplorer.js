@@ -28,6 +28,7 @@ const component = defineComponent({
         const detailOpen = ref(false);
         const pageActive = ref(true);
         const detailTab = ref('appearances');
+        const entityTable = ref(null);
         const graphElement = ref(null);
         const graphError = ref('');
         let graph = null;
@@ -211,6 +212,10 @@ const component = defineComponent({
         const entityKey = row => row.nodeId;
         const detailKey = row => row.documentId || JSON.stringify([row.fromId, row.toId, row.type]);
         const entityItems = entities.items;
+        watch(entityItems, async () => {
+            await nextTick();
+            entityTable.value?.scrollTo({ top: 0 });
+        });
         const entityError = entities.error;
         const entityLoading = entities.loading;
         const entityPrevious = entities.hasPrevious;
@@ -253,7 +258,7 @@ const component = defineComponent({
         const __returned__ = {
             isMobile, query, types, documentId, pathContains, typeOptions, bookOptions, bookError, bookLoading,
             searchBooks, loadBooks, search, clearFilters, entityColumns, entityKey,
-            entityItems, entityError, entityLoading, entityPrevious, entityNext,
+            entityTable, entityItems, entityError, entityLoading, entityPrevious, entityNext,
             previousEntities, nextEntities, refreshEntities,
             selected, detailHistory, previousEntity, detailOpen, pageActive, detailTab, closeDetail, changeTab, loadDetail, detailKey,
             appearanceColumns, relationColumns, detailItems, detailError, detailLoading, detailPrevious, detailNext,
@@ -282,7 +287,8 @@ component.template = `
         <n-alert v-if="entityError" type="error">
           {{ entityError }} <n-button size="tiny" @click="refreshEntities">重试</n-button>
         </n-alert>
-        <n-data-table :data="entityItems" :columns="entityColumns" :row-key="entityKey" :loading="entityLoading" size="small">
+         <n-data-table ref="entityTable" :data="entityItems" :columns="entityColumns" :row-key="entityKey"
+           :loading="entityLoading" :max-height="isMobile ? 'min(42dvh, 360px)' : 'min(55dvh, 480px)'" size="small">
           <template #empty>没有匹配的实体</template>
         </n-data-table>
         <n-space justify="end" v-if="entityPrevious || entityNext">
