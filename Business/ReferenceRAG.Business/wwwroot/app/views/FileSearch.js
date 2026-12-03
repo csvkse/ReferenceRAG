@@ -11,6 +11,7 @@ import {
 } from '@vicons/ionicons5';
 import { fileSystemApi, sourcesApi } from '/app/api/index.js';
 import { SearchHitAdapter } from '/app/services/reader/SearchHitAdapter.js';
+import { resolveFindFileLabel } from '/app/services/reader/SourcePathResolver.js';
 import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle } from '/app/services/reader/TextLayoutStrategy.js';
 import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from '/app/services/reader/LayoutPreference.js';
 import { useBreakpoints } from '/core/responsive.js';
@@ -276,10 +277,13 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const openFoundFile = (fullPath) => {
             if (!fullPath) return;
+            // find-files 返回展示标签 `[源名] rel`，需还原为绝对路径后再路由跳转
+            const resolved = resolveFindFileLabel(fullPath, sources.value);
+            const filePath = resolved ? resolved.path : fullPath;
             const navTarget = {
-                sourceName: selectedSources.value[0] || '',
-                filePath: fullPath,
-                fileName: fullPath.split(/[\\/]/).pop() || fullPath,
+                sourceName: resolved ? resolved.sourceName : (selectedSources.value[0] || ''),
+                filePath: filePath,
+                fileName: filePath.split(/[\\/]/).pop() || filePath,
                 targetLine: 1,
                 highlightPattern: '',
                 isRegex: false

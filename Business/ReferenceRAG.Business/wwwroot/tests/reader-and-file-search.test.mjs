@@ -883,3 +883,16 @@ test('G-R4: Reader.js runtime template renders non-empty output across TEXT, COD
     assert.ok(unknownSnap.text.includes('unknown_future_mode') && unknownSnap.text.includes('暂不支持直接渲染'),
         'Unknown viewerMode must trigger v-else defensive fallback');
 });
+
+test('G-FINDFILE-SRC: Reader/FileSearch 穿透查找标签必须经 resolveFindFileLabel 解析后再加载/跳转', () => {
+    const readerSource = fs.readFileSync(path.resolve(__dirname, '../app/views/Reader.js'), 'utf8');
+    const fileSearchSource = fs.readFileSync(path.resolve(__dirname, '../app/views/FileSearch.js'), 'utf8');
+    assert.ok(readerSource.includes("from '/app/services/reader/SourcePathResolver.js'"),
+        'Reader.js must import SourcePathResolver');
+    assert.ok(readerSource.includes('resolveFindFileLabel(filePath'),
+        'Reader.openSourceTreeFile must resolve [source] label before loadFile');
+    assert.ok(fileSearchSource.includes("from '/app/services/reader/SourcePathResolver.js'"),
+        'FileSearch.js must import SourcePathResolver');
+    assert.ok(fileSearchSource.includes('resolveFindFileLabel(fullPath'),
+        'FileSearch.openFoundFile must resolve [source] label before routing');
+});

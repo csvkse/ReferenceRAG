@@ -49,6 +49,7 @@ import {
     shouldAutoSyncCursor
 } from '/app/services/reader/SearchNavigationEngine.js';
 import { adaptSourcesToTreeRoots, adaptBrowseEntriesToChildren } from '/app/services/reader/SourceTreeAdapter.js';
+import { resolveFindFileLabel } from '/app/services/reader/SourcePathResolver.js';
 import { useBreakpoints } from '/core/responsive.js';
 
 const component = /*@__PURE__*/ _defineComponent({
@@ -556,7 +557,11 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const openSourceTreeFile = async (filePath, sourceRoot = '') => {
             if (!filePath) return;
-            await loadFile(filePath, sourceRoot || '', 1);
+            // 穿透查找结果为展示标签 `[源名] rel`，需还原为绝对路径后再加载；树节点点击为绝对路径，解析返回 null 走原逻辑
+            const resolved = resolveFindFileLabel(filePath, sourceTreeData.value);
+            const targetPath = resolved ? resolved.path : filePath;
+            const targetRoot = resolved ? resolved.sourceRoot : (sourceRoot || '');
+            await loadFile(targetPath, targetRoot, 1);
             if (headings.value.length > 0) {
                 sidebarTab.value = 'toc';
             }
