@@ -30,7 +30,7 @@ public class ApiKeyMiddleware
     public const string ApiKeyHeaderName = "X-API-Key";
     public const string ApiKeyCookieName = "reference_rag_api_key";
 
-    // 显式白名单：前端 SPA 页面视图路径（仅限 GET 请求）
+    // 显式白名单：前端 SPA 页面视图路径（仅限 GET / HEAD 请求）
     private static readonly HashSet<string> WhitelistedSpaPageRoutes = new(StringComparer.OrdinalIgnoreCase)
     {
         "/",
@@ -50,6 +50,7 @@ public class ApiKeyMiddleware
         "/bm25-index",
         "/guide",
         "/graph",
+        "/ner-curation",
         "/chat",
         "/logs",
         "/apikeys"

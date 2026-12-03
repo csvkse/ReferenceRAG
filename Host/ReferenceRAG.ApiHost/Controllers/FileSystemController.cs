@@ -19,7 +19,7 @@ namespace ReferenceRAG.ApiHost.Controllers;
 [ApiController]
 [Route("api/[controller]")]
 [RequireScope("files:read")]
-public sealed class FileSystemController : ControllerBase
+public sealed partial class FileSystemController : ControllerBase
 {
     private const long MaxTextBytes = 5 * 1024 * 1024; // 5MB 放宽全量读取阈值，超限文件由流式滑动窗口接管
     private readonly ILogger<FileSystemController> _logger;
@@ -267,8 +267,13 @@ public sealed class FileSystemController : ControllerBase
         if (!TryAuthorizeSandboxPath(normalized, sourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
             return sandboxErr!;
 
+        return await ReadTextFileAsync(normalized, normalized, HttpContext?.RequestAborted ?? default);
+    }
+
+    private async Task<IActionResult> ReadTextFileAsync(string normalized, string displayPath, CancellationToken ct)
+    {
         if (!System.IO.File.Exists(normalized))
-            return NotFound(new { error = $"文件不存在: {normalized}" });
+            return NotFound(new { error = $"文件不存在: {displayPath}" });
 
         var info = new FileInfo(normalized);
         if (info.Length > MaxTextBytes)
@@ -287,14 +292,14 @@ public sealed class FileSystemController : ControllerBase
             using (var fs = new FileStream(normalized, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
             {
                 var buffer = new byte[Math.Min((int)info.Length, 8192)];
-                var read = await fs.ReadAsync(buffer);
+                var read = await fs.ReadAsync(buffer, ct);
                 if (buffer.Take(read).Contains((byte)0))
                     return BadRequest(new { error = "检测到二进制文件，无法以文本模式预览或编辑", isTooLarge = false, isBinary = true });
             }
 
-            var content = await System.IO.File.ReadAllTextAsync(normalized, Encoding.UTF8);
+            var content = await System.IO.File.ReadAllTextAsync(normalized, Encoding.UTF8, ct);
             return Ok(new ReadTextResponse(
-                Path: normalized,
+                Path: displayPath,
                 Name: info.Name,
                 Size: info.Length,
                 Content: content,
@@ -303,10 +308,13 @@ public sealed class FileSystemController : ControllerBase
         }
         catch (UnauthorizedAccessException)
         {
-            return StatusCode(StatusCodes.Status403Forbidden, new { error = $"无权限读取该文件: {normalized}" });
+            return StatusCode(StatusCodes.Status403Forbidden, new { error = $"无权限读取该文件: {displayPath}" });
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
+            if (displayPath != normalized)
+                return StatusCode(StatusCodes.Status500InternalServerError, new { error = "文档当前不可读。" });
             _logger.LogError(ex, "读取文件失败: {Path}", normalized);
             return StatusCode(StatusCodes.Status500InternalServerError, new { error = $"读取文件失败: {ex.Message}" });
         }
@@ -451,8 +459,16 @@ public sealed class FileSystemController : ControllerBase
         if (!TryAuthorizeSandboxPath(normalized, req.SourcePath, "无权限访问超出指定知识源范围的路径", out var sandboxErr))
             return sandboxErr!;
 
+        return await SearchFileLinesAsync(req, normalized, displayPath: normalized, ct);
+    }
+
+    private async Task<IActionResult> SearchFileLinesAsync(SingleFileLineSearchRequest req, string normalized,
+        string displayPath, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(req.Pattern))
+            return BadRequest(new { error = "搜索关键词或模式不能为空" });
         if (!System.IO.File.Exists(normalized))
-            return NotFound(new { error = $"文件不存在: {normalized}" });
+            return NotFound(new { error = $"文件不存在: {displayPath}" });
 
         if (req.IsRegex)
         {
@@ -479,7 +495,7 @@ public sealed class FileSystemController : ControllerBase
                 ct);
 
             if (!result.Success)
-                return BadRequest(new { error = result.ErrorMessage ?? "检索失败" });
+                return BadRequest(new { error = displayPath == normalized ? result.ErrorMessage ?? "检索失败" : "当前文档无法完成检索。" });
 
             return Ok(new
             {
@@ -498,6 +514,8 @@ public sealed class FileSystemController : ControllerBase
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
+            if (displayPath != normalized)
+                return StatusCode(StatusCodes.Status500InternalServerError, new { error = "当前文档无法完成检索。" });
             _logger.LogError(ex, "单文件全量行号检索异常: {Path}, {Pattern}", normalized, req.Pattern);
             return StatusCode(StatusCodes.Status500InternalServerError, new { error = $"检索失败: {ex.Message}" });
         }

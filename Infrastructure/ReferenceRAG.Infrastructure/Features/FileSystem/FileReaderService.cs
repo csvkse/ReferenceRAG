@@ -258,7 +258,8 @@ public sealed partial class FileReaderService : IFileReaderService
                 IsBinary: false,
                 IsMarkdown: ext is ".epub" or ".docx",
                 Frontmatter: new Dictionary<string, string>(),
-                Headings: structuredHeadings
+                Headings: structuredHeadings,
+                RequiresRange: true
             );
         }
 

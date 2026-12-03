@@ -20,7 +20,7 @@ namespace ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 /// <summary>
 /// 单个知识库存储实现（管理对应 data/kbs/{kbId}/kb.db 文件）
 /// </summary>
-public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore, IDisposable
+public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore, IDisposable
 {
     public string KnowledgeBaseId { get; }
     public IGraphStore GraphStore => this;
@@ -160,13 +160,14 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 );
 
                 -- 词法倒排索引：与 chunks 配合使用，已停写冗余旧表 fts_chunks，避免双写与双倍存储放大。
+                -- detail 必须保持 full：contentless 配合 detail=column 时 bm25() 恒为 0（排序信号全失），
+                -- 且 NEAR 与短语查询会直接报 detail!=full 不支持，被降级 catch 吞成空结果。
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(
                     title,
                     heading,
                     text,
                     content='',
-                    contentless_delete=1,
-                    detail=column
+                    contentless_delete=1
                 );
 
                 -- 更激进的自动段合并（默认 4）：本表按 200 块/批写入，默认值来不及合并，
@@ -368,17 +369,35 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         using var conn = CreateConnection();
 
         int totalChunks = 0;
-        double avgLength = 200.0;
+        long totalLength = 0;
         using (var cmd = conn.CreateCommand())
         {
-            cmd.CommandText = "SELECT COUNT(*), COALESCE(AVG(LENGTH(text)), 200.0) FROM chunks WHERE enabled = 1;";
+            // Brotli 压缩块把明文写入 text_blob 并清空 text，LENGTH(text) 会低估文档长度；
+            // 明文部分先由 SQL 汇总，压缩部分在下方按块解码后累加原始字符数。
+            cmd.CommandText = @"
+                SELECT COUNT(*),
+                       COALESCE(SUM(CASE WHEN text_blob IS NULL THEN LENGTH(text) ELSE 0 END), 0)
+                FROM chunks WHERE enabled = 1;";
             using var reader = await cmd.ExecuteReaderAsync(ct);
             if (await reader.ReadAsync(ct))
             {
                 totalChunks = reader.GetInt32(0);
-                avgLength = reader.GetDouble(1);
+                totalLength = reader.GetInt64(1);
             }
         }
+
+        if (totalChunks > 0)
+        {
+            using var blobCmd = conn.CreateCommand();
+            blobCmd.CommandText = "SELECT text_blob FROM chunks WHERE enabled = 1 AND text_blob IS NOT NULL;";
+            using var blobReader = await blobCmd.ExecuteReaderAsync(ct);
+            while (await blobReader.ReadAsync(ct))
+            {
+                totalLength += ChunkTextCodec.Decode(string.Empty, (byte[])blobReader.GetValue(0)).Length;
+            }
+        }
+
+        double avgLength = totalChunks > 0 ? (double)totalLength / totalChunks : 200.0;
 
         int totalDocs = 0;
         using (var cmd = conn.CreateCommand())
@@ -689,7 +708,8 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var existingSql = (await check.ExecuteScalarAsync(ct)) as string;
             if (!string.IsNullOrEmpty(existingSql)
                 && (!existingSql.Contains("content=''", StringComparison.OrdinalIgnoreCase)
-                    || !existingSql.Contains("contentless_delete=1", StringComparison.OrdinalIgnoreCase)))
+                    || !existingSql.Contains("contentless_delete=1", StringComparison.OrdinalIgnoreCase)
+                    || existingSql.Contains("detail=column", StringComparison.OrdinalIgnoreCase)))
             {
                 _logger?.LogInformation("[SqliteKnowledgeBaseStore] 检测到旧版 fts_chunks_lexical Schema，自动重建为 rowid 关联无内容 FTS5: {KbId}", KnowledgeBaseId);
                 using var drop = conn.CreateCommand();
@@ -707,8 +727,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
                 heading,
                 text,
                 content='',
-                contentless_delete=1,
-                detail=column
+                contentless_delete=1
             );
             INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('automerge', 8);
             INSERT INTO fts_chunks_lexical(fts_chunks_lexical, rank) VALUES('crisismerge', 32);";
@@ -1568,7 +1587,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
         cmd.CommandText = @"
             SELECT v.chunk_id, v.document_id, d.source_key, c.text,
                    v.vector_blob, c.document_version, d.connector_id, d.locator, v.dimension,
-                   c.start_line, c.end_line, c.heading_path
+                   c.start_line, c.end_line, c.heading_path, c.text_blob
             FROM chunk_vectors v
             JOIN chunks c ON c.id = v.chunk_id
             JOIN documents d ON d.id = c.document_id
@@ -1580,7 +1599,9 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var chunkId = reader.GetString(0);
             var docId = reader.GetString(1);
             var sourceKey = reader.GetString(2);
-            var text = reader.GetString(3);
+            var text = ChunkTextCodec.Decode(
+                reader.IsDBNull(3) ? string.Empty : reader.GetString(3),
+                reader.IsDBNull(12) ? null : (byte[])reader.GetValue(12));
             var blob = (byte[])reader.GetValue(4);
             var docVer = reader.GetInt64(5);
             var connId = reader.GetString(6);
@@ -1591,8 +1612,7 @@ public sealed class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGraphStore,
             var endLine = reader.IsDBNull(10) ? 0 : reader.GetInt32(10);
             var headingPath = reader.IsDBNull(11) ? null : reader.GetString(11);
 
-            var floatSpan = MemoryMarshal.Cast<byte, float>(blob.AsSpan());
-            var vectorArray = floatSpan.ToArray();
+            var vectorArray = BytesToFloats(blob);
             items.Add((chunkId, docId, sourceKey, text, vectorArray, docVer, connId, locator, startLine, endLine, headingPath));
         }
 

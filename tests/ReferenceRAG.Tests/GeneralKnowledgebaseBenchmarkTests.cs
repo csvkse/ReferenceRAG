@@ -468,7 +468,8 @@ public class GeneralKnowledgebaseBenchmarkTests : IDisposable
         Assert.Equal("chunk_doc1_1", earlyExitResp.Items[0].ChunkId);
         if (earlyExitResp.Items.Count > 1)
         {
-            Assert.True(earlyExitResp.Items[0].Score > earlyExitResp.Items[1].Score * 2);
+            Assert.True(earlyExitResp.Items[0].Score > earlyExitResp.Items[1].Score * 2,
+                $"头名分差不足，实际: {string.Join(", ", earlyExitResp.Items.Select(i => $"{i.ChunkId}:{i.Score:R}:{i.ScoreKind}:{i.Channels}"))}");
         }
 
         // 5. 向量检索 SIMD 内存池测试

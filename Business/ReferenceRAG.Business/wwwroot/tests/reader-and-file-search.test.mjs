@@ -12,6 +12,7 @@ import { ReaderViewportSentinel } from '../app/services/reader/ReaderViewportSen
 import { ReaderWindowStrategy, LineChunkCache } from '../app/services/reader/ReaderWindowStrategy.js';
 import { ContinuationAction, resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '../app/services/reader/ContinuationPolicy.js';
 import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '../app/services/reader/TextLayoutStrategy.js';
+import { isLineInItemRange, resolveReflowedLines } from '../app/services/reader/TextReflowStrategy.js';
 import { knowledgeBaseResponse } from '../app/views/lexical-search-template.js';
 import { extractComponentTemplate, checkExhaustiveTemplateEnum } from '../check.mjs';
 import { compile, createRenderer } from 'vue';
@@ -742,6 +743,9 @@ function renderReaderTemplateSnapshot(ctxOverrides = {}) {
         handleFindNext: () => {},
         handleFindPrev: () => {},
         handleFindClose: () => {},
+        handleSourceTreeDeepFind: () => {},
+        sourceTreeFindResults: [],
+        sourceTreeData: [],
         toggleZenMode: () => {},
         mobileDrawerVisible: false,
         semanticQuery: '',
@@ -771,6 +775,10 @@ function renderReaderTemplateSnapshot(ctxOverrides = {}) {
         loading: false,
         errorMessage: '',
         fileLines: [{ line: 1, text: '第一行测试文本' }, { line: 2, text: '第二行内容' }],
+        get displayLines() {
+            return resolveReflowedLines(this.fileLines, { viewerMode: this.viewerMode }).lines;
+        },
+        isLineInItemRange,
         rawContent: '第一行测试文本\n第二行内容',
         renderedHtml: '',
         headings: [],
@@ -802,10 +810,13 @@ function renderReaderTemplateSnapshot(ctxOverrides = {}) {
         setup() { return ctx; },
         render: renderFn
     });
+    const renderErrors = [];
+    app.config.errorHandler = (error) => renderErrors.push(error);
     for (const [tag, comp] of Object.entries(components)) {
         app.component(tag, comp);
     }
     app.mount(root);
+    assert.deepEqual(renderErrors.map(error => error.stack), [], 'Reader template must render without Vue errors');
 
     const collectText = (n) => {
         if (!n) return '';

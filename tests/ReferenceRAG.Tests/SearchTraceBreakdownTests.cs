@@ -173,8 +173,19 @@ public class SearchTraceBreakdownTests
 
         // 验证返回全部 10 个候选
         Assert.Equal(10, result.Documents.Count);
-        // 验证由于早停机制生效，10 个候选不会执行 10 次单条循环，耗时远小于 1000ms（通常在 200ms 以内）
-        Assert.True(sw.ElapsedMilliseconds < 800, $"重排应早停止损，实际耗时: {sw.ElapsedMilliseconds}ms");
+        // 该 GGUF 缺少 Rank 分类头：连续 2 次 NaN 后必须永久熔断，其余 8 条不得再进入原生推理。
+        Assert.True(result.Degraded);
+        Assert.True(adapter.IsPermanentlyDegraded);
+        Assert.All(result.Documents, d => Assert.Null(d.RelevanceScore));
+
+        // 熔断后再来一批同样规模的候选，必须走保底顺序短路，不再调用原生 API。
+        var afterCircuit = System.Diagnostics.Stopwatch.StartNew();
+        var second = await adapter.RerankBatchAsync("你好", docs);
+        afterCircuit.Stop();
+        Assert.Equal(10, second.Documents.Count);
+        Assert.True(second.Degraded);
+        Assert.True(afterCircuit.ElapsedMilliseconds < 800,
+            $"熔断后应短路返回，实际耗时: {afterCircuit.ElapsedMilliseconds}ms");
     }
 
     [Fact]

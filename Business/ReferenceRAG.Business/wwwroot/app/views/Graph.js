@@ -1,16 +1,18 @@
 import { defineComponent as _defineComponent } from 'vue';
 import { computed, h, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
-import { NIcon, NPopconfirm, NTag, NSelect, useMessage } from 'naive-ui';
+import { NButton, NIcon, NPopconfirm, NTag, NSelect, useMessage } from 'naive-ui';
 import { RefreshOutline, LayersOutline, AddOutline, TrashOutline } from '@vicons/ionicons5';
 import { graphApi, indexJobsApi, knowledgeBasesApi, nerCurationApi } from '/app/api/index.js';
 import { createGraphRenderer, NODE_PALETTE } from '/app/services/graph/GraphCanvasEngine.js';
 import { reconcileGraphSelectionAfterReload } from '/app/services/graph/GraphSelectionPolicy.js';
 import { loadKbSpecMap, kbOptionLabel } from '/shared/kb-label.js';
 import { useIndexStore } from '/app/stores/index.js';
+import GraphExplorer from '/app/components/GraphExplorer.js';
 
 const component = /*@__PURE__*/ _defineComponent({
     __name: 'Graph',
+    components: { GraphExplorer },
     setup(__props, { expose: __expose }) {
         __expose();
         const nodeTypeMeta = {
@@ -72,18 +74,16 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
-        const searchQuery = ref('');
         const nodeId = ref('');
         const depth = ref(1);
-        const searching = ref(false);
         const traversing = ref(false);
         const statsLoading = ref(false);
         const rebuilding = ref(false);
         const rebuildDetail = ref('');
         const selectedNodeTypes = ref(nodeTypeOptions.map((option) => option.value));
         let rebuildPollTimer = null;
-        const searchResults = ref([]);
         const traversalResult = ref(null);
+        let traversalRequest = null;
         const stats = ref({
             nodeCount: 0,
             docCount: 0,
@@ -106,7 +106,6 @@ const component = /*@__PURE__*/ _defineComponent({
             const kb = knowledgeBases.value.find((k) => k.id === id);
             return kb ? `仅 ${kb.name}` : '单个知识库';
         });
-        const filteredSearchResults = computed(() => searchResults.value.filter((node) => selectedNodeTypes.value.includes(node.type)));
         const filteredTraversalNodes = computed(() => traversalResult.value?.nodes.filter((node) => selectedNodeTypes.value.includes(node.type)) ?? []);
         const normalizeNodeId = (id) => id.replace(/\\/g, '/');
         const getShortNodeId = (id) => {
@@ -135,14 +134,17 @@ const component = /*@__PURE__*/ _defineComponent({
             {
                 title: '操作',
                 key: 'actions',
-                width: 80,
-                render: (row) => h('a', {
-                    style: 'cursor:pointer;color:#63e2b7',
-                    onClick: () => {
+                width: 124,
+                render: (row) => h('div', [
+                    h(NButton, { text: true, type: 'primary', onClick: () => {
                         nodeId.value = row.id;
                         loadNeighbors(row.id);
-                    }
-                }, '遍历')
+                    } }, () => '遍历'),
+                    !isAllScope.value && h(NPopconfirm, { onPositiveClick: () => handleDeleteNode(row.id) }, {
+                        trigger: () => h(NButton, { text: true, type: 'error', style: 'margin-left: 12px' }, () => '删除'),
+                        default: () => '确定要删除该节点及其所有关联边吗？'
+                    })
+                ])
             }
         ];
         const edgeColumns = [
@@ -163,35 +165,26 @@ const component = /*@__PURE__*/ _defineComponent({
             },
             { title: '行号', key: 'lineNumber', width: 70 }
         ];
-        const searchNodes = async () => {
-            if (!searchQuery.value.trim())
-                return;
-            searching.value = true;
-            try {
-                const res = await graphApi.search(searchQuery.value.trim(), 10, getActiveKbId());
-                searchResults.value = res.data;
-            }
-            catch {
-                message.error('搜索失败');
-            }
-            finally {
-                searching.value = false;
-            }
-        };
         const loadNeighbors = async (id) => {
             if (!id.trim())
                 return;
+            traversalRequest?.abort();
+            const request = new AbortController();
+            traversalRequest = request;
             traversing.value = true;
             traversalResult.value = null;
             try {
-                const res = await graphApi.neighbors(id.trim(), depth.value, undefined, getActiveKbId());
-                traversalResult.value = res.data;
+                const res = await graphApi.neighbors(id.trim(), depth.value, undefined, getActiveKbId(), request.signal);
+                if (traversalRequest === request) traversalResult.value = res.data;
             }
             catch {
-                message.error('遍历失败，节点可能不存在');
+                if (traversalRequest === request) message.error('遍历失败，节点可能不存在');
             }
             finally {
-                traversing.value = false;
+                if (traversalRequest === request) {
+                    traversing.value = false;
+                    traversalRequest = null;
+                }
             }
         };
         const loadStats = async () => {
@@ -274,9 +267,6 @@ const component = /*@__PURE__*/ _defineComponent({
                     traversalResult.value = null;
                 } else if (traversalResult.value) {
                     await loadNeighbors(traversalResult.value.rootId);
-                }
-                if (searchQuery.value) {
-                    await searchNodes();
                 }
             } catch (err) {
                 message.error('删除实体失败: ' + (err.response?.data?.error || err.message));
@@ -419,7 +409,10 @@ const component = /*@__PURE__*/ _defineComponent({
         };
         // ── Obsidian 风格交互式关系图谱画布状态 ──
         const graphCanvasRef = ref(null);
+        const graphExplorerRef = ref(null);
         let graphRenderer = null;
+        let visualGraphRequest = null;
+        let visualDocumentsRequest = null;
         const visualPanelExpanded = ref(false);
         const visualLoading = ref(false);
         const visualState = ref('idle');
@@ -490,6 +483,9 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         const loadVisualDocuments = async () => {
+            visualDocumentsRequest?.abort();
+            const request = new AbortController();
+            visualDocumentsRequest = request;
             try {
                 const res = await graphApi.view({
                     kbId: getActiveKbId(),
@@ -497,22 +493,29 @@ const component = /*@__PURE__*/ _defineComponent({
                     includeHeadings: false,
                     includeOrphans: true,
                     maxNodes: 300
-                });
+                }, request.signal);
+                if (visualDocumentsRequest !== request) return;
                 const docs = res.data?.nodes || [];
                 visualDocOptions.value = docs.map(d => ({
                     label: `${d.title} (${d.degree})`,
                     value: d.id
                 }));
             } catch {
-                visualDocOptions.value = [];
+                if (visualDocumentsRequest === request) visualDocOptions.value = [];
+            } finally {
+                if (visualDocumentsRequest === request) visualDocumentsRequest = null;
             }
         };
 
         const loadVisualGraph = async () => {
             if (!visualPanelExpanded.value) return;
+            visualGraphRequest?.abort();
+            const request = new AbortController();
+            visualGraphRequest = request;
             visualLoading.value = true;
             try {
                 await nextTick();
+                if (visualGraphRequest !== request) return;
                 ensureGraphRenderer();
                 const res = await graphApi.view({
                     kbId: getActiveKbId(),
@@ -522,7 +525,8 @@ const component = /*@__PURE__*/ _defineComponent({
                     includeHeadings: visualIncludeHeadings.value,
                     includeOrphans: visualIncludeOrphans.value,
                     maxNodes: visualMaxNodes.value
-                });
+                }, request.signal);
+                if (visualGraphRequest !== request) return;
                 const nodes = res.data?.nodes || [];
                 const edges = res.data?.edges || [];
                 visualStats.value = {
@@ -549,9 +553,13 @@ const component = /*@__PURE__*/ _defineComponent({
                 visualFocusMode.value = reconciled.focusMode;
                 visualFocusDepth.value = reconciled.focusDepth;
             } catch (err) {
-                message.error('加载关系图谱视图失败: ' + (err.response?.data?.error || err.message));
+                if (visualGraphRequest === request)
+                    message.error('加载关系图谱视图失败: ' + (err.response?.data?.error || err.message));
             } finally {
-                visualLoading.value = false;
+                if (visualGraphRequest === request) {
+                    visualGraphRequest = null;
+                    visualLoading.value = false;
+                }
             }
         };
 
@@ -696,6 +704,13 @@ const component = /*@__PURE__*/ _defineComponent({
                 loadNeighbors(n.id);
             }
         };
+        const canInspectVisualEntity = computed(() => !!selectedVisualNode.value &&
+            !isAllScope.value && ['person', 'location', 'org', 'organization', 'term', 'concept', 'tag'].includes(selectedVisualNode.value.type));
+        const inspectVisualEntity = () => {
+            const node = selectedVisualNode.value;
+            if (canInspectVisualEntity.value)
+                graphExplorerRef.value?.openDetails({ nodeId: node.id, title: node.title, type: node.type });
+        };
 
         const toggleVisualPanel = () => {
             visualPanelExpanded.value = !visualPanelExpanded.value;
@@ -707,6 +722,9 @@ const component = /*@__PURE__*/ _defineComponent({
                     loadVisualGraph();
                 });
             } else {
+                visualGraphRequest?.abort();
+                visualGraphRequest = null;
+                visualLoading.value = false;
                 isVisualFullscreen.value = false;
                 if (graphRenderer) {
                     graphRenderer.destroy();
@@ -725,8 +743,14 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         });
         watch(selectedKbId, () => {
-            searchResults.value = [];
+            traversalRequest?.abort();
+            traversalRequest = null;
+            traversing.value = false;
             traversalResult.value = null;
+            visualDocumentsRequest?.abort();
+            visualDocumentsRequest = null;
+            visualDocOptions.value = [];
+            selectedVisualNode.value = null;
             visualDocFilter.value = null;
             benchmarkDocId.value = null;
             benchmarkResult.value = null;
@@ -760,6 +784,10 @@ const component = /*@__PURE__*/ _defineComponent({
             await loadStats();
         });
         onUnmounted(() => {
+            traversalRequest?.abort();
+            visualGraphRequest?.abort();
+            visualDocumentsRequest?.abort();
+            traversalRequest = visualGraphRequest = visualDocumentsRequest = null;
             if (rebuildPollTimer)
                 clearInterval(rebuildPollTimer);
             if (graphRenderer) {
@@ -799,21 +827,22 @@ const component = /*@__PURE__*/ _defineComponent({
         const openNerCuration = () => router.push('/ner-curation');
         const __returned__ = {
             blockSelectedVisualNodeAsStopword, openNerCuration,
-            nodeTypeMeta, nodeTypeOptions, NODE_PALETTE, message, indexStore, searchQuery, nodeId, depth,
+            nodeTypeMeta, nodeTypeOptions, NODE_PALETTE, message, indexStore, nodeId, depth,
             graphCanvasRef, visualPanelExpanded, toggleVisualPanel, visualLoading, visualState, visualStats, selectedVisualNode, hoveredVisualNode, isVisualFullscreen,
+            graphExplorerRef, canInspectVisualEntity, inspectVisualEntity,
             visualDocFilter, visualDocOptions, visualPathPrefix, visualIncludeHeadings, visualIncludeOrphans,
             visualNodeCardCollapsed,
             visualMaxNodes, visualMaxNodesOptions, visualEngine, visualActiveEngine, visualEngineOptions,
             visualSizingMode, visualSizingOptions, visualFocusMode, visualFocusDepth, setVisualFocusMode, exitIsolateMode, cycleVisualFocusMode,
             neighborFocusOptions, neighborFocusValue, neighborFocusLabel,
             loadVisualGraph, reheatVisualGraph, fitVisualGraph, toggleVisualFullscreen, resetVisualFilters, toggleVisualNodeType, openSelectedVisualNode,
-            searching, traversing, statsLoading, rebuilding, rebuildDetail, rebuildStrategy, rebuildStrategyOptions, rebuildTier, rebuildTierOptions, selectedNodeTypes,
+            traversing, statsLoading, rebuilding, rebuildDetail, rebuildStrategy, rebuildStrategyOptions, rebuildTier, rebuildTierOptions, selectedNodeTypes,
             isAllScope, benchmarkExpanded, benchmarkRunning, benchmarkDocId, benchmarkStrategies, benchmarkTier, benchmarkResult, toggleBenchmarkPanel, runStrategyBenchmark,
             knowledgeBases, selectedKbId, kbSpecMap, kbOptions, loadKnowledgeBases, getActiveKbId, scopeLabel,
             get rebuildPollTimer() { return rebuildPollTimer; }, set rebuildPollTimer(v) { rebuildPollTimer = v; },
-            searchResults, traversalResult, stats, filteredSearchResults, filteredTraversalNodes,
+            traversalResult, stats, filteredTraversalNodes,
             normalizeNodeId, getShortNodeId, renderNodeIdCell, nodeColumns, edgeColumns,
-            searchNodes, loadNeighbors, loadStats, startRebuild,
+            loadNeighbors, loadStats, startRebuild,
             showAddModal, addTargetType, newNodeForm, newEdgeForm, savingGraphItem,
             handleCreateNode, handleCreateEdge, handleDeleteNode, handleDeleteEdge,
             get AddOutline() { return AddOutline; }, get TrashOutline() { return TrashOutline; },
@@ -1066,6 +1095,9 @@ component.template = `
         </n-space>
       </n-card>
 
+      <GraphExplorer v-if="selectedKbId && !isAllScope" ref="graphExplorerRef" :kb-id="selectedKbId" />
+      <n-alert v-else-if="isAllScope" type="info">选择具体知识库后即可按名称或文档查询实体。</n-alert>
+
       <!-- Obsidian 风格可视化关系图谱画布 -->
       <n-card size="small">
         <template #header>
@@ -1245,6 +1277,7 @@ component.template = `
                 <n-button size="tiny" type="primary" secondary @click="openSelectedVisualNode">
                   {{ (selectedVisualNode.type === 'document' || selectedVisualNode.type === 'heading') ? '在阅读器中打开' : '遍历邻居' }}
                 </n-button>
+                <n-button v-if="canInspectVisualEntity" size="tiny" secondary @click="inspectVisualEntity">查看实体详情</n-button>
                 <n-button v-if="selectedVisualNode.type === 'document'" size="tiny" secondary @click="() => { visualDocFilter = selectedVisualNode.id; }">
                   仅看此文档
                 </n-button>
@@ -1264,68 +1297,8 @@ component.template = `
         </n-space>
       </n-card>
 
-      <n-card title="节点查找与遍历">
+      <n-card title="按节点 ID 多跳遍历">
         <n-space vertical>
-          <n-input-group>
-            <n-input
-              v-model:value="searchQuery"
-              placeholder="按标题搜索节点…"
-              clearable
-              @keyup.enter="searchNodes"
-            />
-            <n-button type="primary" @click="searchNodes" :loading="searching">搜索</n-button>
-          </n-input-group>
-
-          <n-space vertical size="small">
-            <div class="filter-row">
-              <n-text depth="2" class="filter-label">节点类型</n-text>
-              <n-checkbox-group v-model:value="selectedNodeTypes">
-                <n-space wrap size="small">
-                  <n-checkbox
-                    v-for="option in nodeTypeOptions"
-                    :key="option.value"
-                    :value="option.value"
-                  >
-                    {{ option.label }}
-                  </n-checkbox>
-                </n-space>
-              </n-checkbox-group>
-            </div>
-          </n-space>
-
-          <n-list v-if="filteredSearchResults.length" bordered>
-            <n-list-item v-for="node in filteredSearchResults" :key="node.id">
-              <n-space justify="space-between" align="center" style="width: 100%">
-                <div class="graph-node-summary">
-                  <n-space align="center" size="small" wrap>
-                    <n-text strong>{{ node.title || getShortNodeId(node.id) }}</n-text>
-                    <n-tag size="small" :type="nodeTypeMeta[node.type]?.tagType ?? 'default'">
-                      {{ nodeTypeMeta[node.type]?.label ?? node.type }}
-                    </n-tag>
-                  </n-space>
-                  <n-text depth="3" class="graph-node-id" :title="node.id">
-                    {{ getShortNodeId(node.id) }}
-                  </n-text>
-                </div>
-                <n-space size="small">
-                  <n-button size="small" secondary @click="loadNeighbors(node.id)">遍历邻居</n-button>
-                  <n-popconfirm @positive-click="handleDeleteNode(node.id)">
-                    <template #trigger>
-                      <n-button size="small" quaternary type="error">删除实体</n-button>
-                    </template>
-                    确定要删除该实体节点及其所有关联边吗？
-                  </n-popconfirm>
-                </n-space>
-              </n-space>
-            </n-list-item>
-          </n-list>
-
-          <n-empty
-            v-else-if="searchResults.length && !filteredSearchResults.length"
-            description="当前筛选条件下没有搜索结果"
-          />
-
-          <n-divider>或直接输入节点 ID</n-divider>
           <n-input-group>
             <n-input
               v-model:value="nodeId"
@@ -1391,7 +1364,7 @@ component.template = `
         </n-tabs>
       </n-card>
 
-      <n-empty v-else-if="!traversing && !searching" description="搜索节点或输入节点 ID 开始遍历知识图谱" />
+       <n-empty v-else-if="!traversing" description="输入节点 ID 开始遍历知识图谱" />
     <!-- 手动干预模态框 -->
     <n-modal v-model:show="showAddModal" preset="card" title="知识图谱人工干预" style="max-width: min(520px, 95vw)">
       <n-tabs v-model:value="addTargetType" type="segment" style="margin-bottom: 16px">

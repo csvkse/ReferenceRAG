@@ -31,7 +31,8 @@ public sealed record FileMetadataResult(
     DateTime? RagLastIndexed = null,
     string? DetectedEncoding = null,
     string? TextHealthStatus = null,
-    string? DiagnosticReason = null
+    string? DiagnosticReason = null,
+    bool RequiresRange = false
 );
 
 /// <summary>

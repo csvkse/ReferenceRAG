@@ -27,6 +27,15 @@ public interface IKnowledgeBaseStore
     /// </summary>
     IGraphStore GraphStore { get; }
 
+    Task<List<GraphEntityRow>> ListGraphEntitiesAsync(string? query, string[] types, string? documentId,
+        string? pathContains, string? afterTitle, string? afterId, int limit, CancellationToken ct = default);
+
+    Task<List<GraphAppearanceRow>?> ListGraphAppearancesAsync(string nodeId, string? afterTitle,
+        string? afterId, int limit, CancellationToken ct = default);
+
+    Task<List<GraphRelationRow>?> ListGraphRelationsAsync(string nodeId, string[] edgeTypes,
+        string[] neighborTypes, GraphRelationPosition? after, int limit, CancellationToken ct = default);
+
     Task InitializeAsync(CancellationToken ct = default);
 
     /// <summary>

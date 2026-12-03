@@ -1,4 +1,4 @@
-import { defineComponent as _defineComponent, ref, shallowRef, computed, watch, onMounted, onActivated, onUnmounted, nextTick } from 'vue';
+import { defineComponent as _defineComponent, ref, shallowRef, computed, watch, onMounted, onActivated, onDeactivated, onUnmounted, nextTick } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import {
     useMessage, useThemeVars, NSpace, NCard, NInput, NInputNumber, NButton, NIcon, NTag, NText,
@@ -10,7 +10,7 @@ import {
     CloseOutline, OpenOutline, ArrowDownOutline, SearchOutline
 } from '@vicons/ionicons5';
 import { marked } from 'marked';
-import { fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi, nerCurationApi } from '/app/api/index.js';
+import { documentReaderApi, fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi, nerCurationApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
 import { EntityHoverService } from '/app/services/reader/EntityHoverService.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
@@ -67,6 +67,11 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const currentPath = ref('');
         const currentSource = ref('');
+        const currentDocument = shallowRef(null);
+        let documentLoad = null;
+        const readCurrentRange = (path, start, end, sourcePath, config, encoding) => currentDocument.value
+            ? documentReaderApi.readRange(currentDocument.value, start, end, encoding, config)
+            : fileSystemApi.readRange(path, start, end, sourcePath, config, encoding);
         const fileName = ref('');
         const totalLines = ref(0);
         const fileSizeBytes = ref(0);
@@ -832,7 +837,10 @@ const component = /*@__PURE__*/ _defineComponent({
                 highlightQuery.value = q;
                 isRegexHighlight.value = findIsRegex.value;
                 const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
-                const res = await fileSystemApi.searchLines({
+                const searchLines = currentDocument.value
+                    ? documentReaderApi.searchLines.bind(null, currentDocument.value)
+                    : fileSystemApi.searchLines;
+                const res = await searchLines({
                     path: currentPath.value,
                     pattern: q,
                     isRegex: findIsRegex.value,
@@ -1034,7 +1042,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const loadDocumentEntities = async () => {
-            if (!nerEnabled.value || !currentPath.value) return;
+            if (!nerEnabled.value || !currentPath.value || currentDocument.value) return;
             const gen = ++nerGeneration;
             const targetPath = currentPath.value;
             nerLoading.value = true;
@@ -1523,6 +1531,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         const breadcrumbParts = computed(() => {
             if (!currentPath.value) return [];
+            if (currentDocument.value) return fileName.value ? [{ name: fileName.value, path: currentPath.value }] : [];
             const parts = currentPath.value.split('/').filter(Boolean);
             return parts.map((name, idx) => ({
                 name,
@@ -1656,6 +1665,7 @@ const component = /*@__PURE__*/ _defineComponent({
         };
 
         const loadSiblingFiles = async (folderPath) => {
+            if (currentDocument.value) return;
             try {
                 const res = await fileSystemApi.browse(folderPath, false);
                 if (res.data?.entries) {
@@ -1668,6 +1678,8 @@ const component = /*@__PURE__*/ _defineComponent({
 
         // 大文件流式滑动窗口加载核心函数
         const loadStreamingWindow = async (centerLine = 1, forceReset = true) => {
+            const file = currentPath.value;
+            const request = currentDocument.value ? documentLoad : null;
             loading.value = true;
             errorMessage.value = '';
             viewportSentinel.disarm();
@@ -1676,7 +1688,9 @@ const component = /*@__PURE__*/ _defineComponent({
             try {
                 const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
                 const range = ReaderStrategyFactory.calculateWindowRange(centerLine, totalLines.value, TIER_LIMITS.DEFAULT_WINDOW_SIZE);
-                const res = await fileSystemApi.readRange(currentPath.value, range.startLine, range.endLine, effectiveSourcePath, {}, selectedEncoding.value);
+                const res = await readCurrentRange(file, range.startLine, range.endLine, effectiveSourcePath,
+                    request ? { signal: request.signal } : {}, selectedEncoding.value);
+                if (request?.signal.aborted || file !== currentPath.value) return;
                 const data = res.data;
                 if (data?.detectedEncoding) detectedEncodingLabel.value = data.detectedEncoding;
                 if (data?.textHealthStatus) textHealthStatus.value = data.textHealthStatus;
@@ -1697,7 +1711,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 // 流式窗口：Markdown 文件保留渲染/源码当前选择（默认由 loadFile 设为渲染模式），非 Markdown 文件走源码视图
                 if (!isMarkdownFile.value && viewerMode.value === ViewerMode.MARKDOWN) {
-                    viewerMode.value = ReaderStrategyFactory.resolveMode(currentPath.value, false);
+                    viewerMode.value = ReaderStrategyFactory.resolveMode(currentDocument.value ? fileName.value : currentPath.value, false);
                 }
                 compileStreamingMarkdownIfNeeded();
                 stateMachine.setReady(totalLines.value);
@@ -1706,12 +1720,13 @@ const component = /*@__PURE__*/ _defineComponent({
                 attachViewportSentinel();
                 await scrollToTargetLine(centerLine, true);
             } catch (err) {
+                if (request?.signal.aborted || file !== currentPath.value) return;
                 console.error('流式加载窗口失败:', err);
                 const msg = err.response?.data?.error || err.message || '流式读取内容失败';
                 errorMessage.value = msg;
                 stateMachine.setError(msg);
             } finally {
-                loading.value = false;
+                if (!request?.signal.aborted && file === currentPath.value) loading.value = false;
             }
         };
 
@@ -1747,7 +1762,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 let chunkLines = windowStrategy.resolveChunk(expansion.newChunkStart, expansion.newChunkEnd);
                 if (!chunkLines) {
                     const config = ticket.signal ? { signal: ticket.signal } : {};
-                    const res = await fileSystemApi.readRange(
+                    const res = await readCurrentRange(
                         currentPath.value,
                         expansion.newChunkStart,
                         expansion.newChunkEnd,
@@ -1755,6 +1770,7 @@ const component = /*@__PURE__*/ _defineComponent({
                         config,
                         selectedEncoding.value
                     );
+                    if (!stateMachine.isCurrent(ticket.generation)) return false;
                     chunkLines = (res.data?.lines || []).map((text, idx) => ({
                         line: expansion.newChunkStart + idx,
                         text: text
@@ -1765,7 +1781,6 @@ const component = /*@__PURE__*/ _defineComponent({
                 // 2. 竞态校验：切换文件 / 新请求发起后，旧响应一律丢弃
                 if (!stateMachine.isCurrent(ticket.generation)) {
                     console.info('[Reader] 丢弃过期的分块响应, generation =', ticket.generation);
-                    stateMachine.finishExpansion();
                     return false;
                 }
                 if (chunkLines.length === 0) {
@@ -1901,6 +1916,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 syncReadingProgressFromViewport(viewportSentinel.getMetrics(), { force: true });
                 return true;
             } catch (err) {
+                if (!stateMachine.isCurrent(ticket.generation)) return false;
                 if (err?.name === 'AbortError' || err?.code === 'ERR_CANCELED') {
                     console.info('[Reader] 分块请求已取消');
                     stateMachine.finishExpansion();
@@ -1911,8 +1927,10 @@ const component = /*@__PURE__*/ _defineComponent({
                 message.error('扩充窗口内容失败: ' + (err.response?.data?.error || err.message));
                 return false;
             } finally {
-                loadingMore.value = false;
-                loadMoreDirection.value = '';
+                if (ticket.generation === stateMachine.generation) {
+                    loadingMore.value = false;
+                    loadMoreDirection.value = '';
+                }
                 // 不立即重新武装：等待用户下一次真实滚动，避免连续自动加载
                 viewportSentinel.disarm();
             }
@@ -1935,12 +1953,16 @@ const component = /*@__PURE__*/ _defineComponent({
                 start = Math.max(1, end - step + 1);
             }
             if (windowStrategy.resolveChunk(start, end)) return;
-            const cacheKey = `${start}-${end}`;
+            const path = currentPath.value;
+            const request = currentDocument.value ? documentLoad : null;
+            const cacheKey = JSON.stringify([path, start, end]);
             if (prefetchInFlight.has(cacheKey)) return;
             prefetchInFlight.add(cacheKey);
             try {
                 const sourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
-                const res = await fileSystemApi.readRange(currentPath.value, start, end, sourcePath, {}, selectedEncoding.value);
+                const res = await readCurrentRange(path, start, end, sourcePath,
+                    request ? { signal: request.signal } : {}, selectedEncoding.value);
+                if (request?.signal.aborted || path !== currentPath.value) return;
                 const lines = (res.data?.lines || []).map((text, idx) => ({ line: start + idx, text }));
                 if (lines.length > 0) {
                     windowStrategy.rememberChunk(start, end, lines);
@@ -1996,7 +2018,7 @@ const component = /*@__PURE__*/ _defineComponent({
         let lastLoadStartAt = 0;
 
         // 核心加载函数 (自适应双轨分级管道)
-        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false, targetHeading = '') => {
+        const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false, targetHeading = '', document = null) => {
             if (!path) return;
             const cleanSource = (source && source !== path) ? source : '';
             const cleanHeading = String(targetHeading || '').trim();
@@ -2007,10 +2029,13 @@ const component = /*@__PURE__*/ _defineComponent({
             }
             activeLoadKey = requestKey;
             lastLoadStartAt = Date.now();
+            documentLoad?.abort();
+            const request = document ? new AbortController() : null;
+            documentLoad = request;
 
             // 智能路径寻址：若传入为相对路径或文件名，自动探测匹配已配置数据源
             let targetPath = path.replace(/\\/g, '/');
-            if (!targetPath.startsWith('/') && !targetPath.includes(':/')) {
+            if (!document && !targetPath.startsWith('/') && !targetPath.includes(':/')) {
                 try {
                     const sourcesRes = await sourcesApi.getAll();
                     const allSources = sourcesRes.data || [];
@@ -2030,7 +2055,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 } catch (e) {
                     console.warn('相对路径自动寻址失败:', e);
                 }
-            } else if (targetPath.startsWith('/') && !targetPath.substring(1).includes('/')) {
+            } else if (!document && targetPath.startsWith('/') && !targetPath.substring(1).includes('/')) {
                 const bareName = targetPath.substring(1);
                 try {
                     const sourcesRes = await sourcesApi.getAll();
@@ -2051,19 +2076,25 @@ const component = /*@__PURE__*/ _defineComponent({
                 } catch {}
             }
 
+            if (activeLoadKey !== requestKey) return;
+            currentDocument.value = document;
+            if (document) siblingFiles.value = [];
             stateMachine.abortPending();
+            loadingMore.value = false;
+            loadMoreDirection.value = '';
+            cancelGlobalStreamingSearch();
             windowStrategy.reset();
             viewportSentinel.disarm();
             tocSyncGuard.reset();
 
             currentPath.value = targetPath;
             currentSource.value = (cleanSource && cleanSource !== targetPath) ? cleanSource : '';
-            fileName.value = currentPath.value.split('/').pop() || '';
+            fileName.value = document ? '' : currentPath.value.split('/').pop() || '';
             highlightQuery.value = highlight || '';
             isRegexHighlight.value = Boolean(isRegex);
             let resolvedTargetLine = Math.max(1, parseInt(targetLineNum, 10) || 1);
             if (resolvedTargetLine <= 1 && !highlight) {
-                const savedLine = getReadingProgress(targetPath);
+                const savedLine = document ? null : getReadingProgress(targetPath);
                 if (savedLine && savedLine > 1) {
                     resolvedTargetLine = savedLine;
                     message.info(`已恢复上次阅读进度：第 ${savedLine} 行`);
@@ -2090,8 +2121,12 @@ const component = /*@__PURE__*/ _defineComponent({
 
                 selectedEncoding.value = 'auto';
                 // 1. 获取文件大纲与元数据 (微秒级 O(1) 内存流式)
-                const metaRes = await fileSystemApi.getMetadata(currentPath.value, effectiveSourcePath, selectedEncoding.value);
+                const metaRes = document
+                    ? await documentReaderApi.getMetadata(document, selectedEncoding.value, request.signal)
+                    : await fileSystemApi.getMetadata(currentPath.value, effectiveSourcePath, selectedEncoding.value);
+                if (request?.signal.aborted) return;
                 const meta = metaRes.data;
+                if (document) fileName.value = meta.name;
                 detectedEncodingLabel.value = meta?.detectedEncoding || '';
                 textHealthStatus.value = meta?.textHealthStatus || 'Clean';
                 encodingDiagnosticReason.value = meta?.diagnosticReason || '';
@@ -2122,18 +2157,20 @@ const component = /*@__PURE__*/ _defineComponent({
                 }
 
                 // 2. 决策阅读层级 (分级自适应双轨策略)
-                const tier = ReaderStrategyFactory.resolveTier(fileSizeBytes.value, totalLines.value);
+                const tier = meta?.requiresRange ? ReaderTier.STREAMING
+                    : ReaderStrategyFactory.resolveTier(fileSizeBytes.value, totalLines.value);
                 streamingTier.value = tier;
+                const viewerFile = document ? fileName.value : currentPath.value;
 
                 if (tier === ReaderTier.STREAMING) {
                     // 大文件：自动进入流式滑动窗口模式，Markdown 默认走局部窗口渲染模式
                     isStreamingWindow.value = true;
-                    const resolvedMode = ReaderStrategyFactory.resolveMode(currentPath.value, meta?.isBinary);
+                    const resolvedMode = ReaderStrategyFactory.resolveMode(viewerFile, meta?.isBinary);
                     viewerMode.value = (resolvedMode === ViewerMode.MARKDOWN && !marked) ? ViewerMode.CODE : resolvedMode;
                     await loadStreamingWindow(targetLine.value, true);
                 } else {
                     // 小文件：全量加载模式，保留即时 Markdown 富文本与完整行数组
-                    viewerMode.value = ReaderStrategyFactory.resolveMode(currentPath.value, meta?.isBinary);
+                    viewerMode.value = ReaderStrategyFactory.resolveMode(viewerFile, meta?.isBinary);
 
                     if (fileSizeBytes.value === 0 && totalLines.value === 0) {
                         fileLines.value = [];
@@ -2142,7 +2179,10 @@ const component = /*@__PURE__*/ _defineComponent({
                         stateMachine.setReady(0);
                     } else {
                         try {
-                            const textRes = await fileSystemApi.readText(currentPath.value, effectiveSourcePath);
+                            const textRes = document
+                                ? await documentReaderApi.readText(document, request.signal)
+                                : await fileSystemApi.readText(currentPath.value, effectiveSourcePath);
+                            if (request?.signal.aborted) return;
                             const content = textRes.data?.content || '';
                             rawContent.value = content;
 
@@ -2192,12 +2232,13 @@ const component = /*@__PURE__*/ _defineComponent({
                     loadSiblingFiles(parentDir);
                 }
             } catch (err) {
+                if (request?.signal.aborted || activeLoadKey !== requestKey) return;
                 console.error('加载文件失败:', err);
                 const msg = err.response?.data?.error || err.message || '加载文档内容失败';
                 errorMessage.value = msg;
                 stateMachine.setError(msg);
             } finally {
-                loading.value = false;
+                if (!request?.signal.aborted && activeLoadKey === requestKey) loading.value = false;
             }
         };
 
@@ -2212,17 +2253,25 @@ const component = /*@__PURE__*/ _defineComponent({
         const handleDownload = () => {
             if (!currentPath.value) return;
             const effectiveSourcePath = (currentSource.value && (currentSource.value.startsWith('/') || currentSource.value.includes(':/') || currentSource.value.includes(':\\'))) ? currentSource.value : '';
-            const url = fileSystemApi.getDownloadUrl(currentPath.value, effectiveSourcePath);
+            const url = currentDocument.value
+                ? documentReaderApi.getDownloadUrl(currentDocument.value)
+                : fileSystemApi.getDownloadUrl(currentPath.value, effectiveSourcePath);
             window.open(url, '_blank');
         };
 
         const parseIsRegex = (q) => q?.isRegex === '1' || q?.isRegex === 'true' || q?.isRegex === true;
+        const loadRouteFile = (query) => {
+            if (typeof query?.kbId === 'string' && typeof query?.documentId === 'string') {
+                const { kbId, documentId } = query;
+                return loadFile(`kb:/${encodeURIComponent(kbId)}/${encodeURIComponent(documentId)}`, '', 1, '', false, '', { kbId, documentId });
+            }
+            if (query?.path)
+                return loadFile(query.path, query.source || '', query.line || 1, query.highlight || '', parseIsRegex(query), query.heading || '');
+        };
 
         // 监听路由参数变化
         watch(() => route.query, (newQuery) => {
-            if (route.name === 'Reader' && newQuery?.path) {
-                loadFile(newQuery.path, newQuery.source || '', newQuery.line || 1, newQuery.highlight || '', parseIsRegex(newQuery), newQuery.heading || '');
-            }
+            if (route.name === 'Reader') loadRouteFile(newQuery);
         }, { immediate: true });
 
         // 键盘快捷键监听：ESC / Ctrl+F / Space / PageDown / PageUp / [ / ]
@@ -2287,9 +2336,7 @@ const component = /*@__PURE__*/ _defineComponent({
             window.addEventListener('keydown', handleKeyDown);
             window.addEventListener('resize', handleWindowResize);
             document.addEventListener('fullscreenchange', handleFullscreenChange);
-            if (route.query?.path) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query), route.query.heading || '');
-            } else {
+            if (!route.query?.path && !route.query?.documentId) {
                 sidebarTab.value = 'sources';
             }
             loadSourceTreeRoots();
@@ -2299,8 +2346,8 @@ const component = /*@__PURE__*/ _defineComponent({
             window.addEventListener('keydown', handleKeyDown);
             window.addEventListener('resize', handleWindowResize);
             document.addEventListener('fullscreenchange', handleFullscreenChange);
-            if (route.query?.path && route.query.path !== currentPath.value) {
-                loadFile(route.query.path, route.query.source || '', route.query.line || 1, route.query.highlight || '', parseIsRegex(route.query), route.query.heading || '');
+            if (route.query?.documentId || (route.query?.path && route.query.path !== currentPath.value)) {
+                loadRouteFile(route.query);
             } else {
                 nextTick(() => {
                     attachViewportSentinel();
@@ -2310,6 +2357,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         onUnmounted(() => {
+            documentLoad?.abort();
             if (pagedProgressTimer) {
                 clearTimeout(pagedProgressTimer);
                 pagedProgressTimer = null;
@@ -2321,6 +2369,15 @@ const component = /*@__PURE__*/ _defineComponent({
             stateMachine.abortPending();
             viewportSentinel.destroy();
             tocSyncGuard.reset();
+        });
+
+        onDeactivated(() => {
+            if (!currentDocument.value) return;
+            documentLoad?.abort();
+            stateMachine.abortPending();
+            cancelGlobalStreamingSearch();
+            viewportSentinel.disarm();
+            activeLoadKey = '';
         });
 
         const blockHoveredEntityAsStopword = async (entityName) => {

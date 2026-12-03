@@ -36,7 +36,7 @@ param(
 
     [switch]$Force,
 
-    [ValidateSet("", "cpu", "cuda", "intel", "rocm")]
+    [ValidateSet("", "cpu", "vulkan", "cuda", "intel", "rocm")]
     [string]$Hardware = "",
 
     [string]$EnvFile = "env/.envdev",
@@ -517,6 +517,7 @@ try {
                 "cuda"  { "$remoteWorkdir/support/deploy/docker/Dockerfile.cuda" }
                 "intel" { "$remoteWorkdir/support/deploy/docker/Dockerfile.intel" }
                 "rocm"  { "$remoteWorkdir/support/deploy/docker/Dockerfile.rocm" }
+                "vulkan" { "$remoteWorkdir/support/deploy/docker/Dockerfile.dev" }
                 default { "$remoteWorkdir/support/deploy/docker/Dockerfile.dev" }
             }
             Invoke-RemoteSsh "docker build -f $dockerfileToUse -t $devImage $remoteWorkdir"
@@ -538,6 +539,10 @@ try {
                 "--gpus all -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility"
             }
             "intel" {
+                "--device /dev/dri:/dev/dri --group-add video --group-add render"
+            }
+            "vulkan" {
+                # Lightweight universal image (Dockerfile.dev, no rocblas death-weight) + DRI passthrough for Vulkan GPU (AMD/Intel)
                 "--device /dev/dri:/dev/dri --group-add video --group-add render"
             }
             "rocm" {
@@ -716,6 +721,9 @@ docker run -d \
                 "--gpus all -e NVIDIA_VISIBLE_DEVICES=all -e NVIDIA_DRIVER_CAPABILITIES=compute,utility"
             }
             "intel" {
+                "--device /dev/dri:/dev/dri --group-add video --group-add render"
+            }
+            "vulkan" {
                 "--device /dev/dri:/dev/dri --group-add video --group-add render"
             }
             "rocm" {

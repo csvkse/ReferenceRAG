@@ -438,7 +438,7 @@ const component = /*@__PURE__*/ _defineComponent({
                                 tertiary: true,
                                 onClick: () => goToKnowledgeBases(row)
                             }, {
-                                default: () => '知识库'
+                                default: () => '去知识库管理'
                             }),
                             h(NDropdown, {
                                 trigger: 'click',

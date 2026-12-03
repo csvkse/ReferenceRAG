@@ -49,6 +49,7 @@ public sealed class JobRecoveryService : IHostedService
                 // 如果本进程内存协调器中没有该 Job 的 CTS，说明它是前一进程或宿主重启遗留的孤儿作业
                 if (!_coordinator.TryGetCts(job.Id, out _))
                 {
+                    var isSync = string.Equals(job.Operation, JobOperation.Sync, StringComparison.OrdinalIgnoreCase);
                     JobDefinition updated;
                     if (job.Status == JobStatus.Cancelling)
                     {
@@ -61,12 +62,11 @@ public sealed class JobRecoveryService : IHostedService
                     }
                     else
                     {
-                        var canAutoResume = string.Equals(job.Operation, "sync", StringComparison.OrdinalIgnoreCase);
                         updated = job with
                         {
                             Status = JobStatus.Failed,
-                            ErrorMessage = canAutoResume
-                                ? "服务进程重启中断，已自动重新入队断点续跑"
+                            ErrorMessage = isSync
+                                ? "服务进程重启或异常中断，原任务已终止"
                                 : "服务进程重启或异常中断，任务已终止（可重新触发）",
                             FinishedAt = DateTime.UtcNow
                         };
@@ -76,7 +76,7 @@ public sealed class JobRecoveryService : IHostedService
                     recoveredCount++;
 
                     if (job.Status != JobStatus.Cancelling &&
-                        string.Equals(job.Operation, "sync", StringComparison.OrdinalIgnoreCase) &&
+                        isSync &&
                         !string.IsNullOrWhiteSpace(job.KnowledgeBaseId))
                     {
                         var kbService = scope.ServiceProvider.GetService<IKnowledgeBaseService>();

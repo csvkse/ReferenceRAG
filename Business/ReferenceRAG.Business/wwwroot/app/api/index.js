@@ -309,13 +309,15 @@ export const pathsApi = {
 export const graphApi = {
     stats: (kbId) => api.get('/graph/stats', { params: { kbId } }),
     node: (nodeId, kbId) => api.get('/graph/node', { params: { nodeId, kbId } }),
-    neighbors: (nodeId, depth = 1, edgeTypes, kbId) => api.get('/graph/neighbors', { params: { nodeId, depth, edgeTypes, kbId } }),
-    search: (q, limit = 10, kbId) => api.get('/graph/search', { params: { q, limit, kbId } }),
+    neighbors: (nodeId, depth = 1, edgeTypes, kbId, signal) => api.get('/graph/neighbors', { params: { nodeId, depth, edgeTypes, kbId }, signal }),
     entitySummary: ({ nodeId, name, kbId, relatedLimit = 6, signal } = {}) =>
         api.get('/graph/entity-summary', { params: { nodeId, name, kbId, relatedLimit }, signal }),
     documentEntities: (path, kbId, limit = 80) => api.get('/graph/document-entities', { params: { path, kbId, limit } }),
     subgraph: (rootIds, depth = 1, kbId) => api.post('/graph/subgraph', { rootIds, depth }, { params: { kbId } }),
-    view: (params) => api.get('/graph/view', { params }),
+    view: (params, signal) => api.get('/graph/view', { params, signal }),
+    explorerEntities: (params, signal) => api.get('/graph/explorer/entities', { params, signal }),
+    explorerAppearances: (params, signal) => api.get('/graph/explorer/appearances', { params, signal }),
+    explorerRelations: (params, signal) => api.get('/graph/explorer/relations', { params, signal }),
     rebuild: (kbId, force = false, strategy = 'auto', tier = 'auto') => api.post('/graph/rebuild', null, { params: { kbId, force, strategy, tier } }),
     benchmark: (payload) => api.post('/graph/benchmark', payload),
     rebuildStatus: () => api.get('/graph/rebuild/status'),
@@ -333,15 +335,11 @@ export const nerCurationApi = {
     upsertRulesBatch: (rules) => api.post('/ner-curation/rules/batch', { rules }),
     deleteRulesBatch: (ruleIds) => api.post('/ner-curation/rules/delete-batch', { ruleIds }),
     moveRulesGroup: (ruleIds, targetGroupId) => api.post('/ner-curation/rules/move-group', { ruleIds, targetGroupId }),
-    getBindings: (groupId) => api.get('/ner-curation/bindings', { params: groupId ? { groupId } : {} }),
     replaceBindings: (groupId, bindings) => api.put(`/ner-curation/groups/${encodeURIComponent(groupId)}/bindings`, { bindings }),
     getProviders: () => api.get('/ner-curation/providers'),
     upsertChannelProvider: (payload) => api.post('/ner-curation/providers', payload),
     deleteChannelProvider: (id) => api.delete(`/ner-curation/providers/${encodeURIComponent(id)}`),
     warmupProvider: (providerId) => api.post(`/ner-curation/providers/${encodeURIComponent(providerId)}/warmup`),
-    getProviderConfig: () => api.get('/ner-curation/providers/config'),
-    updateProviderConfig: (payload) => api.post('/ner-curation/providers/config', payload),
-    downloadOnnxNerModel: (payload) => api.post('/ner-curation/providers/onnx/download', payload || {}),
     compilePreview: (payload) => api.post('/ner-curation/compile-preview', payload),
     applyInPlace: (kbId) => api.post(`/ner-curation/apply/${encodeURIComponent(kbId)}`),
     playground: (payload) => api.post('/ner-curation/playground', payload),
@@ -384,6 +382,21 @@ export const fileSystemApi = {
     getDownloadUrl: (path, sourcePath = '') => `${API_URL}/FileSystem/download?path=${encodeURIComponent(path)}&sourcePath=${encodeURIComponent(sourcePath || '')}`,
     getDownloadZipUrl: (path, sourcePath = '') => `${API_URL}/FileSystem/download-zip?path=${encodeURIComponent(path)}&sourcePath=${encodeURIComponent(sourcePath || '')}`
 };
+export const documentReaderApi = {
+    getMetadata: (document, encoding, signal) => api.get('/FileSystem/document/metadata', {
+        params: { ...document, encoding: encoding === 'auto' ? undefined : encoding }, signal
+    }),
+    readText: (document, signal) => api.get('/FileSystem/document/read-text', { params: document, signal }),
+    readRange: (document, startLine, endLine, encoding, config = {}) =>
+        api.get('/FileSystem/document/read-range', {
+            params: { ...document, startLine, endLine, encoding: encoding === 'auto' ? undefined : encoding }, ...config
+        }),
+    searchLines: (document, { pattern, isRegex, caseSensitive, maxMatches }, config) =>
+        api.post('/FileSystem/document/search-lines', { pattern, isRegex, caseSensitive, maxMatches },
+            { ...config, params: document }),
+    getDownloadUrl: (document) => `${API_URL}/FileSystem/document/download?${new URLSearchParams(document)}`
+};
+
 // Logs
 export const logsApi = {
     getFiles: () => api.get('/Logs/Files'),
@@ -451,7 +464,7 @@ export const knowledgeBasesApi = {
     backfillLexicalIndex: (id, data = {}) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/lexical-index/backfill`, null, { params: data }),
     repairLexicalIndex: (id) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/lexical-index/repair`),
     // Documents & Chunks CRUD
-    getDocuments: (id, params) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents`, { params }),
+    getDocuments: (id, params, signal) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents`, { params, signal }),
     getDocument: (id, docId) => api.get(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`),
     createDocument: (id, data) => api.post(`/knowledge-bases/${encodeURIComponent(id)}/documents`, data),
     deleteDocument: (id, docId) => api.delete(`/knowledge-bases/${encodeURIComponent(id)}/documents/${encodeURIComponent(docId)}`),

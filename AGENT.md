@@ -278,20 +278,65 @@ git branch -d feature-xxx
 
 ## 8. 前端热更新快速部署规范 (-FrontendOnly)
 
-由于本项目前端采用 **原生 ESM 无打包架构**（直接托管 `Business/ReferenceRAG.Business/wwwroot/`），开发容器已内置 **3~5 秒前端热补丁通道**（无需重新编译 .NET 或重启 Docker 容器）：
+### 8.1 为什么可以「热更」而不重建镜像
+
+前端是**原生 ESM 无打包架构**，ASP.NET 直接静态托管 `Business/ReferenceRAG.Business/wwwroot/`，浏览器每次按 importmap 拉取源文件。故改动前端**无需编译 .NET、无需重建镜像**，覆盖运行容器的 `/app/wwwroot` 后 `Ctrl+F5` 即生效。
+
+两者的持久性差异**决定了热更能否作为常规发布**：
+
+| 环境 | 容器 | 端口 | `wwwroot` 来源 | 热更持久性 |
+| --- | --- | --- | --- | --- |
+| **Dev** | `referencerag-dev` | 5124 | **宿主机卷挂载**（`…/workspace/Business/…/wwwroot → /app/wwwroot`） | **持久**（落盘到宿主，重启/重建容器仍在） |
+| **Prod** | `reference-rag` | 5123 | **烘焙进镜像**（无卷挂载） | **临时**（写入容器可写层，`docker rm`/重建镜像即丢失） |
+
+> 结论：**Dev 热更是日常迭代主通道**；**Prod 热更仅作应急/精确补丁**，持久发布仍须走重建镜像或 CI 发版（见 §6）。
+
+### 8.2 Dev 热更新（默认，日常推荐）
 
 ```powershell
-# 仅修改了 Business/ReferenceRAG.Business/wwwroot/ 下的前端文件时使用：
+# 仅改动 wwwroot/ 前端时（未指定 -Mode 时默认 Dev → referencerag-dev:5124）
 pwsh scripts/deploy-linux.ps1 -FrontendOnly
 
-# 若工作区同时存在未提交的后端 .cs 改动，但本次只想热更新前端验证时：
+# 工作区同时有未提交的后端 .cs 改动、但本次只想热更前端验证时：
 pwsh scripts/deploy-linux.ps1 -FrontendOnly -Force
 
-# Windows 未安装 pwsh 时可使用系统自带 powershell：
-powershell -ExecutionPolicy Bypass -File scripts/deploy-linux.ps1 -Mode Dev -FrontendOnly -Force
+# 无 pwsh 时用系统自带 powershell：
+powershell -ExecutionPolicy Bypass -File scripts/deploy-linux.ps1 -FrontendOnly -Force
 ```
 
-- **工作机制**：直接打包 `wwwroot/` 并通过 SSH 流式解压覆盖至宿主机工作区及运行中容器的 `/app/wwwroot` 目录；完成后在浏览器按 `Ctrl+F5` 强刷即可立即生效。
-- **防呆门禁**：默认当检测到未提交的后端 `.cs`/`.csproj`/`.sln` 改动时会自动拦截，防止误用纯前端同步遗漏后端变更（确需跳过时显式传 `-Force`）。
+机制：打包 `wwwroot/` → SSH 流式解压到宿主工作区（卷挂载即时生效），并额外 `docker exec tar` 覆盖容器 `/app/wwwroot`。
+
+### 8.3 生产热更新（应急 / 精确补丁）
+
+`-FrontendOnly` 在不显式指定 `-Mode` 时**默认按 Dev 处理**，会打到 `referencerag-dev`。**要更新生产必须显式加 `-Mode Official`**：
+
+```powershell
+# 将前端热补丁打到生产容器 reference-rag:5123（只覆盖文件、不重建/不重启容器）
+pwsh scripts/deploy-linux.ps1 -Mode Official -FrontendOnly
+```
+
+- 该分支只做「文件覆盖 + 提前 return」，**不会重建或重启生产容器**，风险最小。
+- ⚠️ **临时性**：生产无 `wwwroot` 卷挂载，文件写入容器可写层；一旦 `docker rm` / 重建镜像即丢失。后续重建镜像（CI 或扩容后）时，须确保补丁改动**已合并进 HEAD**，否则会「回退」到镜像内旧前端。
+- ⚠️ **整包推送**：脚本打包的是**整个 `wwwroot/`**（含 `node_modules/`、`tests/` 等开发产物）。生产通常不需要这些；如要求最小推送面，可先做「镜像 ↔ 工作树」MD5 清单核对，仅覆盖确有差异的文件（见 8.4 核验）。
+
+### 8.4 防错门禁与产物核验
+
+- **G-REL-1 门禁**：检测到未提交的后端 `.cs`/`.csproj`/`.sln`（`wwwroot/` 之外的）改动时自动拦截，防止「只热更前端却遗漏后端变更」；确需跳过时显式传 `-Force`。
+- **先提交再热更**：热更前应先 `git commit`（经 pre-commit 安全门禁），避免被部署内容游离于版本库之外、日后无法重建复现。
+- **产物核验（推荐每次热更后必做）**：比对容器内文件与工作树 MD5 一致，杜绝「看似成功实则半途/旧文件」：
+
+```bash
+# 工作树侧
+md5sum Business/ReferenceRAG.Business/wwwroot/app/views/Reader.js
+# 容器侧（容器名随环境：referencerag-dev 或 reference-rag）
+docker exec <容器名> md5sum /app/wwwroot/app/views/Reader.js
+```
+
+- **生效确认**：浏览器 `Ctrl+F5` 强刷，在 DevTools Network 面板确认目标文件返回 200 且为新内容（非 304 旧缓存）。
+
+### 8.5 回退
+
+- **Dev**：恢复 `wwwroot/` 源文件后重跑 `-FrontendOnly`（卷挂载即时生效，无镜像负担）。
+- **Prod（临时补丁）**：热更前先用 `docker cp` 备份容器内原文件（如 `/app/wwwroot/.bak_xxx/`）；回退时 `docker cp` 拷回，或直接重建镜像（补丁未入镜像则自动回到镜像版本）。
 
 

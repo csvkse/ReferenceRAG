@@ -23,7 +23,7 @@ namespace ReferenceRAG.Service.Controllers;
 [ApiController]
 [Route("api/graph")]
 [RequireScope("search:graph")]
-public class GraphController : ControllerBase
+public partial class GraphController : ControllerBase
 {
     private readonly IGraphStore _graphStore;
     private readonly IVectorStore? _vectorStore;

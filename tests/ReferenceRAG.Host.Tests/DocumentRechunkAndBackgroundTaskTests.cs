@@ -268,6 +268,8 @@ public sealed class DocumentRechunkAndBackgroundTaskTests : IDisposable
         );
         catalogMock.Setup(c => c.ListJobsAsync(null, It.IsAny<CancellationToken>()))
             .ReturnsAsync(new List<JobDefinition> { kbJob });
+        catalogMock.Setup(c => c.ListKnowledgeBasesAsync(It.IsAny<CancellationToken>()))
+            .ReturnsAsync(Array.Empty<KnowledgeBaseDefinition>());
 
         var controller = new IndexJobsController(
             indexService,
@@ -287,6 +289,7 @@ public sealed class DocumentRechunkAndBackgroundTaskTests : IDisposable
         Assert.Equal(50, aggregatedKbJob.TotalFiles);
         Assert.Equal(50, aggregatedKbJob.ProgressPercent);
         Assert.Equal("Running", aggregatedKbJob.Status);
+        Assert.Equal(kbJob.KnowledgeBaseId, Assert.Single(aggregatedKbJob.Sources));
 
         await indexService.StopIndexAsync(legacyJob.Id);
     }

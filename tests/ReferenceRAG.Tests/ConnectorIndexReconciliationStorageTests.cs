@@ -70,7 +70,8 @@ public sealed class ConnectorIndexReconciliationStorageTests : IDisposable
         Assert.Equal(before.ReadRevision, result.ReadRevision);
         Assert.Equal(before.ReadRevision, after.ReadRevision);
         Assert.Equal(before.Documents.ToArray(), after.Documents.ToArray());
-        Assert.Equal(4, await CountIndexRowsAsync(first.DocumentId));
+        // chunks + chunk_vectors + fts_chunks_lexical 各 1 行；fts_chunks 已停止双写（0 行）。
+        Assert.Equal(3, await CountIndexRowsAsync(first.DocumentId));
         Assert.NotNull(await store.GraphStore.GetNodeAsync(first.SourceKey));
     }
 
@@ -104,7 +105,7 @@ public sealed class ConnectorIndexReconciliationStorageTests : IDisposable
         Assert.Equal(result.ReadRevision, after.ReadRevision);
         foreach (var candidate in candidates)
             Assert.Equal(0, await CountIndexRowsAsync(candidate.DocumentId));
-        Assert.Equal(4, await CountIndexRowsAsync(other.DocumentId));
+        Assert.Equal(3, await CountIndexRowsAsync(other.DocumentId));
         Assert.NotNull(await store.GraphStore.GetNodeAsync(sharedKey));
         Assert.NotNull(await store.GraphStore.GetNodeAsync(sharedKey + "#Heading"));
         Assert.Null(await store.GraphStore.GetNodeAsync(loneKey));
@@ -233,11 +234,13 @@ public sealed class ConnectorIndexReconciliationStorageTests : IDisposable
         }.ToString());
         await connection.OpenAsync();
         using var command = connection.CreateCommand();
+        // fts_chunks 已停止双写（恒为 0 行），仍计入以保证它一旦被重新写入就会暴露。
         command.CommandText = """
             SELECT (SELECT COUNT(*) FROM chunks WHERE document_id = @id)
                 + (SELECT COUNT(*) FROM chunk_vectors WHERE document_id = @id)
                 + (SELECT COUNT(*) FROM fts_chunks WHERE document_id = @id)
-                + (SELECT COUNT(*) FROM fts_chunks_lexical WHERE document_id = @id);
+                + (SELECT COUNT(*) FROM fts_chunks_lexical
+                   WHERE rowid IN (SELECT rowid FROM chunks WHERE document_id = @id));
             """;
         command.Parameters.AddWithValue("@id", documentId);
         return (long)(await command.ExecuteScalarAsync())!;
