@@ -1,7 +1,7 @@
 # ReferenceRAG 多硬件加速目标分包解耦与 CI 自动发布架构设计
 
 - **文档状态**：已归档（核心技术架构设计与实现）
-- **更新时间**：2026-10-20
+- **更新时间**：2026-12-04
 - **归档位置**：`docs/multi-target-gpu-package-decoupling-and-ci-release-architecture.md`
 - **关联工程**：`Infrastructure/ReferenceRAG.Infrastructure/ReferenceRAG.Infrastructure.csproj`
 - **关联代码**：`Infrastructure/ReferenceRAG.Infrastructure/Features/HardwareAcceleration/OnnxExecutionProviderHelper.cs`、`LlamaNativeInitializer.cs`、`PortableCudaManager.cs`
@@ -38,19 +38,17 @@
 ```mermaid
 flowchart TD
     subgraph S1["1. 构建调度层 (CLI / Bat / CI)"]
-        CLI["build-desktop.bat -b cuda / universal"]
+        CLI["build-desktop.bat -b universal / cuda / cpu"]
         CI[".github/workflows/desktop-release.yml (Matrix)"]
-        Docker["Dockerfile.cuda / rocm / intel / cpu"]
+        Docker["Dockerfile / .cuda / .rocm / .intel"]
     end
 
     subgraph S2["2. MSBuild 工程解耦层 (csproj)"]
         Prop["-p:GpuBackend=$(GpuBackend)"]
         Csproj["ReferenceRAG.Infrastructure.csproj"]
         Props["Directory.Packages.props (集中版本锁定)"]
-        CondUniversal["Condition: universal / directml"]
+        CondUniversal["universal / directml，Linux 另含 rocm / openvino"]
         CondCuda["Condition: cuda / nvidia"]
-        CondAmd["Condition: amd / rocm"]
-        CondIntel["Condition: intel / openvino"]
         CondCpu["Condition: cpu"]
     end
 
@@ -70,10 +68,8 @@ flowchart TD
     S1 -->|传递参数| Prop
     Prop --> Csproj
     Props --> Csproj
-    Csproj --> CondUniversal -->|"注入 DirectML + Vulkan"| S3
+    Csproj --> CondUniversal -->|"Windows DirectML、Linux CPU ONNX，加平台 Vulkan"| S3
     Csproj --> CondCuda -->|"注入 ORT.Gpu + Cuda12"| S3
-    Csproj --> CondAmd -->|"注入 DirectML + Vulkan"| S3
-    Csproj --> CondIntel -->|"注入 DirectML + Vulkan"| S3
     Csproj --> CondCpu -->|"注入 ORT.Cpu + Cpu"| S3
 
     S3 --> ReflectCUDA & ReflectDML & ReflectVINO
@@ -94,15 +90,13 @@ flowchart TD
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <RootNamespace>ReferenceRAG.Core</RootNamespace>
-    <!-- 默认兜底为通用版 (全显卡兼备) -->
-    <GpuBackend Condition="'$(GpuBackend)' == ''">universal</GpuBackend>
     <!-- 跨平台操作系统目标判定 -->
     <IsTargetLinux Condition="'$(OS)' != 'Windows_NT' or $([MSBuild]::IsOSPlatform('Linux')) or $([MSBuild]::ValueOrDefault('$(RuntimeIdentifier)', '').StartsWith('linux'))">true</IsTargetLinux>
     <IsTargetWindows Condition="'$(IsTargetLinux)' != 'true'">true</IsTargetWindows>
   </PropertyGroup>
 
   <!-- 1. 通用版 (Windows: DirectML+Vulkan; Linux: CPU+Vulkan): 支持 AMD / Intel / NVIDIA / 核显 -->
-  <ItemGroup Condition="'$(GpuBackend)' == 'universal' or '$(GpuBackend)' == 'directml'">
+  <ItemGroup Condition="'$(GpuBackend)' == '' or '$(GpuBackend)' == 'universal' or '$(GpuBackend)' == 'directml' or ('$(IsTargetLinux)' == 'true' and ('$(GpuBackend)' == 'rocm' or '$(GpuBackend)' == 'openvino'))">
     <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
     <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
@@ -118,25 +112,7 @@ flowchart TD
     <PackageReference Include="LLamaSharp.Backend.Cpu" />
   </ItemGroup>
 
-  <!-- 3. AMD 专属优化版 (Windows: DirectML+Vulkan; Linux: ROCm/Vulkan 原生) -->
-  <ItemGroup Condition="'$(GpuBackend)' == 'amd' or '$(GpuBackend)' == 'rocm' or '$(GpuBackend)' == 'radeon'">
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Microsoft.ML.OnnxRuntime" />
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Linux" />
-    <PackageReference Include="LLamaSharp.Backend.Cpu" />
-  </ItemGroup>
-
-  <!-- 4. Intel 专属优化版 (Windows: DirectML+Vulkan; Linux: OpenVINO+Vulkan 原生) -->
-  <ItemGroup Condition="'$(GpuBackend)' == 'intel' or '$(GpuBackend)' == 'openvino' or '$(GpuBackend)' == 'arc'">
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Intel.ML.OnnxRuntime.OpenVino" />
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Linux" />
-    <PackageReference Include="LLamaSharp.Backend.Cpu" />
-  </ItemGroup>
-
-  <!-- 5. 纯 CPU 兼容版: 针对无独显轻量级环境 -->
+  <!-- 3. 纯 CPU 兼容版: 针对无独显轻量级环境 -->
   <ItemGroup Condition="'$(GpuBackend)' == 'cpu'">
     <PackageReference Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Include="LLamaSharp.Backend.Cpu" />
@@ -147,6 +123,7 @@ flowchart TD
 **实现效果**：
 - 当传入 `-p:GpuBackend=cuda` 时，在 Windows 下还原 `Cuda12.Windows`，在 Linux 下还原 `Cuda12.Linux` 与 Linux CUDA ONNX 原生包；
 - 当传入 `-p:GpuBackend=universal` 时，在 Windows 下拉取 DirectML + `Vulkan.Windows`，在 Linux 下拉取 `Vulkan.Linux` + CPU ONNX（无缝支持 Mesa 驱动直连）；
+- Linux 的 `rocm` 与 `openvino` 复用通用 NuGet 包集，Intel 镜像在运行时层提供 OpenVINO 原生库；
 - 跨操作系统构建相互隔离，从根源避免原生文件冲突与操作系统平台不兼容问题。
 
 ---
@@ -273,21 +250,21 @@ build-desktop.bat --cuda --bundle-cuda --batch
 
 ### 2. 云端 CI 自动化发布 (`.github/workflows/desktop-release.yml`)
 在推送 Tag（`v*`）时，GitHub Actions 触发并行构建：
-- **Matrix 矩阵**：4 个 Windows 构建机同时并发编译 `universal`、`cuda`、`amd`、`intel`；
+- **Matrix 矩阵**：三个 Windows 作业并行构建 `universal`、`cuda`、`cpu`；
 - **产物命名规范**：
-  - `ReferenceRAG-win-x64-universal.zip` + `ReferenceRAG-win-x64.zip`（作为默认无后缀的直下包）；
+  - `ReferenceRAG-win-x64.zip`（默认通用版，适用于 AMD 和 Intel）；
   - `ReferenceRAG-win-x64-cuda.zip`（内嵌绿色库）；
-  - `ReferenceRAG-win-x64-amd.zip`；
-  - `ReferenceRAG-win-x64-intel.zip`；
+  - `ReferenceRAG-win-x64-cuda-slim.zip`（CUDA 精简版）；
+  - `ReferenceRAG-win-x64-cpu.zip`；
 - **安全校验**：自动生成 `.sha256` 签名校验和并随包发布至 GitHub Releases；
 - **Release 页面导购指南**：自动在发布正文渲染硬件选型表格，终端用户根据自己显卡一目了然对号入座。
 
 ### 3. Docker 容器构建 (`support/deploy/docker/*`)
 Docker 构建流同步注入对应标记：
-- `Dockerfile` (CPU) $\rightarrow$ `/p:GpuBackend=cpu`
+- `Dockerfile`（通用 CPU/Vulkan）$\rightarrow$ `/p:GpuBackend=universal`
 - `Dockerfile.cuda` (NVIDIA) $\rightarrow$ `/p:GpuBackend=cuda`
-- `Dockerfile.rocm` (AMD) $\rightarrow$ `/p:GpuBackend=amd`
-- `Dockerfile.intel` (Intel) $\rightarrow$ `/p:GpuBackend=intel`
+- `Dockerfile.rocm` (AMD) $\rightarrow$ `/p:GpuBackend=rocm`
+- `Dockerfile.intel` (Intel) $\rightarrow$ `/p:GpuBackend=openvino`
 
 ---
 

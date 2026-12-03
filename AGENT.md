@@ -93,7 +93,9 @@ npm test
 
 - **解决方案**：`ReferenceRAG.slnx`（.NET 10.0）
 - **Host 层**：
-  - `Host/ReferenceRAG.WebHost`：ASP.NET Core Web API 宿主，提供 HTTP/REST API、MCP 工具、SignalR Hub、桌面 IPC 与静态文件托管。
+  - `Host/ReferenceRAG.ApiHost`：共享 ASP.NET Core 类库，包含 API、MCP 及 HTTP／IPC 适配。
+  - `Host/ReferenceRAG.WebHost`：Web 可执行宿主，提供 HTTP/REST API、MCP、SignalR 和静态文件，也是 Docker 的启动入口。
+  - `Host/ReferenceRAG.DesktopHost`：Windows 桌面可执行宿主，通过 InfiniFrame、`app://` 和进程内 IPC 提供桌面界面。
 - **业务层**：
   - `Business/ReferenceRAG.Business`：检索调度、索引管道、分块逻辑、图谱关联、聊天工作流，以及前端静态资源（`wwwroot/`）。
 - **基础设施层**：
@@ -153,6 +155,8 @@ npm test
   ```powershell
   pwsh scripts/release.ps1 -Version 1.0.52 -Message "Release v1.0.52: ..." -Push
   ```
+
+推送版本标签会触发桌面构建和 GHCR 镜像发布。Docker 作业成功推送后，会在任务摘要列出各变体的 `镜像仓库@sha256:…`。生产容器切换由 `scripts/deploy-linux.ps1 -Mode Official` 单独执行，开始前核对生产目标、镜像引用、硬件档位和数据挂载。
 
 ### 3) 本地桌面端打包规范与自动标签同步
 ```powershell
@@ -289,7 +293,7 @@ git branch -d feature-xxx
 | **Dev** | `referencerag-dev` | 5124 | **宿主机卷挂载**（`…/workspace/Business/…/wwwroot → /app/wwwroot`） | **持久**（落盘到宿主，重启/重建容器仍在） |
 | **Prod** | `reference-rag` | 5123 | **烘焙进镜像**（无卷挂载） | **临时**（写入容器可写层，`docker rm`/重建镜像即丢失） |
 
-> 结论：**Dev 热更是日常迭代主通道**；**Prod 热更仅作应急/精确补丁**，持久发布仍须走重建镜像或 CI 发版（见 §6）。
+Dev 热更用于日常迭代。Official 热更仅用于应急，永久交付通过 CI 构建镜像后执行 Official 切换。
 
 ### 8.2 Dev 热更新（默认，日常推荐）
 
@@ -299,12 +303,11 @@ pwsh scripts/deploy-linux.ps1 -FrontendOnly
 
 # 工作区同时有未提交的后端 .cs 改动、但本次只想热更前端验证时：
 pwsh scripts/deploy-linux.ps1 -FrontendOnly -Force
-
-# 无 pwsh 时用系统自带 powershell：
-powershell -ExecutionPolicy Bypass -File scripts/deploy-linux.ps1 -FrontendOnly -Force
 ```
 
-机制：打包 `wwwroot/` → SSH 流式解压到宿主工作区（卷挂载即时生效），并额外 `docker exec tar` 覆盖容器 `/app/wwwroot`。
+脚本从 Git 索引列出运行时资源，读取工作树中的当前版本并排除测试、开发依赖及隐藏文件。新增资源需先进入 Git 索引。远端先确认运行中的 Dev 容器绑定了预期目录，再通过此目录更新。首次热更建立文件清单，后续热更只删除旧清单中已消失的文件。写入或 HTTP 校验失败时尝试恢复本次改动的文件。
+
+Dev 完整部署默认执行健康检查，检查失败时返回非零退出码。`-NoHealthCheck` 只供明确需要跳过 Dev 健康检查的调试流程使用。
 
 ### 8.3 生产热更新（应急 / 精确补丁）
 
@@ -315,28 +318,26 @@ powershell -ExecutionPolicy Bypass -File scripts/deploy-linux.ps1 -FrontendOnly 
 pwsh scripts/deploy-linux.ps1 -Mode Official -FrontendOnly
 ```
 
-- 该分支只做「文件覆盖 + 提前 return」，**不会重建或重启生产容器**，风险最小。
-- ⚠️ **临时性**：生产无 `wwwroot` 卷挂载，文件写入容器可写层；一旦 `docker rm` / 重建镜像即丢失。后续重建镜像（CI 或扩容后）时，须确保补丁改动**已合并进 HEAD**，否则会「回退」到镜像内旧前端。
-- ⚠️ **整包推送**：脚本打包的是**整个 `wwwroot/`**（含 `node_modules/`、`tests/` 等开发产物）。生产通常不需要这些；如要求最小推送面，可先做「镜像 ↔ 工作树」MD5 清单核对，仅覆盖确有差异的文件（见 8.4 核验）。
+- 应急补丁覆盖运行中容器里的资源。先备份受影响的文件，并把补丁纳入下一次镜像发布。
+- 脚本要求目标容器正在运行。写入或 HTTP 验证失败时返回非零退出码。补丁失败时根据更新前备份恢复文件。
 
 ### 8.4 防错门禁与产物核验
 
-- **G-REL-1 门禁**：检测到未提交的后端 `.cs`/`.csproj`/`.sln`（`wwwroot/` 之外的）改动时自动拦截，防止「只热更前端却遗漏后端变更」；确需跳过时显式传 `-Force`。
+- **G-REL-1 门禁**：检测到未提交的后端源码、项目文件、解决方案或 MSBuild 配置变更时拦截前端热更。确认只需覆盖前端时可显式传 `-Force`。
 - **先提交再热更**：热更前应先 `git commit`（经 pre-commit 安全门禁），避免被部署内容游离于版本库之外、日后无法重建复现。
-- **产物核验（推荐每次热更后必做）**：比对容器内文件与工作树 MD5 一致，杜绝「看似成功实则半途/旧文件」：
-
-```bash
-# 工作树侧
-md5sum Business/ReferenceRAG.Business/wwwroot/app/views/Reader.js
-# 容器侧（容器名随环境：referencerag-dev 或 reference-rag）
-docker exec <容器名> md5sum /app/wwwroot/app/views/Reader.js
-```
-
-- **生效确认**：浏览器 `Ctrl+F5` 强刷，在 DevTools Network 面板确认目标文件返回 200 且为新内容（非 304 旧缓存）。
+- **产物核验**：脚本通过目标 HTTP 端口读取 `index.html` 和 `app.js`，验证响应内容与本次上传一致。涉及其他文件时，可在 DevTools Network 面板进一步核对该文件。
 
 ### 8.5 回退
 
 - **Dev**：恢复 `wwwroot/` 源文件后重跑 `-FrontendOnly`（卷挂载即时生效，无镜像负担）。
 - **Prod（临时补丁）**：热更前先用 `docker cp` 备份容器内原文件（如 `/app/wwwroot/.bak_xxx/`）；回退时 `docker cp` 拷回，或直接重建镜像（补丁未入镜像则自动回到镜像版本）。
+
+### 8.6 Official 常规部署确认
+
+- `-Mode Official` 默认读取 `env/.envprod`，也可通过 `-EnvFile` 指定现有生产配置。填入目标 `DEPLOY_HOST` 和 CI 摘要中的镜像 digest。命令的 `-Image` 可覆盖 digest，应急本地构建可通过 `-Image sha256:<本地镜像ID>` 指定已在目标主机存在的镜像。
+- 切换前核对镜像的 `io.referencerag.hardware` 标签。`cpu` 和 `vulkan` 使用通用 `cpu` 镜像，其余硬件档须与镜像标签一致。需要先构建带标签的镜像，旧镜像可以通过原容器回退。
+- 候选容器通过健康检查后才清理已停止的旧容器。切换失败时，脚本恢复旧容器原名和原运行状态。原先运行的容器须重新通过健康检查，部署命令仍返回非零以标记本次发布失败。切换会短暂停机。容器回退保留原挂载和启动配置，持久卷内容需要单独备份。
+- Linux 目标需提供 Docker、`flock`、`timeout` 和 `curl`。同一 `DEPLOY_REMOTE_DIR` 下，同一容器的热更与容器切换使用同一把锁。应急恢复前查看脚本报告及旧容器状态。
+- 本地可运行 `pwsh -NoProfile -File scripts/test-deploy-linux.ps1` 和 `python scripts/test-deployment-remote.py`。Windows 运行后一项时，可把 `REFERENCERAG_TEST_SH` 指向 Git for Windows 的 `bin/sh.exe`。两套测试均使用隔离夹具。
 
 

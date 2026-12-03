@@ -4,7 +4,7 @@
 # Instructions:
 # 1. Copy this template file to env/.envprod (which is git-ignored):
 #    Copy-Item env/.envprod.template env/.envprod
-# 2. Fill in your production server address, SSH credentials, and storage mounts.
+# 2. Fill in your production server address, SSH credentials, storage mounts and image digest.
 # 3. Run: .\scripts\deploy-linux.ps1 -Mode Official
 # ==============================================================================
 
@@ -20,7 +20,8 @@ DEPLOY_SSH_KEY="<PASTE_YOUR_OPENSSH_OR_RSA_PRIVATE_KEY_HERE>"
 # 2. Service & Container Configuration
 # ------------------------------------------------------------------------------
 DEPLOY_CONTAINER_NAME="reference-rag"
-DOCKER_IMAGE="ghcr.io/csvkse/referencerag:latest"
+# Copy the immutable reference from the matching variant's Docker Build & Publish summary.
+DOCKER_IMAGE="ghcr.io/csvkse/referencerag@sha256:REPLACE_WITH_IMAGE_DIGEST"
 WEB_PORT="5123"
 DEV_WEB_PORT="5124"
 DEPLOY_REMOTE_DIR="/mnt/disk1/domains/Docker/dc/referencerag/workspace"

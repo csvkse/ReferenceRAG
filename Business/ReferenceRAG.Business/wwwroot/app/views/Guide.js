@@ -351,8 +351,7 @@ component.template = `
                 <tbody>
                   <tr>
                     <td>
-                      <n-text strong>ReferenceRAG-win-x64.zip</n-text><br/>
-                      <n-text depth="3">(别名: ...-universal.zip)</n-text>
+                      <n-text strong>ReferenceRAG-win-x64.zip</n-text>
                     </td>
                     <td>
                       <strong>全显卡通用</strong><br/>
@@ -363,13 +362,13 @@ component.template = `
                     <td><n-tag type="success" size="small">🌟 强烈推荐</n-tag> 开箱即用，零安装门槛，日常使用首选</td>
                   </tr>
                   <tr>
-                    <td><n-text strong>ReferenceRAG-win-x64-cuda.zip</n-text></td>
+                    <td><n-text strong>ReferenceRAG-win-x64-cuda.zip</n-text><br/><n-text depth="3">启用 CUDA 内嵌时发布</n-text></td>
                     <td>
                       <strong>NVIDIA 独立显卡</strong><br/>
                       GeForce RTX 20/30/40/50 系列、GTX 16 系列等
                     </td>
-                    <td><n-tag type="warning" size="small">CUDA 12 + TensorRT</n-tag></td>
-                    <td><strong>免装 3GB+ Toolkit！</strong> 已内嵌微型绿色核心库 (~700MB)</td>
+                    <td><n-tag type="warning" size="small">CUDA 12</n-tag></td>
+                    <td>内嵌 cuBLAS 与 CUDA Runtime DLL</td>
                     <td><n-tag type="warning" size="small">🚀 极致算力（满血开箱）</n-tag> 纯净 Windows 解压即享极致 GPU 加速</td>
                   </tr>
                   <tr>
@@ -378,38 +377,18 @@ component.template = `
                       <strong>NVIDIA 独显极客环境</strong><br/>
                       本机已安装 CUDA 12 / PyTorch / Ollama
                     </td>
-                    <td><n-tag type="warning" size="small">CUDA 12 + TensorRT</n-tag></td>
-                    <td><strong>无内嵌依赖 (~70MB 极小体积)</strong>，自动借用本机已有 CUDA 12 环境</td>
-                    <td><n-tag type="info" size="small">⚡ 极客轻量下载</n-tag> 适合开发者和已有深度学习环境用户秒速下载</td>
-                  </tr>
-                  <tr>
-                    <td><n-text strong>ReferenceRAG-win-x64-amd.zip</n-text></td>
-                    <td>
-                      <strong>AMD Radeon 显卡</strong><br/>
-                      RX 6000/7000/8000 独显及 Ryzen/APU 锐龙核显
-                    </td>
-                    <td><n-tag type="error" size="small">DirectML + Vulkan</n-tag></td>
-                    <td><strong>完全免装 ROCm！</strong> 官方 Adrenalin 显卡驱动原生承接</td>
-                    <td><n-tag type="error" size="small">🔴 AMD 优化</n-tag> 专为 A 卡优化的预置加速路径</td>
-                  </tr>
-                  <tr>
-                    <td><n-text strong>ReferenceRAG-win-x64-intel.zip</n-text></td>
-                    <td>
-                      <strong>Intel 显卡与酷睿处理器</strong><br/>
-                      Arc 独显、酷睿 Ultra 核显及 Iris Xe
-                    </td>
-                    <td><n-tag type="info" size="small">DirectML + Vulkan</n-tag></td>
-                    <td><strong>完全免装 oneAPI！</strong> 官方 Intel 显卡驱动原生承接</td>
-                    <td><n-tag type="info" size="small">🔵 Intel 优化</n-tag> 专为 Intel GPU 优化的预置加速路径</td>
+                    <td><n-tag type="warning" size="small">CUDA 12</n-tag></td>
+                    <td>使用本机已有的兼容 CUDA 12 库</td>
+                    <td>已配置 CUDA 运行环境</td>
                   </tr>
                   <tr>
                     <td><n-text strong>ReferenceRAG-win-x64-cpu.zip</n-text></td>
                     <td>
-                      <strong>纯 CPU / 老旧电脑 / 虚拟机</strong><br/>
+                      <strong>CPU / 老旧电脑 / 虚拟机</strong><br/>
                       任何支持 x64 的 Windows 设备
                     </td>
-                    <td><n-tag size="small">纯 CPU (AVX2/AVX-512)</n-tag></td>
-                    <td><strong>零额外依赖！</strong> 纯软件多核高并发计算</td>
+                    <td><n-tag size="small">ONNX 嵌入与重排、GGUF 使用 CPU</n-tag></td>
+                    <td>ONNX GenAI 聊天仍包含共享的 DirectML 组件</td>
                     <td><n-tag size="small">🛡️ 纯净兼容</n-tag> 无独显机器、云虚拟机或低功耗运行</td>
                   </tr>
                 </tbody>

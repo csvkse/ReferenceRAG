@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       variant:
-        description: '构建硬件加速分包变体 (all / universal / cuda / amd / intel / cpu)'
+        description: '构建硬件加速分包变体 (all / universal / cuda / cpu)'
         required: true
         default: 'all'
         type: choice
@@ -19,8 +19,6 @@ on:
           - all
           - universal
           - cuda
-          - amd
-          - intel
           - cpu
       bundle_cuda:
         description: '是否为 NVIDIA 专属版自动内嵌微型绿色 CUDA 12 核心库 (开箱即用免装 CUDA Toolkit)'
@@ -45,13 +43,13 @@ jobs:
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             if [ "${{ inputs.variant }}" = "all" ]; then
-              echo 'variants=["universal","cuda","amd","intel","cpu"]' >> "$GITHUB_OUTPUT"
+              echo 'variants=["universal","cuda","cpu"]' >> "$GITHUB_OUTPUT"
             else
               echo 'variants=["${{ inputs.variant }}"]' >> "$GITHUB_OUTPUT"
             fi
             echo "bundle_cuda=${{ inputs.bundle_cuda }}" >> "$GITHUB_OUTPUT"
           else
-            echo 'variants=["universal","cuda","amd","intel","cpu"]' >> "$GITHUB_OUTPUT"
+            echo 'variants=["universal","cuda","cpu"]' >> "$GITHUB_OUTPUT"
             echo "bundle_cuda=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -103,7 +101,7 @@ jobs:
           if (-not (Test-Path $packageDir)) { New-Item -ItemType Directory -Path $packageDir -Force | Out-Null }
 
           if ($variant -eq "cuda") {
-            # 1. 先构建无依赖精简版 (Slim: 不含 600MB+ 的 CUDA 核心 DLL，体积极小 ~70MB)
+            # 1. 先构建不内嵌 CUDA 便携库的精简版
             Write-Host "[CI] Step 1: Building unbundled slim variant for cuda..."
             cmd.exe /c "support\tools\scripts\build-desktop.bat -b cuda -c Release -r win-x64 --batch --no-bundle-cuda -o $outDir"
             if ($LASTEXITCODE -ne 0) {
@@ -138,16 +136,11 @@ jobs:
           $packageDir = "support\artifacts\packages"
           if (-not (Test-Path $packageDir)) { New-Item -ItemType Directory -Path $packageDir -Force | Out-Null }
 
-          $zipName = "ReferenceRAG-win-x64-$variant.zip"
-          $targetZip = Join-Path $packageDir $zipName
-          Write-Host "[CI] Creating zip archive: $targetZip"
-          Compress-Archive -Path "$sourceDir\*" -DestinationPath $targetZip -Force
-
-          # 通用版同时提供默认无后缀别名包 (ReferenceRAG-win-x64.zip) 方便普通用户直接下载
-          if ($variant -eq "universal") {
-            $defaultZip = Join-Path $packageDir "ReferenceRAG-win-x64.zip"
-            Copy-Item -Path $targetZip -Destination $defaultZip -Force
-            Write-Host "[CI] Created default convenient alias: $defaultZip"
+          if ($variant -ne "cuda" -or "${{ needs.prepare.outputs.bundle_cuda }}" -eq "true") {
+            $zipName = if ($variant -eq "universal") { "ReferenceRAG-win-x64.zip" } else { "ReferenceRAG-win-x64-$variant.zip" }
+            $targetZip = Join-Path $packageDir $zipName
+            Write-Host "[CI] Creating zip archive: $targetZip"
+            Compress-Archive -Path "$sourceDir\*" -DestinationPath $targetZip -Force
           }
 
           # 生成 SHA256 校验和文件
@@ -204,18 +197,16 @@ jobs:
 
             | 安装包名称 | 适用硬件与显卡型号 | 硬件加速引擎 | 依赖安装需求 | 推荐场景 |
             | :--- | :--- | :--- | :--- | :--- |
-            | **`ReferenceRAG-win-x64.zip`**<br>*(或 `...-universal.zip`)* | **全显卡通用**<br>(AMD / Intel / NVIDIA / 高通骁龙 / 核显) | DirectML + Vulkan | **完全免装额外依赖！**<br>有显卡驱动即可直接点火 | **🌟 强烈推荐**<br>开箱即用，零售后门槛，团队协作与日常分发首选 |
-            | **`ReferenceRAG-win-x64-cuda.zip`** | **NVIDIA GeForce 独显**<br>(RTX 20/30/40/50 系列、GTX 16 系列等) | CUDA 12 + TensorRT | **免装 3GB+ Toolkit！**<br>已内嵌微型绿色核心库 (~700MB) | **🚀 极致算力（开箱即用）**<br>纯净 Windows 系统直接满血加速 |
-            | **`ReferenceRAG-win-x64-cuda-slim.zip`** | **NVIDIA GeForce 独显**<br>(电脑已装 CUDA 12 / PyTorch / Ollama) | CUDA 12 + TensorRT | **无内嵌依赖包 (~70MB 极小体积)**<br>自动借用本机已有 CUDA 12 环境 | **⚡ 极客轻量下载**<br>已有深度学习环境用户秒速下载 |
-            | **`ReferenceRAG-win-x64-amd.zip`** | **AMD Radeon 显卡**<br>(RX 6000/7000/8000 独显及 Ryzen/APU 核显) | DirectML + Vulkan | **完全免装 ROCm！**<br>官方 Adrenalin 驱动原生承接 | **🔴 AMD 优化**<br>专为 A 卡优化的预置加速路径 |
-            | **`ReferenceRAG-win-x64-intel.zip`** | **Intel 显卡与酷睿处理器**<br>(Arc 独显、酷睿 Ultra 核显及 Iris Xe) | DirectML + Vulkan | **完全免装 oneAPI！**<br>官方 Intel 显卡驱动原生承接 | **🔵 Intel 优化**<br>专为 Intel GPU 优化的预置加速路径 |
-            | **`ReferenceRAG-win-x64-cpu.zip`** | **纯 CPU / 老旧电脑 / 虚拟机**<br>(任何支持 x64 的 Windows 设备) | 纯 CPU (AVX2 / AVX-512) | **零额外依赖！**<br>纯软件多核计算 | **🛡️ 纯净兼容**<br>无独显、云桌面虚拟机或老旧硬件低功耗运行 |
+            | **`ReferenceRAG-win-x64.zip`** | **全显卡通用**<br>(AMD / Intel / NVIDIA / 高通骁龙 / 核显) | DirectML + Vulkan | **完全免装额外依赖！**<br>有显卡驱动即可直接点火 | **🌟 强烈推荐**<br>开箱即用，零售后门槛，团队协作与日常分发首选 |
+            | **`ReferenceRAG-win-x64-cuda.zip`**（启用 CUDA 内嵌时生成） | **NVIDIA GeForce 独显** | CUDA 12 | 内嵌 cuBLAS 与 CUDA Runtime DLL | 希望随包携带 CUDA 运行库 |
+            | **`ReferenceRAG-win-x64-cuda-slim.zip`** | **NVIDIA GeForce 独显** | CUDA 12 | 使用本机已有的兼容 CUDA 12 库 | 已配置 CUDA 运行环境 |
+            | **`ReferenceRAG-win-x64-cpu.zip`** | **CPU / 老旧电脑 / 虚拟机** | ONNX 嵌入与重排、GGUF 使用 CPU | ONNX GenAI 聊天仍包含共享的 DirectML 组件 | 无独显或云桌面虚拟机 |
 
             ---
 
             ### 🚀 快速启动说明
 
-            1. 下载对应硬件版本的 `.zip` 压缩包（不知道选什么请直接下载 **`ReferenceRAG-win-x64.zip`**）；
+            1. 从本次发布的资产中下载对应硬件版本的 `.zip`，全量发布推荐优先选择 **`ReferenceRAG-win-x64.zip`**；
             2. 解压到任意无中文空格的本地目录；
             3. 双击运行 **`ReferenceRAG.DesktopHost.exe`** 即可启动；
             4. *(首次运行需系统具备 WebView2 Runtime，Windows 10/11 自带 Edge 浏览器默认已内置)*。

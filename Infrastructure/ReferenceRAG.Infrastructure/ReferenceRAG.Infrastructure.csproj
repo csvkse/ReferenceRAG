@@ -29,7 +29,8 @@
   </PropertyGroup>
 
   <!-- 1. 通用版 (默认): 支持 AMD / Intel / NVIDIA / 高通骁龙 / 核显 (Windows: DirectML+Vulkan; Linux: CPU+Vulkan) -->
-  <ItemGroup Condition="'$(GpuBackend)' == '' or '$(GpuBackend)' == 'universal' or '$(GpuBackend)' == 'directml'">
+  <!-- Linux 容器的 rocm 与 openvino 档共享通用托管依赖，原生运行库由 Dockerfile 提供。 -->
+  <ItemGroup Condition="'$(GpuBackend)' == '' or '$(GpuBackend)' == 'universal' or '$(GpuBackend)' == 'directml' or ('$(IsTargetLinux)' == 'true' and ('$(GpuBackend)' == 'rocm' or '$(GpuBackend)' == 'openvino'))">
     <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
     <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
@@ -45,25 +46,7 @@
     <PackageReference Include="LLamaSharp.Backend.Cpu" />
   </ItemGroup>
 
-  <!-- 3. AMD 专属优化版: Windows 采用 DirectML+Vulkan，Linux 采用 Vulkan 原生 -->
-  <ItemGroup Condition="'$(GpuBackend)' == 'amd' or '$(GpuBackend)' == 'rocm' or '$(GpuBackend)' == 'radeon'">
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Microsoft.ML.OnnxRuntime" />
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Linux" />
-    <PackageReference Include="LLamaSharp.Backend.Cpu" />
-  </ItemGroup>
-
-  <!-- 4. Intel 专属优化版: Windows 采用 DirectML+Vulkan，Linux 采用 CPU/OpenVINO+Vulkan 原生 -->
-  <ItemGroup Condition="'$(GpuBackend)' == 'intel' or '$(GpuBackend)' == 'openvino' or '$(GpuBackend)' == 'arc'">
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="Microsoft.ML.OnnxRuntime.DirectML" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="Microsoft.ML.OnnxRuntime" />
-    <PackageReference Condition="'$(IsTargetWindows)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Windows" />
-    <PackageReference Condition="'$(IsTargetLinux)' == 'true'" Include="LLamaSharp.Backend.Vulkan.Linux" />
-    <PackageReference Include="LLamaSharp.Backend.Cpu" />
-  </ItemGroup>
-
-  <!-- 5. 纯 CPU 兼容版: 针对无独显轻量级环境 (纯 CPU AVX2/AVX-512) -->
+  <!-- 3. 纯 CPU 兼容版: 针对无独显轻量级环境 (纯 CPU AVX2/AVX-512) -->
   <ItemGroup Condition="'$(GpuBackend)' == 'cpu'">
     <PackageReference Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Include="LLamaSharp.Backend.Cpu" />

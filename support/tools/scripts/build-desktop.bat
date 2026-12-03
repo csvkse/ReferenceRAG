@@ -79,38 +79,20 @@ if /i "%~1"=="--nvidia" (
     shift
     goto parse_args
 )
-if /i "%~1"=="--amd" (
-    set "GPU_BACKEND=amd"
-    shift
-    goto parse_args
-)
-if /i "%~1"=="--radeon" (
-    set "GPU_BACKEND=amd"
-    shift
-    goto parse_args
-)
-if /i "%~1"=="--intel" (
-    set "GPU_BACKEND=intel"
-    shift
-    goto parse_args
-)
-if /i "%~1"=="--arc" (
-    set "GPU_BACKEND=intel"
-    shift
-    goto parse_args
-)
 if /i "%~1"=="--cpu" (
     set "GPU_BACKEND=cpu"
     shift
     goto parse_args
 )
 if /i "%~1"=="-b" (
+    if "%~2"=="" goto invalid_backend
     set "GPU_BACKEND=%~2"
     shift
     shift
     goto parse_args
 )
 if /i "%~1"=="--backend" (
+    if "%~2"=="" goto invalid_backend
     set "GPU_BACKEND=%~2"
     shift
     shift
@@ -225,8 +207,8 @@ if /i "%~1"=="--sync-tags" (
     shift
     goto parse_args
 )
-shift
-goto parse_args
+echo [build-desktop] Unknown option: "%~1". Use --help.
+goto invalid_arguments
 
 :show_help
 echo.
@@ -240,11 +222,9 @@ echo.
 echo 硬件加速方案选型 [GPU Backend Variants]:
 echo   --universal, --directml    通用加速版 (DirectML + Vulkan，支持全品牌显卡) [默认推荐]
 echo   --cuda, --nvidia           NVIDIA 满血版 (CUDA 12 + TensorRT，内嵌微型便携库)
-echo   --cuda-slim, --slim        NVIDIA 精简版 (CUDA 12，无内嵌依赖 ~70MB，借用本机已有环境)
-echo   --amd, --radeon            AMD 优化版 (DirectML + Vulkan，适配 Radeon 与 APU)
-echo   --intel, --arc             Intel 优化版 (DirectML + Vulkan，适配 Arc 与 Ultra)
-echo   --cpu                      纯 CPU 兼容版 (AVX2 / AVX-512，零 GPU 依赖)
-echo   -b, --backend [name]       指定构建后端名称 [universal / cuda / amd / intel / cpu]
+echo   --cuda-slim, --slim        NVIDIA 精简版 (CUDA 12，使用本机兼容运行库)
+echo   --cpu                      CPU 兼容版 (ONNX 嵌入与重排、GGUF 使用 CPU)
+echo   -b, --backend [name]       指定构建后端名称 [universal / cuda / cpu]
 echo.
 echo 构建控制选项 [Build Flags]:
 echo   -c, --config [name]        构建配置 [Release 或 Debug，默认: Release]
@@ -267,7 +247,7 @@ echo.
 echo 示例 [Examples]:
 echo   build-desktop.bat                         交互式菜单选择显卡构建
 echo   build-desktop.bat --universal             快速构建通用免依赖版
-echo   build-desktop.bat --cuda-slim -c Release  快速构建 NVIDIA 极轻量精简版 (~70MB)
+echo   build-desktop.bat --cuda-slim -c Release  构建 NVIDIA 精简版
 echo   build-desktop.bat --cuda --bundle-cuda    构建 NVIDIA 全便携解压即用版
 echo   build-desktop.bat -b cpu --clean --batch  无交互构建纯 CPU 兼容版
 echo.
@@ -298,51 +278,54 @@ echo       - 特点: 完全免装额外 Toolkit/驱动依赖，系统具备显�
 echo.
 echo   [2] NVIDIA 满血版 (NVIDIA CUDA 12 + TensorRT - 内嵌便携库)
 echo       - 适用: NVIDIA GeForce RTX / GTX 独立显卡
-echo       - 特点: 免装 3GB+ Toolkit，随包内嵌微型绿色 CUDA 12 库，解压即用 (~700MB)
+echo       - 随包内嵌 cuBLAS 与 CUDA Runtime DLL
 echo.
 echo   [3] NVIDIA 精简版 (NVIDIA CUDA 12 + TensorRT - 无依赖极简版)
 echo       - 适用: 本机已装 CUDA 12 / PyTorch / Ollama 的开发者与极客
-echo       - 特点: 零额外冗余动态库，体积极小 (~70MB)，借用本机已有环境秒速下载
+echo       - 使用本机已有的兼容 CUDA 12 运行库
 echo.
-echo   [4] AMD 专属优化版 (AMD Radeon 独显与 Ryzen/APU 核显)
-echo       - 适用: AMD Radeon RX 6000/7000/8000 独显及锐龙 APU 核显
-echo       - 特点: 免装 ROCm，预置 DirectML + Vulkan 优化管线，驱动原生承接
-echo.
-echo   [5] Intel 专属优化版 (Intel Arc 独显与酷睿 Ultra 核显)
-echo       - 适用: Intel Arc 独显、酷睿 Ultra、Iris Xe 核显
-echo       - 特点: 免装 oneAPI，预置 Intel GPU 优化管线，驱动原生承接
-echo.
-echo   [6] 纯 CPU 兼容版 (Pure CPU AVX2 / AVX-512)
+echo   [4] CPU 兼容版 (ONNX 嵌入与重排、GGUF 使用 CPU)
 echo       - 适用: 无独显老旧电脑、轻量云服务器或虚拟机
-echo       - 特点: 零 GPU 依赖，纯多核 CPU 高兼容计算
+echo       - ONNX GenAI 聊天仍包含共享的 DirectML 组件
 echo.
 echo ===============================================================================
 set "USER_CHOICE="
-set /p "USER_CHOICE=[build-desktop] 请输入选项 [1-6] (直接回车默认 [1] 通用版): "
+set /p "USER_CHOICE=[build-desktop] 请输入选项 [1-4] (直接回车默认 [1] 通用版): "
 if "%USER_CHOICE%"=="" set "USER_CHOICE=1"
 if "%USER_CHOICE%"=="1" set "GPU_BACKEND=universal"
-if "%USER_CHOICE%"=="2" set "GPU_BACKEND=cuda"& set "BUNDLE_CUDA=true"
-if "%USER_CHOICE%"=="3" set "GPU_BACKEND=cuda"& set "BUNDLE_CUDA=false"
-if "%USER_CHOICE%"=="4" set "GPU_BACKEND=amd"
-if "%USER_CHOICE%"=="5" set "GPU_BACKEND=intel"
-if "%USER_CHOICE%"=="6" set "GPU_BACKEND=cpu"
-if not defined GPU_BACKEND set "GPU_BACKEND=universal"
+if "%USER_CHOICE%"=="2" (
+    set "GPU_BACKEND=cuda"
+    set "BUNDLE_CUDA=true"
+)
+if "%USER_CHOICE%"=="3" (
+    set "GPU_BACKEND=cuda"
+    set "BUNDLE_CUDA=false"
+)
+if "%USER_CHOICE%"=="4" set "GPU_BACKEND=cpu"
 
 :normalize_backend
-set "GPU_BACKEND_DESC=通用版 [Universal / DirectML + Vulkan]"
-if /i "%GPU_BACKEND%"=="universal" set "GPU_BACKEND=universal"& set "GPU_BACKEND_DESC=通用版 [Universal / DirectML + Vulkan - 全显卡兼备]"
-if /i "%GPU_BACKEND%"=="directml" set "GPU_BACKEND=universal"& set "GPU_BACKEND_DESC=通用版 [Universal / DirectML + Vulkan - 全显卡兼备]"
-if /i "%GPU_BACKEND%"=="cuda" set "GPU_BACKEND=cuda"& set "GPU_BACKEND_DESC=NVIDIA 专属满血版 [CUDA 12 - 内嵌微型便携库]"
-if /i "%GPU_BACKEND%"=="cuda" if /i "%BUNDLE_CUDA%"=="false" set "GPU_BACKEND_DESC=NVIDIA 专属精简版 [CUDA 12 - 无依赖极简版]"
-if /i "%GPU_BACKEND%"=="nvidia" set "GPU_BACKEND=cuda"& set "GPU_BACKEND_DESC=NVIDIA 专属满血版 [CUDA 12 - 内嵌微型便携库]"
-if /i "%GPU_BACKEND%"=="nvidia" if /i "%BUNDLE_CUDA%"=="false" set "GPU_BACKEND_DESC=NVIDIA 专属精简版 [CUDA 12 - 无依赖极简版]"
-if /i "%GPU_BACKEND%"=="amd" set "GPU_BACKEND=amd"& set "GPU_BACKEND_DESC=AMD 专属优化版 [AMD Radeon 独显与 APU 核显优化]"
-if /i "%GPU_BACKEND%"=="rocm" set "GPU_BACKEND=amd"& set "GPU_BACKEND_DESC=AMD 专属优化版 [AMD Radeon 独显与 APU 核显优化]"
-if /i "%GPU_BACKEND%"=="radeon" set "GPU_BACKEND=amd"& set "GPU_BACKEND_DESC=AMD 专属优化版 [AMD Radeon 独显与 APU 核显优化]"
-if /i "%GPU_BACKEND%"=="intel" set "GPU_BACKEND=intel"& set "GPU_BACKEND_DESC=Intel 专属优化版 [Intel Arc 独显与酷睿 Ultra 核显优化]"
-if /i "%GPU_BACKEND%"=="arc" set "GPU_BACKEND=intel"& set "GPU_BACKEND_DESC=Intel 专属优化版 [Intel Arc 独显与酷睿 Ultra 核显优化]"
-if /i "%GPU_BACKEND%"=="openvino" set "GPU_BACKEND=intel"& set "GPU_BACKEND_DESC=Intel 专属优化版 [Intel Arc 独显与酷睿 Ultra 核显优化]"
-if /i "%GPU_BACKEND%"=="cpu" set "GPU_BACKEND=cpu"& set "GPU_BACKEND_DESC=纯 CPU 兼容版 [零 GPU 依赖 / AVX2 多核]"
+if /i "%GPU_BACKEND%"=="directml" set "GPU_BACKEND=universal"
+if /i "%GPU_BACKEND%"=="nvidia" set "GPU_BACKEND=cuda"
+if /i "%GPU_BACKEND%"=="universal" (
+    set "GPU_BACKEND=universal"
+    set "GPU_BACKEND_DESC=通用版 [Universal / DirectML + Vulkan - 全显卡兼备]"
+) else if /i "%GPU_BACKEND%"=="cuda" (
+    set "GPU_BACKEND=cuda"
+    set "GPU_BACKEND_DESC=NVIDIA 专属满血版 [CUDA 12 - 内嵌微型便携库]"
+    if /i "%BUNDLE_CUDA%"=="false" set "GPU_BACKEND_DESC=NVIDIA 专属精简版 [CUDA 12 - 无依赖极简版]"
+) else if /i "%GPU_BACKEND%"=="cpu" (
+    set "GPU_BACKEND=cpu"
+    set "GPU_BACKEND_DESC=CPU 兼容版 [ONNX 嵌入与重排、GGUF]"
+) else (
+    goto invalid_backend
+)
+goto publish
+
+:invalid_backend
+echo [build-desktop] Expected a desktop backend: universal, cuda or cpu. Use --help.
+:invalid_arguments
+if defined _RESTORE_CP chcp %_RESTORE_CP% >nul
+exit /b 2
 
 :publish
 set "EXIT_CODE=0"

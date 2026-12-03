@@ -221,6 +221,7 @@ jobs:
           echo "EOF" >> "$GITHUB_OUTPUT"
 
       - name: Build and push Docker image
+        id: build_image
         uses: docker/build-push-action@v6
         with:
           context: .
@@ -231,3 +232,13 @@ jobs:
           labels: ${{ steps.select_target.outputs.labels }}
           cache-from: type=gha,scope=docker-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.variant }}
+
+      - name: Record immutable deployment image
+        if: needs.prepare.outputs.should_push == 'true'
+        env:
+          IMAGE_DIGEST: ${{ steps.build_image.outputs.digest }}
+          IMAGE_VARIANT: ${{ matrix.variant }}
+        run: |
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]
+          printf '### Official deployment image (%s)\n\n`%s/%s@%s`\n' \
+            "$IMAGE_VARIANT" "$REGISTRY" "$IMAGE_NAME" "$IMAGE_DIGEST" >> "$GITHUB_STEP_SUMMARY"

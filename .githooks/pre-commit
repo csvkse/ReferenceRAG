@@ -12,10 +12,10 @@ fi
 
 # 优先尝试 pwsh (PowerShell 7+), 其次尝试 powershell (Windows PowerShell 5.1)
 if command -v pwsh >/dev/null 2>&1; then
-    pwsh -NoProfile -ExecutionPolicy Bypass -File "$SCAN_SCRIPT" -StagedOnly
+    pwsh -NoProfile -File "$SCAN_SCRIPT" -StagedOnly
     EXIT_CODE=$?
 elif command -v powershell >/dev/null 2>&1; then
-    powershell -NoProfile -ExecutionPolicy Bypass -File "$SCAN_SCRIPT" -StagedOnly
+    powershell -NoProfile -File "$SCAN_SCRIPT" -StagedOnly
     EXIT_CODE=$?
 else
     echo "Warning: PowerShell runtime not detected. Skipping client-side hook."

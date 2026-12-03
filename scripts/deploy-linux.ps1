@@ -11,17 +11,24 @@
 .PARAMETER SyncMethod
     Sync strategy: "Auto" (clean tree -> GitArchive, dirty tree -> Direct), "Direct", or "GitArchive".
 .PARAMETER FrontendOnly
-    Instant 3-second frontend static hot-patch. Syncs wwwroot directly to running container without restart.
+    Syncs runtime frontend assets to the Dev bind mount or patches a running Official container for emergencies.
 .PARAMETER Hardware
     Hardware acceleration strategy: "cpu", "cuda", "intel", or "rocm". Overrides .envdev setting if specified.
 .PARAMETER EnvFile
-    Path to environment configuration file. Defaults to "env/.envdev".
+    Environment configuration path. Defaults to "env/.envdev" for Dev and "env/.envprod" for Official.
+    Official requires an existing production configuration file.
 .PARAMETER CheckOnly
     Probes remote host connectivity, Docker engine, hardware capabilities, and exits.
 .PARAMETER RemoteExec
     Executes an arbitrary shell command on the target host over the configured SSH tunnel.
 .PARAMETER SkipBuild
     Skips the container image build step in Dev mode.
+.PARAMETER NoHealthCheck
+    Skips the post-deployment health check for Dev builds. Official rebuilds require the check.
+.PARAMETER Image
+    Official image override. Accepts a registry repository digest or an explicit local sha256 image ID.
+.PARAMETER SyncDataset
+    Dev dataset tier override. Pass None to suppress synchronization even if the profile specifies a tier.
 #>
 
 [CmdletBinding()]
@@ -39,7 +46,7 @@ param(
     [ValidateSet("", "cpu", "vulkan", "cuda", "intel", "rocm")]
     [string]$Hardware = "",
 
-    [string]$EnvFile = "env/.envdev",
+    [string]$EnvFile = "",
 
     [switch]$CheckOnly,
 
@@ -58,6 +65,25 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($EnvFile)) {
+    $EnvFile = if ($Mode -eq "Official") { "env/.envprod" } else { "env/.envdev" }
+}
+
+$configPath = if ([IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RepoRoot $EnvFile }
+$resolvedEnvPath = [IO.Path]::GetFullPath($configPath)
+if ($Mode -eq "Official") {
+    if ($resolvedEnvPath -eq (Join-Path $RepoRoot "env/.envdev")) {
+        throw "Official requires a production config. Use env/.envprod or specify a production file with -EnvFile."
+    }
+    if (-not (Test-Path -LiteralPath $resolvedEnvPath -PathType Leaf)) {
+        throw "Official deployment config '$EnvFile' not found. Create it from env/.envprod.template or specify an existing production file with -EnvFile."
+    }
+    if ($NoHealthCheck -and -not ($FrontendOnly -or $CheckOnly -or $RemoteExec)) {
+        throw "Official requires a health check. Remove -NoHealthCheck to deploy."
+    }
+}
 
 # --- 环境变量大小写重复兼容守卫 ---
 # Windows 环境块中可能同时存在 HTTPS_PROXY 与 https_proxy（大小写不同、语义相同）。
@@ -121,23 +147,14 @@ function Write-Fail([string]$msg) {
     Write-Host " [FAIL] $msg" -ForegroundColor Red
 }
 
-# Resolve Repository Root
-$RepoRoot = Split-Path -Parent $PSScriptRoot
 Set-Location $RepoRoot
 
 # ------------------------------------------------------------------------------
 # State 1: Configuration Loading & Parsing (Adapter Pattern)
 # ------------------------------------------------------------------------------
-if ([string]::IsNullOrWhiteSpace($EnvFile) -or $EnvFile -eq "env/.envdev") {
-    if ($Mode -eq "Official" -and (Test-Path (Join-Path $RepoRoot "env/.envprod"))) {
-        $EnvFile = "env/.envprod"
-    }
-}
-
 Write-Step "State [INIT]: Resolving environment configuration from '$EnvFile'..."
 
-$resolvedEnvPath = Join-Path $RepoRoot $EnvFile
-if (-not (Test-Path $resolvedEnvPath)) {
+if (-not (Test-Path -LiteralPath $resolvedEnvPath -PathType Leaf)) {
     $templatePath = Join-Path $RepoRoot "env/.envdev.template"
     if (Test-Path $templatePath) {
         Write-Warn "Configuration file '$EnvFile' not found. Creating from template '$templatePath'..."
@@ -151,7 +168,7 @@ if (-not (Test-Path $resolvedEnvPath)) {
 
 # Parse env file (supporting multi-line private keys and comments)
 $envMap = @{}
-$lines = Get-Content -Path $resolvedEnvPath -Encoding UTF8
+$lines = Get-Content -LiteralPath $resolvedEnvPath -Encoding UTF8
 $currentKey = $null
 $currentVal = ""
 $inMultiLine = $false
@@ -192,7 +209,7 @@ $deployPort = if ($envMap["DEPLOY_PORT"]) { [int]$envMap["DEPLOY_PORT"] } else {
 $deployUser = if ($envMap["DEPLOY_USER"]) { $envMap["DEPLOY_USER"] } else { "root" }
 $sshKeyContent = $envMap["DEPLOY_SSH_KEY"]
 $containerBaseName = if ($envMap["DEPLOY_CONTAINER_NAME"]) { $envMap["DEPLOY_CONTAINER_NAME"] } else { "referencerag" }
-$dockerImage = if ($Image) { $Image } elseif ($envMap["DOCKER_IMAGE"]) { $envMap["DOCKER_IMAGE"] } else { "ghcr.io/csvkse/referencerag:latest" }
+$dockerImage = if ($Image) { $Image } else { $envMap["DOCKER_IMAGE"] }
 $prodPort = if ($envMap["WEB_PORT"]) { [int]$envMap["WEB_PORT"] } else { 5123 }
 $devPort = if ($envMap["DEV_WEB_PORT"]) { [int]$envMap["DEV_WEB_PORT"] } else { 5124 }
 $remoteWorkdir = if ($envMap["DEPLOY_REMOTE_DIR"]) { $envMap["DEPLOY_REMOTE_DIR"] } else { "/opt/referencerag-dev" }
@@ -206,14 +223,31 @@ $extraDockerArgs = if ($envMap["EXTRA_DOCKER_ARGS"]) { $envMap["EXTRA_DOCKER_ARG
 # Hardware strategy resolution
 $selectedHardware = if ($Hardware) { $Hardware.ToLower() } elseif ($envMap["HARDWARE_ACCELERATION"]) { $envMap["HARDWARE_ACCELERATION"].ToLower() } else { "cpu" }
 
-# Mode-dependent properties
-if ($FrontendOnly -and -not $PSBoundParameters.ContainsKey('Mode')) {
-    $Mode = "Dev"
+if ($Mode -eq "Official") {
+    if ([string]::IsNullOrWhiteSpace($envMap["DEPLOY_HOST"]) -or $deployHost -notmatch '^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$') {
+        throw "Official requires an explicit valid DEPLOY_HOST in the production configuration."
+    }
+    if (-not ($FrontendOnly -or $CheckOnly -or $RemoteExec)) {
+        $registryDigest = $dockerImage -cmatch '^[a-z0-9.-]+(?::[0-9]+)?(?:/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
+        $explicitLocalId = $Image -cmatch '^sha256:[0-9a-f]{64}$'
+        if (-not ($registryDigest -or $explicitLocalId)) {
+            throw "Official requires a registry image digest (repository@sha256:...) or an explicit local image ID (-Image sha256:...)."
+        }
+        if ($selectedHardware -notin @("cpu", "vulkan", "cuda", "intel", "rocm")) {
+            throw "Invalid Official hardware profile. Use cpu, vulkan, cuda, intel or rocm."
+        }
+    }
 }
 
 $effectiveContainer = if ($Mode -eq "Dev") { "${containerBaseName}-dev" } else { $containerBaseName }
 $effectivePort = if ($Mode -eq "Dev") { $devPort } else { $prodPort }
 $targetWebUrl = "http://${deployHost}:${effectivePort}/"
+if (($Mode -eq "Official" -or $FrontendOnly) -and ($effectiveContainer -cnotmatch '^[a-zA-Z0-9][a-zA-Z0-9_.-]*$' -or $effectivePort -lt 1 -or $effectivePort -gt 65535)) {
+    throw "Invalid deployment container name or web port."
+}
+if (($Mode -eq "Official" -or $FrontendOnly) -and ($remoteWorkdir -notmatch '^/[^/]' -or $remoteWorkdir -match '(^|/)\.\.?(/|$)')) {
+    throw "DEPLOY_REMOTE_DIR must be an absolute deployment directory below the filesystem root."
+}
 
 Write-Success "Configuration loaded: Mode=$Mode, Target=$deployUser@$deployHost`:$deployPort, Container=$effectiveContainer, Port=$effectivePort, Hardware=$selectedHardware"
 
@@ -240,11 +274,26 @@ try {
         return $str.Trim()
     }
 
-    function Invoke-RemoteSsh([string]$cmd) {
+    function ConvertTo-RemoteArgument([string]$Value) {
+        return "'" + $Value.Replace("'", "'\''") + "'"
+    }
+
+    function New-RemoteScriptCommand([string]$File, [string[]]$Arguments, [string]$RunArguments = "") {
+        $quotedArguments = ($Arguments | ForEach-Object { ConvertTo-RemoteArgument $_ }) -join " "
+        $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $File))
+        $body = ("set -- $quotedArguments $RunArguments`n" + $body).Replace("`r`n", "`n")
+        $encodedBody = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($body))
+        return ('remoteScript=$(mktemp) || exit 1; trap ''rm -f -- $remoteScript'' EXIT; trap ''exit 1'' HUP INT TERM; printf %s {0} | base64 -d > $remoteScript && sh $remoteScript' -f $encodedBody)
+    }
+
+    function Invoke-RemoteSsh([string]$cmd, [string]$Operation = "") {
         $cleanCmd = $cmd.Replace("`r`n", "`n")
         $sshArgs = @(
             "-i", $tempKeyPath,
             "-p", $deployPort,
+            "-o", "ConnectTimeout=10",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=3",
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=/dev/null",
             "-o", "LogLevel=ERROR",
@@ -261,53 +310,66 @@ try {
             $ErrorActionPreference = $previousEap
         }
         if ($sshExitCode -ne 0) {
+            if ($Operation) { throw "$Operation failed (SSH exit code $sshExitCode). See the remote diagnostics above." }
             throw "SSH command failed with exit code ${sshExitCode}: $cmd"
         }
         return (Clean-SshOutput $output)
     }
 
-    function Push-RuntimeEnvFile() {
+    function Push-RuntimeEnvFile([string]$OfficialRuntimePath = "") {
         # 正式容器的环境变量是硬编码在容器配置里的（含 REFERENCERAG_API_KEY）。
         # 若主机上已有从原容器导出的 env 快照，优先复用，避免重建后丢失配置。
-        if ($Mode -eq "Official") {
+        $snapshotArg = ""
+        if ($OfficialRuntimePath) {
             $snapshotState = (Invoke-RemoteSsh "test -s /tmp/referencerag-prod.env && echo EXISTS || echo MISSING").Trim()
             if ($snapshotState -eq "EXISTS") {
                 Write-Success "复用正式容器原有环境变量快照 /tmp/referencerag-prod.env"
-                return "--env-file /tmp/referencerag-prod.env"
+                $snapshotArg = "--env-file /tmp/referencerag-prod.env"
             }
         }
 
         $runtimeEnvLines = @()
-        foreach ($k in $envMap.Keys) {
-            if ($k -notlike "DEPLOY_*" -and $k -notlike "REMOTE_*" -and $k -ne "DOCKER_IMAGE" -and $k -ne "REFERENCERAG_MASTER_KEY" -and $k -ne "EXTRA_VOLUMES" -and $k -ne "EXTRA_DOCKER_ARGS") {
-                $v = $envMap[$k]
-                if (-not [string]::IsNullOrWhiteSpace($v)) {
-                    $runtimeEnvLines += "$k=$v"
+        if (-not $snapshotArg) {
+            foreach ($k in $envMap.Keys) {
+                if ($k -notlike "DEPLOY_*" -and $k -notlike "REMOTE_*" -and $k -ne "DOCKER_IMAGE" -and $k -ne "REFERENCERAG_MASTER_KEY" -and $k -ne "EXTRA_VOLUMES" -and $k -ne "EXTRA_DOCKER_ARGS") {
+                    $v = $envMap[$k]
+                    if (-not [string]::IsNullOrWhiteSpace($v)) {
+                        $runtimeEnvLines += "$k=$v"
+                    }
                 }
             }
         }
+        if ($OfficialRuntimePath -and $masterKey) {
+            if ($masterKey -match '[\r\n]') { throw "Official master key must be a single line." }
+            $runtimeEnvLines += @("MasterKey=$masterKey", "REFERENCERAG_API_KEY=$masterKey", "API_KEY=$masterKey")
+        }
 
-        if ($runtimeEnvLines.Count -eq 0) { return "" }
+        if ($runtimeEnvLines.Count -eq 0) { return $snapshotArg }
 
-        Invoke-RemoteSsh "mkdir -p $remoteWorkdir"
-        $runtimeEnvPath = "$remoteWorkdir/.env.runtime"
+        Invoke-RemoteSsh "mkdir -p -- $(ConvertTo-RemoteArgument $remoteWorkdir)" | Out-Null
+        $runtimeEnvPath = if ($OfficialRuntimePath) { $OfficialRuntimePath } else { "$remoteWorkdir/.env.runtime" }
+        $runtimeEnvArg = ConvertTo-RemoteArgument $runtimeEnvPath
         $envFileContent = ($runtimeEnvLines -join "`n") + "`n"
         $tempEnvPath = [System.IO.Path]::GetTempFileName()
         try {
-            [System.IO.File]::WriteAllText($tempEnvPath, $envFileContent, [System.Text.Encoding]::UTF8)
+            [System.IO.File]::WriteAllText($tempEnvPath, $envFileContent, [Text.UTF8Encoding]::new($false))
             $envStreamArgs = @(
                 "-i", $tempKeyPath,
                 "-p", "$deployPort",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR",
                 "$deployUser@$deployHost",
-                "cat > $runtimeEnvPath && chmod 600 $runtimeEnvPath"
+                "umask 077 && cat > $runtimeEnvArg && chmod 600 $runtimeEnvArg"
             )
             $envProc = Start-Process -FilePath "ssh" -ArgumentList $envStreamArgs -RedirectStandardInput $tempEnvPath -NoNewWindow -Wait -PassThru
             if ($envProc.ExitCode -eq 0) {
-                return "--env-file $runtimeEnvPath"
+                return "$snapshotArg --env-file $runtimeEnvArg"
             } else {
+                if ($OfficialRuntimePath) { throw "Failed to stream the Official runtime environment file." }
                 Write-Warn "Failed to stream runtime environment file to $runtimeEnvPath"
                 return ""
             }
@@ -349,7 +411,7 @@ try {
     }
 
     # ==========================================================================
-    # Strategy 1: Instant Frontend Hot Sync (-FrontendOnly, 3-5 seconds)
+    # Strategy 1: Frontend hot sync
     # ==========================================================================
     if ($FrontendOnly) {
         if (-not $Force -and (Test-Path ".git")) {
@@ -358,65 +420,65 @@ try {
                 if (-not $line) { return $false }
                 $filePart = $line.Substring(2).Trim()
                 if ($filePart -match ' -> ') { $filePart = ($filePart -split ' -> ')[-1].Trim() }
-                return ($filePart -match '\.(cs|csproj|sln)$' -and $filePart -notmatch '^Business/ReferenceRAG\.Business/wwwroot/')
+                return ($filePart -match '\.(cs|csproj|slnx?|props|targets)$' -and $filePart -notmatch '^Business/ReferenceRAG\.Business/wwwroot/')
             })
             if ($changedBackend.Count -gt 0) {
                 throw "G-REL-1 Guard: -FrontendOnly refused because backend source files have uncommitted changes ($($changedBackend.Count) files, e.g. $($changedBackend[0])). Run full Dev deploy (-Mode Dev) or pass -Force if intentional."
             }
         }
-        Write-Step "[HotSync] Packaging native ESM frontend (Business/wwwroot)..."
-        $feBundle = "fe-bundle-$([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).tar.gz"
-        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-Step "[HotSync] Packaging tracked frontend runtime assets..."
         $feDir = "Business/ReferenceRAG.Business/wwwroot"
+        $trackedFrontend = @(& git -c core.quotepath=false ls-files --cached -- "$feDir/")
+        if ($LASTEXITCODE -ne 0) { throw "Cannot list tracked frontend assets." }
+        $frontendFiles = @($trackedFrontend | ForEach-Object {
+            $relative = $_.Substring($feDir.Length + 1)
+            if ($relative -notmatch '(^|/)(\.[^/]*|node_modules|tests)(/|$)|^(check\.mjs|package(-lock)?\.json)$' -and
+                (Test-Path -LiteralPath $_ -PathType Leaf)) {
+                if ($relative -match '["\\\x00-\x1f]' -or ((Get-Item -LiteralPath $_).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                    throw "Unsupported frontend asset path in tracked files."
+                }
+                "./$relative"
+            }
+        })
+        if ("./index.html" -notin $frontendFiles -or "./app.js" -notin $frontendFiles) {
+            throw "The frontend asset list is missing index.html or app.js."
+        }
+
+        $feBundle = [IO.Path]::GetTempFileName()
+        $feFileList = $null
         try {
-            if (Test-Path $feBundle) { Remove-Item $feBundle -Force }
-            & tar.exe -czf $feBundle -C $feDir .
-            if ($LASTEXITCODE -ne 0 -or -not (Test-Path $feBundle)) {
+            $feFileList = [IO.Path]::GetTempFileName()
+            [IO.File]::WriteAllText($feFileList, ($frontendFiles -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+            & tar.exe -czf $feBundle -C $feDir -T $feFileList
+            if ($LASTEXITCODE -ne 0) {
                 throw "Failed to create frontend bundle from '$feDir'"
             }
 
-            # 1. Sync to host workspace
-            $remoteFeTarget = "$remoteWorkdir/Business/ReferenceRAG.Business/wwwroot"
-            Invoke-RemoteSsh "mkdir -p $remoteFeTarget"
+            $remoteFeTarget = "$remoteWorkdir/$feDir"
+            $feCommand = New-RemoteScriptCommand "deploy-frontend.sh" @($Mode, $effectiveContainer, $effectivePort, $remoteFeTarget, $remoteWorkdir)
             $feStreamArgs = @(
                 "-i", $tempKeyPath,
                 "-p", "$deployPort",
+                "-o", "ConnectTimeout=10",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR",
                 "$deployUser@$deployHost",
-                "tar -xzf - -C $remoteFeTarget"
+                $feCommand
             )
             $feProc = Start-Process -FilePath "ssh" -ArgumentList $feStreamArgs -RedirectStandardInput $feBundle -NoNewWindow -Wait -PassThru
             if ($feProc.ExitCode -ne 0) {
-                throw "Frontend host sync failed with exit code $($feProc.ExitCode)"
+                throw "Frontend sync or HTTP verification failed (SSH exit code $($feProc.ExitCode))."
             }
 
-            # 2. Patch running container's /app/wwwroot directly
-            $containerRunning = (Invoke-RemoteSsh "docker ps -q --filter name=$effectiveContainer").Trim()
-            if ($containerRunning) {
-                $containerStreamArgs = @(
-                    "-i", $tempKeyPath,
-                    "-p", "$deployPort",
-                    "-o", "StrictHostKeyChecking=no",
-                    "-o", "UserKnownHostsFile=/dev/null",
-                    "-o", "LogLevel=ERROR",
-                    "$deployUser@$deployHost",
-                    "docker exec -i $effectiveContainer tar -xzf - -C /app/wwwroot"
-                )
-                $cProc = Start-Process -FilePath "ssh" -ArgumentList $containerStreamArgs -RedirectStandardInput $feBundle -NoNewWindow -Wait -PassThru
-                if ($cProc.ExitCode -ne 0) {
-                    Write-Warn "In-container hot patch returned exit code $($cProc.ExitCode)"
-                }
-            }
-
-            $sw.Stop()
-            Write-Success "Frontend hot-sync completed in $($sw.ElapsedMilliseconds) ms!"
-            Write-Host "Instant Web URL: $targetWebUrl (Press Ctrl+F5 in browser to view live changes)" -ForegroundColor Green
+            Write-Success "Frontend hot-sync verified: $targetWebUrl"
             return
         }
         finally {
-            if (Test-Path $feBundle) { Remove-Item $feBundle -Force -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $feBundle -Force -ErrorAction SilentlyContinue
+            if ($feFileList) { Remove-Item -LiteralPath $feFileList -Force -ErrorAction SilentlyContinue }
         }
     }
 
@@ -424,6 +486,7 @@ try {
     # Strategy 2: Fast Development Pipeline (Decoupled Sync + JIT Image Build)
     # ==========================================================================
     if ($Mode -eq "Dev") {
+        $devLock = ConvertTo-RemoteArgument "$remoteWorkdir/.deploy-$effectiveContainer.lock"
         # ----------------------------------------------------------------------
         # State 2: Code Sync (Strategy Pattern: Auto / GitArchive / Direct)
         # ----------------------------------------------------------------------
@@ -482,7 +545,8 @@ try {
             }
 
             Write-Step "2/5 [Transfer] Streaming bundle to $deployUser@$deployHost`:$remoteWorkdir..."
-            Invoke-RemoteSsh "mkdir -p $remoteWorkdir"
+            $remoteWorkdirArg = ConvertTo-RemoteArgument $remoteWorkdir
+            Invoke-RemoteSsh "mkdir -p -- $remoteWorkdirArg"
             $streamArgs = @(
                 "-i", $tempKeyPath,
                 "-p", "$deployPort",
@@ -490,7 +554,7 @@ try {
                 "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR",
                 "$deployUser@$deployHost",
-                "tar -xzf - -C $remoteWorkdir"
+                "flock -n $devLock tar -xzf - -C $remoteWorkdirArg"
             )
             $streamProc = Start-Process -FilePath "ssh" -ArgumentList $streamArgs -RedirectStandardInput $localBundle -NoNewWindow -Wait -PassThru
             if ($streamProc.ExitCode -ne 0) {
@@ -520,7 +584,8 @@ try {
                 "vulkan" { "$remoteWorkdir/support/deploy/docker/Dockerfile.dev" }
                 default { "$remoteWorkdir/support/deploy/docker/Dockerfile.dev" }
             }
-            Invoke-RemoteSsh "docker build -f $dockerfileToUse -t $devImage $remoteWorkdir"
+            $dockerfileArg = ConvertTo-RemoteArgument $dockerfileToUse
+            Invoke-RemoteSsh "flock -n $devLock docker build -f $dockerfileArg -t $devImage $remoteWorkdirArg"
             Write-Success "Dev image ($devImage) built successfully!"
         } else {
             Write-Step "3/5 [Build] Skipping container build (-SkipBuild specified)."
@@ -559,6 +624,8 @@ try {
 
         # Three-volume mount strategy + live frontend mount for zero-rebuild updates
         $runCmd = @"
+exec 9>$devLock
+flock -n 9 || exit 1
 docker rm -f $effectiveContainer 2>/dev/null || true
 docker run -d \
   --name $effectiveContainer \
@@ -582,7 +649,7 @@ docker run -d \
   $extraVolumes \
   $devImage
 "@
-        Invoke-RemoteSsh $runCmd
+        Invoke-RemoteSsh $runCmd "Dev container launch"
         Write-Success "Development container launched with live volume mounts!"
 
         # ----------------------------------------------------------------------
@@ -611,7 +678,7 @@ docker run -d \
                     }
 
                     # Fallback HTTP probe via curl
-                    $httpCode = (Invoke-RemoteSsh "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${devPort}/api/system/health 2>/dev/null || true").Trim()
+                    $httpCode = (Invoke-RemoteSsh "curl -s --noproxy '*' --max-time 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:${devPort}/api/system/health 2>/dev/null || true").Trim()
                     if ($httpCode -eq "200") {
                         $isHealthy = $true
                         break
@@ -641,15 +708,14 @@ docker run -d \
                     Write-Warn "G-REL-1 Post-deploy contract probe encountered non-fatal error: $($_.Exception.Message)"
                 }
             } else {
-                Write-Warn "Container did not report healthy within $maxWaitSec seconds. Logs:"
-                Invoke-RemoteSsh "docker logs --tail 25 $effectiveContainer"
+                throw "Dev container did not reach healthy status after the health check window. Inspect container '$effectiveContainer' on the deployment host."
             }
         }
 
         # ----------------------------------------------------------------------
         # State 6: Test Dataset Synchronization (-SyncDataset <Smoke|Core|Full>)
         # ----------------------------------------------------------------------
-        $effectiveDataset = if ($SyncDataset -ne "None") { $SyncDataset } elseif ($envMap["TEST_DATASET_TIER"]) { $envMap["TEST_DATASET_TIER"] } else { "None" }
+        $effectiveDataset = if ($PSBoundParameters.ContainsKey('SyncDataset')) { $SyncDataset } elseif ($envMap["TEST_DATASET_TIER"]) { $envMap["TEST_DATASET_TIER"] } else { "None" }
         if ($effectiveDataset -ne "None") {
             Write-Step "6/6 [Dataset] Synchronizing '$effectiveDataset' tier test corpus to $remoteSourcesDir..."
             $tierName = $effectiveDataset.ToLower()
@@ -702,19 +768,14 @@ docker run -d \
     }
 
     # ==========================================================================
-    # Strategy 3: Official Production Pipeline (GHCR Multi-Arch Image Pull)
+    # Strategy 3: Official immutable image deployment
     # ==========================================================================
     if ($Mode -eq "Official") {
-        if (-not $Image) {
-            Write-Step "1/4 [Pull] Pulling official image ($dockerImage)..."
-            Invoke-RemoteSsh "docker pull $dockerImage"
-            Write-Success "Docker pull finished!"
-        } else {
-            Write-Step "1/4 [Image] Using local/custom image '$dockerImage' (-Image specified, skipping pull)..."
-        }
-
-        Write-Step "2/4 [Deploy] Recreating production container ($effectiveContainer on port $prodPort)..."
-        Invoke-RemoteSsh "mkdir -p $remoteModelsDir $remoteSourcesDir"
+        Write-Step "Deploying immutable image $dockerImage to $effectiveContainer..."
+        $mountArgs = @("${remoteDataDir}:/app/data", "${remoteModelsDir}:/app/models", "${remoteSourcesDir}:/app/sources")
+        $mountArgs = ($mountArgs | ForEach-Object { "-v $(ConvertTo-RemoteArgument $_)" }) -join " "
+        $quotedDirectories = (@($remoteWorkdir, $remoteModelsDir, $remoteSourcesDir) | ForEach-Object { ConvertTo-RemoteArgument $_ }) -join " "
+        Invoke-RemoteSsh "mkdir -p -- $quotedDirectories" "Official directory preparation" | Out-Null
 
         $hwArgs = switch ($selectedHardware) {
             "cuda" {
@@ -732,64 +793,22 @@ docker run -d \
             default { "" }
         }
 
-        $envFileArg = Push-RuntimeEnvFile
-        $masterKeyEnv = if ($masterKey) { "-e MasterKey=$masterKey -e REFERENCERAG_API_KEY=$masterKey -e API_KEY=$masterKey" } else { "" }
-
-        $prodRunCmd = @"
-docker rm -f $effectiveContainer 2>/dev/null || true
-docker run -d \
-  --name $effectiveContainer \
-  --restart unless-stopped \
-  -p ${prodPort}:5000 \
-  $hwArgs \
-  $envFileArg \
-  $extraDockerArgs \
-  -e ASPNETCORE_ENVIRONMENT=Production \
-  -e DataPath=/app/data \
-  -e LogsPath=/app/logs \
-  -e ReferenceRAG__Service__port=5000 \
-  -e ReferenceRAG__Service__host=0.0.0.0 \
-  -e SwaggerEnabled=true \
-  -e DOTNET_USE_POLLING_FILE_WATCHER=true \
-  $masterKeyEnv \
-  -v ${remoteDataDir}:/app/data \
-  -v ${remoteModelsDir}:/app/models \
-  -v ${remoteSourcesDir}:/app/sources \
-  $extraVolumes \
-  $dockerImage
+        $operationId = [guid]::NewGuid().ToString("N")
+        $officialRuntimePath = "$remoteWorkdir/.env.official-$operationId"
+        $imageVariant = if ($selectedHardware -eq "vulkan") { "cpu" } else { $selectedHardware }
+        try {
+            $envFileArg = Push-RuntimeEnvFile $officialRuntimePath
+            $runArguments = @"
+--restart unless-stopped -p ${prodPort}:5000 $hwArgs $envFileArg $extraDockerArgs -e ASPNETCORE_ENVIRONMENT=Production -e DataPath=/app/data -e LogsPath=/app/logs -e ReferenceRAG__Service__port=5000 -e ReferenceRAG__Service__host=0.0.0.0 -e SwaggerEnabled=true -e DOTNET_USE_POLLING_FILE_WATCHER=true $mountArgs $extraVolumes
 "@
-        Invoke-RemoteSsh $prodRunCmd
-        Write-Success "Production container recreated successfully!"
-
-        if (-not $NoHealthCheck) {
-            Write-Step "3/4 [Verify] Probing production health check..."
-            $maxWaitSec = 45
-            $waited = 0
-            $isHealthy = $false
-
-            while ($waited -lt $maxWaitSec) {
-                Start-Sleep -Seconds 2
-                $waited += 2
-                try {
-                    $hStatus = (Invoke-RemoteSsh "docker inspect --format '{{.State.Health.Status}}' $effectiveContainer 2>/dev/null").Trim()
-                    if ($hStatus -eq "healthy") {
-                        $isHealthy = $true
-                        break
-                    }
-                    $httpCode = (Invoke-RemoteSsh "curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:${prodPort}/api/system/health 2>/dev/null || true").Trim()
-                    if ($httpCode -eq "200") {
-                        $isHealthy = $true
-                        break
-                    }
-                } catch {}
+            $officialCommand = New-RemoteScriptCommand "deploy-official.sh" @($effectiveContainer, $prodPort, $imageVariant, $dockerImage, "$remoteWorkdir/.deploy-$effectiveContainer.lock", $operationId) $runArguments.Trim()
+            Write-Host (Invoke-RemoteSsh $officialCommand "Official deployment")
+        }
+        finally {
+            try {
+                Invoke-RemoteSsh "rm -f -- $(ConvertTo-RemoteArgument $officialRuntimePath)" "Official runtime environment cleanup" | Out-Null
             }
-
-            if ($isHealthy) {
-                Write-Success "Production container is healthy!"
-            } else {
-                Write-Warn "Container did not reach healthy status within $maxWaitSec seconds. Logs:"
-                Invoke-RemoteSsh "docker logs --tail 25 $effectiveContainer"
-            }
+            catch { Write-Warn "Could not clean up the permission-restricted Official runtime environment file." }
         }
 
         Write-Step "Official Production Deployment Completed Successfully!"

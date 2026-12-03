@@ -76,5 +76,6 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=15s --retries=3 \
 
 EXPOSE 5000
 
+LABEL io.referencerag.hardware="cpu"
 ENTRYPOINT ["/app/docker-entrypoint.sh"]
 CMD ["dotnet", "ReferenceRAG.WebHost.dll"]
