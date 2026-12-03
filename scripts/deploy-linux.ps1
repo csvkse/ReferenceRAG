@@ -223,6 +223,33 @@ $extraDockerArgs = if ($envMap["EXTRA_DOCKER_ARGS"]) { $envMap["EXTRA_DOCKER_ARG
 # Hardware strategy resolution
 $selectedHardware = if ($Hardware) { $Hardware.ToLower() } elseif ($envMap["HARDWARE_ACCELERATION"]) { $envMap["HARDWARE_ACCELERATION"].ToLower() } else { "cpu" }
 
+# Version injection for container builds: `.git` is excluded from the Docker context, so
+# Directory.Build.props' PopulateVersionFromGit cannot resolve a version inside the image.
+# Compute the same triple the props would produce and pass it as build args.
+function Resolve-BuildVersionTriple {
+    $fallback = @{ Version = "1.0.0"; FileVersion = "1.0.0.0"; Informational = "1.0.0" }
+    try {
+        $desc = (& git describe --tags --always --match "v*" 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($desc)) { return $fallback }
+        $desc = $desc.Trim()
+        $baseMatch = [regex]::Match($desc, '^v?(\d+\.\d+\.\d+)')
+        if (-not $baseMatch.Success) { return $fallback }
+        $baseVersion = $baseMatch.Groups[1].Value
+        $aheadMatch = [regex]::Match($desc, '^v?\d+\.\d+\.\d+-(\d+)')
+        $commitsAhead = if ($aheadMatch.Success) { $aheadMatch.Groups[1].Value } else { "0" }
+        $fileVersion = "$baseVersion.$commitsAhead"
+        $version = if ($commitsAhead -eq "0") { $baseVersion } else { "$baseVersion-dev.$commitsAhead" }
+        $informational = $desc -replace '^v', ''
+        return @{ Version = $version; FileVersion = $fileVersion; Informational = $informational }
+    }
+    catch {
+        return $fallback
+    }
+}
+$buildVersion = Resolve-BuildVersionTriple
+$versionBuildArgs = "--build-arg APP_VERSION='$($buildVersion.Version)' --build-arg APP_FILE_VERSION='$($buildVersion.FileVersion)' --build-arg APP_INFORMATIONAL_VERSION='$($buildVersion.Informational)'"
+Write-Success "Build version injection: Version=$($buildVersion.Version), FileVersion=$($buildVersion.FileVersion), Informational=$($buildVersion.Informational)"
+
 if ($Mode -eq "Official") {
     if ([string]::IsNullOrWhiteSpace($envMap["DEPLOY_HOST"]) -or $deployHost -notmatch '^[a-zA-Z0-9:][a-zA-Z0-9.:-]*$') {
         throw "Official requires an explicit valid DEPLOY_HOST in the production configuration."
@@ -585,7 +612,7 @@ try {
                 default { "$remoteWorkdir/support/deploy/docker/Dockerfile.dev" }
             }
             $dockerfileArg = ConvertTo-RemoteArgument $dockerfileToUse
-            Invoke-RemoteSsh "flock -n $devLock docker build -f $dockerfileArg -t $devImage $remoteWorkdirArg"
+            Invoke-RemoteSsh "flock -n $devLock docker build $versionBuildArgs -f $dockerfileArg -t $devImage $remoteWorkdirArg"
             Write-Success "Dev image ($devImage) built successfully!"
         } else {
             Write-Step "3/5 [Build] Skipping container build (-SkipBuild specified)."

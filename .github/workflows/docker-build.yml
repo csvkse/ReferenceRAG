@@ -220,6 +220,22 @@ jobs:
           echo "$LABELS" >> "$GITHUB_OUTPUT"
           echo "EOF" >> "$GITHUB_OUTPUT"
 
+      - name: Resolve build version from git
+        id: build_version
+        shell: bash
+        run: |
+          desc="$(git describe --tags --always --match 'v*' 2>/dev/null || echo 'v1.0.0')"
+          base="$(printf '%s' "$desc" | sed -E 's/^v?([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+          [ -n "$base" ] || base="1.0.0"
+          ahead="$(printf '%s' "$desc" | sed -E 's/^v?[0-9]+\.[0-9]+\.[0-9]+-([0-9]+).*/\1/')"
+          [ "$ahead" = "$desc" ] && ahead="0"
+          file_version="${base}.${ahead}"
+          if [ "$ahead" = "0" ]; then version="$base"; else version="${base}-dev.${ahead}"; fi
+          informational="${desc#v}"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "file_version=$file_version" >> "$GITHUB_OUTPUT"
+          echo "informational=$informational" >> "$GITHUB_OUTPUT"
+
       - name: Build and push Docker image
         id: build_image
         uses: docker/build-push-action@v6
@@ -230,6 +246,10 @@ jobs:
           push: ${{ needs.prepare.outputs.should_push == 'true' }}
           tags: ${{ steps.select_target.outputs.tags }}
           labels: ${{ steps.select_target.outputs.labels }}
+          build-args: |
+            APP_VERSION=${{ steps.build_version.outputs.version }}
+            APP_FILE_VERSION=${{ steps.build_version.outputs.file_version }}
+            APP_INFORMATIONAL_VERSION=${{ steps.build_version.outputs.informational }}
           cache-from: type=gha,scope=docker-${{ matrix.variant }}
           cache-to: type=gha,mode=max,scope=docker-${{ matrix.variant }}
 

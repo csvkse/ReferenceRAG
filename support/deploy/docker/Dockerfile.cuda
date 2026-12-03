@@ -26,6 +26,10 @@ COPY Business/ ./Business/
 COPY Host/ReferenceRAG.ApiHost/ ./Host/ReferenceRAG.ApiHost/
 COPY Host/ReferenceRAG.WebHost/ ./Host/ReferenceRAG.WebHost/
 COPY support/config/appsettings.template.json ./support/config/
+# .git is excluded from the build context; inject version explicitly via build args.
+ARG APP_VERSION=1.0.0
+ARG APP_FILE_VERSION=1.0.0.0
+ARG APP_INFORMATIONAL_VERSION=1.0.0
 RUN dotnet publish Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj \
     -c Release \
     -o /app/publish \
@@ -33,6 +37,10 @@ RUN dotnet publish Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj \
     /p:UseAppHost=false \
     /p:DebugType=none \
     /p:DebugSymbols=false \
+    /p:Version=${APP_VERSION} \
+    /p:AssemblyVersion=${APP_FILE_VERSION} \
+    /p:FileVersion=${APP_FILE_VERSION} \
+    /p:InformationalVersion=${APP_INFORMATIONAL_VERSION} \
     && rm -rf /app/publish/runtimes/win* /app/publish/runtimes/osx*
 
 # ============================================================

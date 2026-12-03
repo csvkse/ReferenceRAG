@@ -12,6 +12,11 @@ COPY Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj ./Host/ReferenceRAG.W
 RUN dotnet restore Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj -p:GpuBackend=universal
 
 # Stage 2: Build & Publish (prune Windows/macOS native runtimes to shrink Linux image)
+# .git is excluded from the build context, so PopulateVersionFromGit cannot run inside the container.
+# Version values are injected explicitly via build args (e.g. from deploy-linux.ps1 / CI `git describe`).
+ARG APP_VERSION=1.0.0
+ARG APP_FILE_VERSION=1.0.0.0
+ARG APP_INFORMATIONAL_VERSION=1.0.0
 COPY Infrastructure/ ./Infrastructure/
 COPY Business/ ./Business/
 COPY Host/ReferenceRAG.ApiHost/ ./Host/ReferenceRAG.ApiHost/
@@ -24,6 +29,10 @@ RUN dotnet publish Host/ReferenceRAG.WebHost/ReferenceRAG.WebHost.csproj \
     /p:UseAppHost=false \
     /p:DebugType=none \
     /p:DebugSymbols=false \
+    /p:Version=${APP_VERSION} \
+    /p:AssemblyVersion=${APP_FILE_VERSION} \
+    /p:FileVersion=${APP_FILE_VERSION} \
+    /p:InformationalVersion=${APP_INFORMATIONAL_VERSION} \
     && rm -rf /app/publish/runtimes/win* /app/publish/runtimes/osx*
 
 # ============================================================
