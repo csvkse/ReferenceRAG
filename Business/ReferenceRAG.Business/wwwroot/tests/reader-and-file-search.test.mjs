@@ -12,6 +12,7 @@ import { ReaderViewportSentinel } from '../app/services/reader/ReaderViewportSen
 import { ReaderWindowStrategy, LineChunkCache } from '../app/services/reader/ReaderWindowStrategy.js';
 import { ContinuationAction, resolveContinuationAction, shouldFocusNewChunk, shouldRestoreAnchor } from '../app/services/reader/ContinuationPolicy.js';
 import { TextLayout, resolveLineStyle, resolveGutterStyle, resolveRowStyle, splitHighlightSegments } from '../app/services/reader/TextLayoutStrategy.js';
+import { locateDocumentPassages } from '../app/services/reader/ReaderSearchEngine.js';
 import { isLineInItemRange, resolveReflowedLines } from '../app/services/reader/TextReflowStrategy.js';
 import { knowledgeBaseResponse } from '../app/views/lexical-search-template.js';
 import { extractComponentTemplate, checkExhaustiveTemplateEnum } from '../check.mjs';
@@ -21,6 +22,41 @@ import { LayoutPreferenceKey, readLayoutPreference, writeLayoutPreference } from
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+test('Indexed hits navigate by citation identity and retain the line and highlight', () => {
+    const target = SearchHitAdapter.fromRagChunk({
+        filePath: 'same.txt', startLine: 1051, endLine: 1063,
+        citationRef: { knowledgeBaseId: 'library-b', documentId: 'document-b', chunkId: 'hit' }
+    }, '验收锚点');
+    assert.deepEqual(SearchHitAdapter.toRouteLocation(target), {
+        name: 'Reader',
+        query: { kbId: 'library-b', documentId: 'document-b', line: '1051', highlight: '验收锚点', isRegex: '0' },
+        hash: '#L1051'
+    });
+});
+
+test('Document locator scopes recall, verifies coordinates, and falls back to the exact file line', async () => {
+    const document = { kbId: 'kb-a', documentId: 'doc-a' };
+    const scopedHit = { knowledgeBaseId: 'kb-a', documentId: 'doc-a', excerpt: '原句', startLine: 1, endLine: 1, channels: ['lexical'] };
+    const hits = await locateDocumentPassages({
+        query: '原句', document, signal: new AbortController().signal,
+        searchIndex: async request => {
+            assert.deepEqual(request.knowledgeBaseIds, ['kb-a']);
+            assert.deepEqual(request.documentIds, ['doc-a']);
+            return [scopedHit, { ...scopedHit, documentId: 'same-name-other-id' }];
+        },
+        readRange: async () => ['正文开头'],
+        searchLines: async () => [1060]
+    });
+    assert.deepEqual(hits.map(h => [h.startLine, h.sourceLabel]), [[1060, '文件内原文'], [null, '词法召回']]);
+
+    const firstLine = await locateDocumentPassages({
+        query: '原句', document, signal: new AbortController().signal,
+        searchIndex: async () => [scopedHit],
+        readRange: async () => ['原句'],
+        searchLines: async () => assert.fail('verified coordinates should not need fallback')
+    });
+    assert.equal(firstLine[0].startLine, 1);
+});
 test('SearchHitAdapter correctly adapts RAG chunk into ReaderNavigationTarget and Route location', () => {
     const chunk = {
         source: 'DocsSource',

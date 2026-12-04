@@ -24,6 +24,28 @@ public sealed class SingleFileLineSearchEngineTests : IDisposable
         catch { /* ignore */ }
     }
 
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public async Task ExecuteAsync_ByteScannerCountsNewlinesInRetainedOverlap(string newline)
+    {
+        const int block = 64 * 1024;
+        var path = Path.Combine(_tempDir, "overlap.txt");
+        var input = new string('x', block - newline.Length - 2) + newline + "needle" + newline + "needle";
+        await File.WriteAllTextAsync(path, input, new UTF8Encoding(false));
+
+        var literal = await SingleFileLineSearchEngine.ExecuteAsync(
+            new SingleFileLineSearchOptions(path, "needle", IsRegex: false, CaseSensitive: true));
+        var regex = await SingleFileLineSearchEngine.ExecuteAsync(
+            new SingleFileLineSearchOptions(path, "needle", IsRegex: true, CaseSensitive: true));
+
+        Assert.Equal("simd-utf8-byte", literal.StrategyUsed);
+        Assert.Equal(new[] { 2, 3 }, regex.LineNumbers);
+        Assert.Equal(regex.LineNumbers.ToArray(), literal.LineNumbers.ToArray());
+        Assert.Equal(regex.TotalOccurrences, literal.TotalOccurrences);
+        Assert.Equal(regex.TotalLinesScanned, literal.TotalLinesScanned);
+    }
+
     [Fact]
     public async Task ExecuteAsync_SimdUtf8_HandlesChunkBoundaryAndCountsOccurrences()
     {

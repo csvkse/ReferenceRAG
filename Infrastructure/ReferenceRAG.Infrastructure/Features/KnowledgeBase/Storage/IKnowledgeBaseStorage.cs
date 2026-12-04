@@ -103,6 +103,7 @@ public interface IKnowledgeBaseStore
     /// 获取当前知识库真实的物理词法与切片统计指标
     /// </summary>
     Task<KnowledgeBaseLexicalStats> GetLexicalStatsAsync(CancellationToken ct = default);
+    Task<(int Documents, int Chunks, int VectorizedChunks)> GetSearchIndexCountsAsync(CancellationToken ct = default);
 
     /// <summary>
     /// 获取当前知识库所有连接器与其下文档的路径树信息

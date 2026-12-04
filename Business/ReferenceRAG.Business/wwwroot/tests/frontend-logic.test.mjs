@@ -1,7 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {notifyDesktopReady} from '../shared/desktop-startup.js';
-import { enableLexicalSearchTemplate, knowledgeBaseRequest, knowledgeBaseResponse } from '../app/views/lexical-search-template.js';
+import { enableLexicalSearchTemplate, knowledgeBaseRequest, knowledgeBaseResponse, knowledgeBaseIndexSummary, recallChannelLabel } from '../app/views/lexical-search-template.js';
+
+test('Balanced knowledge-base search explicitly permits lexical degradation', () => {
+    const request = knowledgeBaseRequest('needle', ['allowed'], 5, 'HybridRerank');
+    assert.equal(request.mode, 'auto');
+    assert.equal(request.allowDegrade, true);
+});
+
+test('Knowledge-base index status follows selection and distinguishes unavailable counts from zero', () => {
+    const data = { accessibleKnowledgeBases: [
+        { id: 'a', enabled: true, status: 'available', isPureLexical: true, lexicalStatus: 'Ready', documentCount: 2, chunkCount: 4, vectorizedChunkCount: 0 },
+        { id: 'b', enabled: true, status: 'available', isPureLexical: false, lexicalStatus: 'Ready', embeddingSpecId: 'model-b', documentCount: 5, chunkCount: 10, vectorizedChunkCount: 0 },
+        { id: 'c', enabled: true, status: 'unavailable', documentCount: null, chunkCount: null }
+    ] };
+    assert.equal(knowledgeBaseIndexSummary(null, []), null);
+    assert.equal(knowledgeBaseIndexSummary(data, []).incomplete, true);
+    assert.equal(knowledgeBaseIndexSummary(data, []).files, 7);
+    assert.equal(knowledgeBaseIndexSummary(data, ['b']).vectorTarget, 10);
+    assert.equal(knowledgeBaseIndexSummary(data, ['b']).vectorized, 0);
+    assert.equal(knowledgeBaseIndexSummary(data, ['b']).lexicalReady, 1);
+    assert.equal(knowledgeBaseIndexSummary(data, ['c']).countsAvailable, false);
+    assert.equal(recallChannelLabel({ a: 'lexical', b: 'vector' }), '向量+词法');
+    assert.equal(recallChannelLabel({ b: 'vector' }), '向量');
+    assert.equal(recallChannelLabel({ b: 'none' }), '');
+});
 
 test('Lexical mode appears in the search template and does not render a percentage score', async () => {
     const fs = await import('node:fs');
@@ -17,11 +41,11 @@ test('Lexical mode appears in the search template and does not render a percenta
 
 test('Cross-knowledge-base search preserves selected scope and lexical mode', () => {
     assert.deepEqual(knowledgeBaseRequest('needle', ['allowed'], 5, 'Lexical'), {
-        query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, useLexicalTokenizer: true
+        query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, mode: 'lexical', allowDegrade: false
     });
     assert.deepEqual(knowledgeBaseRequest('needle', ['allowed'], 5, 'Lexical', ['books'], ['doc-a']), {
-        query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, useLexicalTokenizer: true,
-        folders: ['books'], documentIds: ['doc-a'], allowDegrade: true
+        query: 'needle', knowledgeBaseIds: ['allowed'], topK: 5, mode: 'lexical', allowDegrade: false,
+        folders: ['books'], documentIds: ['doc-a']
     });
     const mapped = knowledgeBaseResponse({ items: [{ chunkId: 'c', documentId: 'd', sourceKey: 'a.md', text: 'text', score: 12.34, scoreKind: 'BM25' }], elapsed: '00:00:00.004', earlyPruned: true }, 'Lexical');
     assert.equal(mapped.chunks[0].refId, 'c');
@@ -35,7 +59,8 @@ test('Cross-knowledge-base search preserves selected scope and lexical mode', ()
 test('Search.js template includes early pruning badge and scoreKind rendering', async () => {
     const fs = await import('node:fs');
     const source = fs.readFileSync(new URL('../app/views/Search.js', import.meta.url), 'utf8');
-    assert.match(source, /⚡ 级联极速早停 \(跳过向量推理\)/);
+    assert.match(source, /词法召回早停/);
+    assert.doesNotMatch(source, /跳过向量推理/);
     assert.match(source, /getScoreKindBadge\(chunk\.scoreKind\)/);
     assert.match(source, /formatScore\(chunk\)/);
 });
@@ -1160,7 +1185,8 @@ test('Search.js, api/index.js and lexical-search-template.js: knowledge base dyn
     const reqWithFolders = knowledgeBaseRequest('天龙八部', ['kb_123'], 10, 'Lexical', ['三联版', '新修版']);
     assert.deepEqual(reqWithFolders.folders, ['三联版', '新修版'], 'knowledgeBaseRequest must preserve folders array');
     assert.equal(reqWithFolders.query, '天龙八部');
-    assert.equal(reqWithFolders.useLexicalTokenizer, true);
+    assert.equal(reqWithFolders.mode, 'lexical');
+    assert.equal(reqWithFolders.allowDegrade, false);
 
     const reqWithoutFolders = knowledgeBaseRequest('天龙八部', ['kb_123'], 10, 'Standard');
     assert.equal(reqWithoutFolders.folders, undefined, 'knowledgeBaseRequest must not inject empty folders');

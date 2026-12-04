@@ -302,7 +302,9 @@ public sealed record TokenUsage(
 public sealed record KnowledgeBaseSearchStatusResponse(
     [property: JsonPropertyName("accessibleKnowledgeBases")] IReadOnlyList<KnowledgeBaseStatusSummary> AccessibleKnowledgeBases,
     [property: JsonPropertyName("recentJobs")] IReadOnlyList<JobDefinition> RecentJobs,
-    [property: JsonPropertyName("timestamp")] DateTime Timestamp);
+    [property: JsonPropertyName("timestamp")] DateTime Timestamp,
+    [property: JsonPropertyName("embeddingEnabled")] bool? EmbeddingEnabled,
+    [property: JsonPropertyName("rerankEnabled")] bool? RerankEnabled);
 
 /// <summary>
 /// 单个知识库状态摘要
@@ -313,6 +315,8 @@ public sealed record KnowledgeBaseStatusSummary(
     [property: JsonPropertyName("enabled")] bool Enabled,
     [property: JsonPropertyName("isPureLexical")] bool IsPureLexical,
     [property: JsonPropertyName("embeddingSpecId")] string EmbeddingSpecId,
-    [property: JsonPropertyName("documentCount")] int DocumentCount,
-    [property: JsonPropertyName("chunkCount")] int ChunkCount,
-    [property: JsonPropertyName("lexicalReady")] bool LexicalReady);
+    [property: JsonPropertyName("documentCount")] int? DocumentCount,
+    [property: JsonPropertyName("chunkCount")] int? ChunkCount,
+    [property: JsonPropertyName("vectorizedChunkCount")] int? VectorizedChunkCount,
+    [property: JsonPropertyName("lexicalStatus")] LexicalIndexStatus? LexicalStatus,
+    [property: JsonPropertyName("status")] string Status);

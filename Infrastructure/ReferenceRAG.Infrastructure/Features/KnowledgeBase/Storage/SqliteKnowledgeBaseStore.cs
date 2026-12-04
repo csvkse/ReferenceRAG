@@ -363,6 +363,23 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         return new IndexManifest(KnowledgeBaseId, 1, 1, 1, 1, null, null, 1, 0, DateTime.UtcNow);
     }
 
+    public async Task<(int Documents, int Chunks, int VectorizedChunks)> GetSearchIndexCountsAsync(
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection(readOnly: true);
+        using var command = conn.CreateCommand();
+        command.CommandText = """
+            SELECT (SELECT COUNT(*) FROM documents),
+                   (SELECT COUNT(*) FROM chunks WHERE enabled = 1),
+                   (SELECT COUNT(*) FROM chunk_vectors v CROSS JOIN chunks c
+                    WHERE c.id = v.chunk_id AND c.enabled = 1)
+            """;
+        using var reader = await command.ExecuteReaderAsync(ct);
+        await reader.ReadAsync(ct);
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2));
+    }
+
     public async Task<KnowledgeBaseLexicalStats> GetLexicalStatsAsync(CancellationToken ct = default)
     {
         await InitializeAsync(ct);
@@ -2281,7 +2298,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             {
                 if (!request.AllowDegrade)
                 {
-                    throw new InvalidOperationException("知识库存在未向量化分块，禁止向量检索。");
+                    throw new IncompleteVectorCoverageException();
                 }
                 hasVectorCoverage = false;
                 isDegraded = true;
@@ -2363,7 +2380,9 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     KnowledgeBaseId, readRevision, contentGeneration, vectorGeneration,
                     bm25Items.Take(request.TopK).ToList(),
                     Degraded: isDegraded, DegradationReason: degradeReason, EarlyPruned: true,
-                    UsedRecallFloor: usedRecallFloorHit);
+                    UsedRecallFloor: usedRecallFloorHit,
+                    ExecutedChannels: RecallChannel.Lexical,
+                    VectorCoverageIncomplete: !hasVectorCoverage);
             }
         }
 
@@ -2409,7 +2428,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         }
 
         // 2. 向量相似度召回 (优先尝试连续内存硬件 SIMD 投影池加速)
-        if (hasVectorCoverage && request.QueryVector != null && request.QueryVector.Length > 0)
+        var useVectorRecall = hasVectorCoverage && request.QueryVector is { Length: > 0 };
+        if (useVectorRecall && request.QueryVector is { } queryVector)
         {
             try
             {
@@ -2418,7 +2438,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 {
                     await EnsureTensorProjectionPoolLoadedAsync(conn, tx, vectorGeneration, ct);
                     var pool = InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId);
-                    pool.TryScanSimd(request.QueryVector.AsSpan(), request.ConnectorId, effectiveSimdAuth, request.TopK, out simdItems);
+                    pool.TryScanSimd(queryVector.AsSpan(), request.ConnectorId, effectiveSimdAuth, request.TopK, out simdItems);
                 }
                 if (simdItems.Count > 0)
                 {
@@ -2458,7 +2478,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         var headingPath = reader.IsDBNull(10) ? null : reader.GetString(10);
 
                         var docVec = BytesToFloats(blob);
-                        var sim = CosineSimilarity(request.QueryVector.AsSpan(), docVec.AsSpan());
+                        var sim = CosineSimilarity(queryVector.AsSpan(), docVec.AsSpan());
                         if (sim > 0.0)
                         {
                             vectorItems.Add(new RecallItem(
@@ -2507,7 +2527,10 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         return new RecallSnapshot(
             KnowledgeBaseId, readRevision, contentGeneration, vectorGeneration, finalItems,
             Degraded: isDegraded, DegradationReason: degradeReason,
-            UsedRecallFloor: usedRecallFloorHit);
+            UsedRecallFloor: usedRecallFloorHit,
+            ExecutedChannels: (useLexicalRecall ? RecallChannel.Lexical : RecallChannel.None)
+                | (useVectorRecall ? RecallChannel.Vector : RecallChannel.None),
+            VectorCoverageIncomplete: !hasVectorCoverage);
 
     }
 

@@ -45,6 +45,7 @@ api.interceptors.response.use((response) => {
     }
     return response;
 }, (error) => {
+    if (axios.isCancel(error)) return Promise.reject(error);
     console.error('API Error:', error.response?.data || error.message);
     // 401 未授权，跳转登录页
     if (error.response?.status === 401) {
@@ -59,9 +60,8 @@ api.interceptors.response.use((response) => {
 });
 // AI Query
 export const aiQueryApi = {
-    query: (data) => api.post('/ai/query', data),
-    drilldown: (data) => api.post('/ai/drill-down', data),
-    getSearchStatus: () => api.get('/ai/status')
+    query: (data, config) => api.post('/ai/query', data, config),
+    drilldown: (data) => api.post('/ai/drill-down', data)
 };
 // Dashboard API removed — use indexApi.getSummary() + sourcesApi.getAll()
 // Sources
@@ -498,8 +498,8 @@ export const knowledgeBasesApi = {
 
 // 跨知识库受控单轨检索与证据链 API
 export const knowledgeBaseSearchApi = {
-    search: (data) => api.post('/knowledge-base-search', data),
-    getStatus: () => api.get('/knowledge-base-search/status'),
+    search: (data, config) => api.post('/knowledge-base-search', data, config),
+    getStatus: (config) => api.get('/knowledge-base-search/status', config),
     readEvidence: (data) => api.post('/knowledge-evidence/read', data),
     answer: (data) => api.post('/knowledge-answers', data)
 };

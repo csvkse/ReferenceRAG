@@ -420,7 +420,12 @@ public sealed record RecallSnapshot(
     string? DegradationReason = null,
     bool EarlyPruned = false,
     /// <summary>本次召回是否触发了「召回地板」（宽松兜底）层，供上层透出给前端提示。</summary>
-    bool UsedRecallFloor = false);
+    bool UsedRecallFloor = false,
+    RecallChannel ExecutedChannels = RecallChannel.None,
+    bool VectorCoverageIncomplete = false);
+
+public sealed class IncompleteVectorCoverageException() :
+    InvalidOperationException("知识库存在未向量化分块，禁止向量检索。");
 
 /// <summary>
 /// 知识库索引 Manifest（保存在 kb.db 内部）

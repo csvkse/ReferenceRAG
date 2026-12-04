@@ -417,20 +417,21 @@ public class AIQueryController : ControllerBase
             {
                 try
                 {
-                    var kbs = await catalog.ListKnowledgeBasesAsync(HttpContext?.RequestAborted ?? default);
+                    var ct = HttpContext?.RequestAborted ?? default;
+                    var kbs = await catalog.ListKnowledgeBasesAsync(ct);
                     int kbLexicalDocs = 0;
                     int kbTotalDocs = 0;
                     foreach (var kb in kbs.Where(k => k.Enabled))
                     {
                         if (!await kbStorage.ExistsAsync(kb.Id)) continue;
-                        await using var lease = await kbStorage.AcquireLeaseAsync(kb.Id, ReferenceRAG.Core.Features.KnowledgeBase.Domain.StorageAccess.ReadOnly);
-                        var lexStats = await lease.Store.GetLexicalStatsAsync();
-                        kbTotalDocs += lexStats.TotalDocuments;
-                        var lexStatus = await lease.Store.GetLexicalIndexStatusAsync();
+                        await using var lease = await kbStorage.AcquireLeaseAsync(kb.Id, ReferenceRAG.Core.Features.KnowledgeBase.Domain.StorageAccess.ReadOnly, ct);
+                        var (documents, _, _) = await lease.Store.GetSearchIndexCountsAsync(ct);
+                        kbTotalDocs += documents;
+                        var lexStatus = await lease.Store.GetLexicalIndexStatusAsync(ct);
                         if (lexStatus.Status == ReferenceRAG.Core.Features.KnowledgeBase.Domain.LexicalIndexStatus.Ready ||
                             lexStatus.IndexedCount > 0)
                         {
-                            kbLexicalDocs += lexStats.TotalDocuments > 0 ? lexStats.TotalDocuments : lexStatus.IndexedCount;
+                            kbLexicalDocs += documents > 0 ? documents : Math.Max(0, lexStatus.IndexedCount);
                         }
                     }
 
@@ -444,7 +445,7 @@ public class AIQueryController : ControllerBase
                         response.TotalFiles = kbTotalDocs;
                     }
                 }
-                catch (Exception kbEx)
+                catch (Exception kbEx) when (kbEx is not OperationCanceledException)
                 {
                     _logger.LogDebug(kbEx, "聚合多知识库词法状态失败，保留旧版统计");
                 }
@@ -452,7 +453,7 @@ public class AIQueryController : ControllerBase
 
             return Ok(response);
         }
-        catch (Exception ex)
+        catch (Exception ex) when (ex is not OperationCanceledException)
         {
             _logger.LogError(ex, "获取搜索状态失败");
             return StatusCode(500, new { error = "获取搜索状态失败" });

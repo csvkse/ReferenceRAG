@@ -302,7 +302,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         throw;
                     }
                     isDegraded = true;
-                    degradationReason = $"向量模型异常，已降级为词法检索 ({ex.Message})";
+                    _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败，降级为词法检索");
+                    degradationReason = "向量模型异常，已降级为词法检索";
                 }
             }
         }
@@ -318,12 +319,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         {
             var recallSpan = TimingScope.Begin("kb.recall", SpanCategory.Io, "知识库召回");
             recallSpan.AddAttribute("kbId", kbId);
+            var plannedChannels = new List<string>();
             try
             {
                 var kbDef = kbDefs[kbId];
                 var isKbPureLexical = kbDef.IsPureLexical || string.Equals(kbDef.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase);
 
-                var plannedChannels = new List<string>();
                 if (isKbPureLexical)
                 {
                     plannedChannels.Add("lexical");
@@ -398,7 +399,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
                         DocumentIds: documentIds,
                         PathPrefix: documentIds == null ? null : request.PathPrefix,
-                        VectorOnly: documentIds != null && !kbUseLexical && kbQueryVector is { Length: > 0 }
+                        VectorOnly: !kbUseLexical && kbQueryVector is { Length: > 0 }
                     ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
 
                     if (auth != null || documentIds != null)
@@ -412,16 +413,14 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     }
 
                     var completedChannels = new List<string>();
-                    if (snapshot.Items.Any(i => i.Channels.HasFlag(RecallChannel.Lexical))) completedChannels.Add("lexical");
-                    if (snapshot.Items.Any(i => i.Channels.HasFlag(RecallChannel.Vector))) completedChannels.Add("vector");
-                    if (completedChannels.Count == 0)
-                    {
-                        completedChannels.AddRange(plannedChannels);
-                    }
+                    if (snapshot.ExecutedChannels.HasFlag(RecallChannel.Lexical)) completedChannels.Add("lexical");
+                    if (snapshot.ExecutedChannels.HasFlag(RecallChannel.Vector)) completedChannels.Add("vector");
 
                     recallSpan.SetOutput(snapshot.Items.Count);
                     if (snapshot.Degraded) recallSpan.SetDetail(snapshot.DegradationReason ?? "降级");
-                    return (KbId: kbId, Success: true, Snapshot: (RecallSnapshot?)snapshot, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)completedChannels, ReasonCode: (string?)null);
+                    var reasonCode = snapshot.VectorCoverageIncomplete ? "vector_coverage_incomplete"
+                        : snapshot.Degraded ? "index_degraded" : null;
+                    return (KbId: kbId, Success: true, Snapshot: (RecallSnapshot?)snapshot, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)completedChannels, ReasonCode: reasonCode);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -435,9 +434,10 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             }
             catch (Exception ex)
             {
-                recallSpan.Fail(ex);
+                var reasonCode = ex is IncompleteVectorCoverageException ? "vector_coverage_incomplete" : "recall_failed";
+                recallSpan.SetDetail(reasonCode);
                 _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 知识库 {KbId} 召回异常", kbId);
-                return (KbId: kbId, Success: false, Snapshot: (RecallSnapshot?)null, PlannedChannels: (IReadOnlyList<string>)new[] { "lexical" }, CompletedChannels: (IReadOnlyList<string>)Array.Empty<string>(), ReasonCode: ex.Message);
+                return (KbId: kbId, Success: false, Snapshot: (RecallSnapshot?)null, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)Array.Empty<string>(), ReasonCode: reasonCode);
             }
             finally
             {
@@ -461,7 +461,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             if (r.Success && r.Snapshot != null)
             {
                 snapshots.Add(r.Snapshot);
-                var status = r.CompletedChannels.Count >= r.PlannedChannels.Count ? "success" : "partial";
+                var status = !r.Snapshot.Degraded && (r.Snapshot.EarlyPruned ||
+                    r.PlannedChannels.All(r.CompletedChannels.Contains)) ? "success" : "partial";
                 executions.Add(new KnowledgeBaseExecutionRecord(r.KbId, r.PlannedChannels, r.CompletedChannels, status, r.ReasonCode));
             }
             else
@@ -701,75 +702,71 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         SearchCaller? caller = null,
         CancellationToken ct = default)
     {
-        var allKbs = await _catalog.ListKnowledgeBasesAsync(ct);
-        var allowedKbSet = caller?.AuthorizedKnowledgeBaseIds != null && !caller.IsAdmin
+        var allowedKbSet = caller?.AuthorizedKnowledgeBaseIds != null
             ? new HashSet<string>(caller.AuthorizedKnowledgeBaseIds, StringComparer.OrdinalIgnoreCase)
             : null;
-
-        var accessibleKbs = new List<KnowledgeBaseDefinition>();
-        if (allowedKbSet != null)
-        {
-            accessibleKbs = allKbs.Where(k => allowedKbSet.Contains(k.Id)).ToList();
-        }
-        else if (caller?.AuthorizedSourceNames != null)
-        {
-            accessibleKbs = (await ListAccessibleKnowledgeBasesAsync(caller.AuthorizedSourceNames, ct)).ToList();
-        }
-        else
-        {
-            accessibleKbs = allKbs.ToList();
-        }
+        var restrictedSources = caller?.AuthorizedSourceNames;
+        var accessibleKbs = restrictedSources == null
+            ? await _catalog.ListKnowledgeBasesAsync(ct)
+            : await ListAccessibleKnowledgeBasesAsync(restrictedSources, ct);
 
         var summaries = new List<KnowledgeBaseStatusSummary>();
-        foreach (var kb in accessibleKbs)
+        foreach (var kb in accessibleKbs.Where(k => k.Enabled && (allowedKbSet == null || allowedKbSet.Contains(k.Id))))
         {
+            var summary = new KnowledgeBaseStatusSummary(kb.Id, kb.Name, kb.Enabled,
+                kb.IsPureLexical || string.Equals(kb.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase),
+                kb.EmbeddingSpecId, null, null, null, null, "unavailable");
+            if (restrictedSources != null)
+            {
+                summaries.Add(summary with { Status = "restricted" });
+                continue;
+            }
+
             try
             {
+                ct.ThrowIfCancellationRequested();
+                if (!await _storageManager.ExistsAsync(kb.Id, ct))
+                {
+                    summaries.Add(summary);
+                    continue;
+                }
                 await using var lease = await _storageManager.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly, ct);
                 var lexicalStatus = await lease.Store.GetLexicalIndexStatusAsync(ct);
-                var stats = await lease.Store.GetLexicalStatsAsync(ct);
-                summaries.Add(new KnowledgeBaseStatusSummary(
-                    Id: kb.Id,
-                    Name: kb.Name,
-                    Enabled: kb.Enabled,
-                    IsPureLexical: kb.IsPureLexical || string.Equals(kb.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase),
-                    EmbeddingSpecId: kb.EmbeddingSpecId,
-                    DocumentCount: stats.TotalDocuments,
-                    ChunkCount: stats.TotalChunks,
-                    LexicalReady: lexicalStatus.Status is LexicalIndexStatus.Ready or LexicalIndexStatus.Empty
-                ));
+                var (documents, chunks, vectorized) = await lease.Store.GetSearchIndexCountsAsync(ct);
+                summaries.Add(summary with
+                {
+                    DocumentCount = documents,
+                    ChunkCount = chunks,
+                    VectorizedChunkCount = vectorized,
+                    LexicalStatus = lexicalStatus.Status,
+                    Status = "available"
+                });
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 获取知识库 {KbId} 状态失败", kb.Id);
-                summaries.Add(new KnowledgeBaseStatusSummary(
-                    Id: kb.Id,
-                    Name: kb.Name,
-                    Enabled: kb.Enabled,
-                    IsPureLexical: kb.IsPureLexical || string.Equals(kb.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase),
-                    EmbeddingSpecId: kb.EmbeddingSpecId,
-                    DocumentCount: 0,
-                    ChunkCount: 0,
-                    LexicalReady: false
-                ));
+                summaries.Add(summary);
             }
         }
 
         IReadOnlyList<JobDefinition> recentJobs = Array.Empty<JobDefinition>();
-        if (caller == null || caller.IsAdmin)
+        if (restrictedSources == null && (caller == null || caller.IsAdmin))
         {
             try
             {
                 var jobs = await _catalog.ListJobsAsync(ct: ct);
-                recentJobs = jobs.Take(20).ToList();
+                recentJobs = jobs.Where(j => allowedKbSet == null || allowedKbSet.Contains(j.KnowledgeBaseId))
+                    .Take(20).ToList();
             }
-            catch (Exception ex)
+            catch (Exception ex) when (ex is not OperationCanceledException)
             {
                 _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 获取最近作业失败");
             }
         }
 
-        return new KnowledgeBaseSearchStatusResponse(summaries, recentJobs, DateTime.UtcNow);
+        var config = _configManager?.Load();
+        return new KnowledgeBaseSearchStatusResponse(summaries, recentJobs, DateTime.UtcNow,
+            config?.Indexing.EmbeddingEnabled, config?.Rerank.Enabled);
     }
 
     public async Task<IReadOnlyList<KnowledgeBaseDefinition>> ListAccessibleKnowledgeBasesAsync(

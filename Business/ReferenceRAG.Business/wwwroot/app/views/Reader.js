@@ -10,7 +10,7 @@ import {
     CloseOutline, OpenOutline, ArrowDownOutline, SearchOutline
 } from '@vicons/ionicons5';
 import { marked } from 'marked';
-import { documentReaderApi, fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, bm25IndexApi, nerCurationApi } from '/app/api/index.js';
+import { documentReaderApi, fileSystemApi, sourcesApi, graphApi, knowledgeBaseSearchApi, nerCurationApi } from '/app/api/index.js';
 import { ReaderStateMachine, ReaderState } from '/app/services/reader/ReaderStateMachine.js';
 import { EntityHoverService } from '/app/services/reader/EntityHoverService.js';
 import { ReaderTier, ReaderStrategyFactory, ViewerMode, TIER_LIMITS } from '/app/services/reader/ReaderViewerStrategy.js';
@@ -33,7 +33,7 @@ import {
 import {
     ReflowMode, ReflowState, resolveReflowedLines, findReflowedLineIndex, isLineInItemRange
 } from '/app/services/reader/TextReflowStrategy.js';
-import { ReaderSearchEngine, EntityTypeLabels, resolveEntityMeta } from '/app/services/reader/ReaderSearchEngine.js';
+import { ReaderSearchEngine, EntityTypeLabels, resolveEntityMeta, locateDocumentPassages } from '/app/services/reader/ReaderSearchEngine.js';
 import { createDictionaryMatcher, buildSegments } from '/app/services/reader/matching/DictionaryMatcher.js';
 import { normalizeDictionaryEntries, mergeEntryWithSource } from '/app/services/reader/matching/DictionaryStore.js';
 import { HighlightController } from '/app/services/reader/matching/HighlightController.js';
@@ -890,90 +890,52 @@ const component = /*@__PURE__*/ _defineComponent({
             }
         };
 
-        // 文档内语义搜索 (责任链三层降级：语义向量 -> BM25 词法 -> 单文件上下文兜底)
         const semanticQuery = ref('');
         const semanticSearching = ref(false);
         const semanticHits = ref([]);
-        const handleSemanticSearch = async () => {
-            const q = semanticQuery.value.trim();
-            if (!q) return;
-            semanticSearching.value = true;
+        let semanticRequest = null;
+        const cancelSemanticSearch = () => {
+            semanticRequest?.abort();
+            semanticRequest = null;
+            semanticSearching.value = false;
             semanticHits.value = [];
+        };
+        const handleSemanticSearch = async () => {
+            const query = semanticQuery.value.trim();
+            const path = currentPath.value;
+            if (!query || !path) return;
+            cancelSemanticSearch();
+            const document = currentDocument.value;
+            const controller = new AbortController();
+            semanticRequest = controller;
+            semanticSearching.value = true;
+            const config = { signal: controller.signal };
+            const sourcePath = /^[A-Za-z]:[/\\]|^\//.test(currentSource.value) ? currentSource.value : '';
             try {
-                // Tier 1: 语义/混合检索
-                try {
-                    const res = await knowledgeBaseSearchApi.search({
-                        query: q,
-                        topK: 6,
-                        mode: 'hybrid',
-                        folders: currentPath.value ? [currentPath.value] : []
-                    });
-                    const hits = res.data?.hits || [];
-                    if (hits.length > 0) {
-                        semanticHits.value = hits.map(h => ({
-                            chunkId: h.chunkId,
-                            startLine: h.startLine || 1,
-                            endLine: h.endLine || (h.startLine || 1),
-                            score: h.score,
-                            sourceLabel: '语义向量',
-                            text: h.excerpt || h.content || ''
-                        }));
-                        return;
+                const hits = await locateDocumentPassages({
+                    query, document, signal: controller.signal,
+                    searchIndex: async request => (await knowledgeBaseSearchApi.search(request, config)).data?.hits ?? [],
+                    readRange: async (start, end) => (await documentReaderApi.readRange(
+                        document, start, end, selectedEncoding.value, config)).data?.lines ?? [],
+                    searchLines: async pattern => {
+                        const request = { pattern, isRegex: false, caseSensitive: true, maxMatches: 6 };
+                        const response = document
+                            ? await documentReaderApi.searchLines(document, request, config)
+                            : await fileSystemApi.searchLines({ ...request, path, sourcePath }, config);
+                        if (!response.data?.success) throw new Error('全文检索失败');
+                        return response.data.lineNumbers ?? [];
                     }
-                } catch (vecErr) {
-                    console.debug('[SemanticFallback] 向量检索不可用，降级 BM25:', vecErr?.message);
-                }
-
-                // Tier 2: BM25 词法检索兜底
-                try {
-                    const bmRes = await bm25IndexApi.search(q, 6);
-                    const bmItems = (bmRes.data?.results || []).filter(item =>
-                        !fileName.value || (item.filePath || '').includes(fileName.value)
-                    );
-                    if (bmItems.length > 0) {
-                        semanticHits.value = bmItems.map(item => ({
-                            chunkId: item.chunkId || item.id,
-                            startLine: item.startLine || 1,
-                            endLine: item.endLine || (item.startLine || 1),
-                            score: item.score ? Math.min(1, item.score / 10) : null,
-                            sourceLabel: 'BM25词法',
-                            text: item.content || item.snippet || ''
-                        }));
-                        return;
-                    }
-                } catch (bmErr) {
-                    console.debug('[SemanticFallback] BM25 不可用，降级单文件词法聚合:', bmErr?.message);
-                }
-
-                // Tier 3: 单文件词法上下文聚合（内存 + 空格分词）
-                const terms = q.split(/\s+/).filter(t => t.length >= 1);
-                const lines = fileLines.value || [];
-                const matchedLines = new Set();
-                for (const t of terms) {
-                    const m = ReaderSearchEngine.findKeywordMatches(lines, t, false, 30);
-                    m.forEach(hit => matchedLines.add(hit.line));
-                }
-
-                if (matchedLines.size > 0) {
-                    const sorted = Array.from(matchedLines).sort((a, b) => a - b).slice(0, 6);
-                    semanticHits.value = sorted.map(lineNum => {
-                        const startL = Math.max(1, lineNum - 1);
-                        const endL = Math.min(totalLines.value || lineNum + 2, lineNum + 2);
-                        const snippet = lines.filter(l => l.line >= startL && l.line <= endL).map(l => l.text).join(' ');
-                        return {
-                            chunkId: `local-${lineNum}`,
-                            startLine: startL,
-                            endLine: endL,
-                            score: null,
-                            sourceLabel: '全文兜底',
-                            text: snippet
-                        };
-                    });
-                } else {
-                    message.info('当前文档未匹配到相关段落');
-                }
+                });
+                if (semanticRequest !== controller) return;
+                semanticHits.value = hits;
+                if (hits.length === 0) message.info('当前文档未匹配到相关段落');
+            } catch {
+                if (semanticRequest === controller) message.warning('当前文档检索失败');
             } finally {
-                semanticSearching.value = false;
+                if (semanticRequest === controller) {
+                    semanticRequest = null;
+                    semanticSearching.value = false;
+                }
             }
         };
 
@@ -2019,6 +1981,7 @@ const component = /*@__PURE__*/ _defineComponent({
 
         // 核心加载函数 (自适应双轨分级管道)
         const loadFile = async (path, source = '', targetLineNum = 1, highlight = '', isRegex = false, targetHeading = '', document = null) => {
+            cancelSemanticSearch();
             if (!path) return;
             const cleanSource = (source && source !== path) ? source : '';
             const cleanHeading = String(targetHeading || '').trim();
@@ -2263,7 +2226,8 @@ const component = /*@__PURE__*/ _defineComponent({
         const loadRouteFile = (query) => {
             if (typeof query?.kbId === 'string' && typeof query?.documentId === 'string') {
                 const { kbId, documentId } = query;
-                return loadFile(`kb:/${encodeURIComponent(kbId)}/${encodeURIComponent(documentId)}`, '', 1, '', false, '', { kbId, documentId });
+                return loadFile(`kb:/${encodeURIComponent(kbId)}/${encodeURIComponent(documentId)}`,
+                    '', query.line || 1, query.highlight || '', parseIsRegex(query), query.heading || '', { kbId, documentId });
             }
             if (query?.path)
                 return loadFile(query.path, query.source || '', query.line || 1, query.highlight || '', parseIsRegex(query), query.heading || '');
@@ -2357,6 +2321,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         onUnmounted(() => {
+            cancelSemanticSearch();
             documentLoad?.abort();
             if (pagedProgressTimer) {
                 clearTimeout(pagedProgressTimer);
@@ -2372,6 +2337,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         onDeactivated(() => {
+            cancelSemanticSearch();
             if (!currentDocument.value) return;
             documentLoad?.abort();
             stateMachine.abortPending();
@@ -2991,15 +2957,13 @@ component.template = `
                 <div
                   v-for="(hit, sIdx) in semanticHits"
                   :key="sIdx"
-                  style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px; cursor: pointer"
-                  :style="{ background: targetLine >= hit.startLine && targetLine <= hit.endLine ? 'rgba(24, 160, 88, 0.08)' : 'transparent' }"
-                  @click="handleSemanticHitClick(hit)"
+                  style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px"
                 >
                   <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
-                    <n-tag size="tiny" type="success">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-tag>
+                    <n-button v-if="hit.startLine" size="tiny" text type="primary" @click="handleSemanticHitClick(hit)">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-button>
+                    <n-text v-else depth="3">行号未验证</n-text>
                     <n-space align="center" :size="4">
                       <n-tag v-if="hit.sourceLabel" size="tiny" type="info" :bordered="false">{{ hit.sourceLabel }}</n-tag>
-                      <n-tag v-if="hit.score" size="tiny" :bordered="false">{{ (hit.score * 100).toFixed(0) }}%</n-tag>
                     </n-space>
                   </div>
                   <div style="font-size: 12px; line-height: 1.4; color: inherit; opacity: 0.85; max-height: 52px; overflow: hidden; text-overflow: ellipsis; flex-shrink: 0">
@@ -3151,11 +3115,12 @@ component.template = `
                   <div
                     v-for="(hit, sIdx) in semanticHits"
                     :key="sIdx"
-                    style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px; cursor: pointer"
-                    @click="handleSemanticHitClick(hit)"
+                    style="border: 1px solid rgba(128,128,128,0.2); border-radius: 4px; padding: 8px"
                   >
                     <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px">
-                      <n-tag size="tiny" type="success">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-tag>
+                      <n-button v-if="hit.startLine" size="tiny" text type="primary" @click="handleSemanticHitClick(hit)">第 {{ hit.startLine }} ~ {{ hit.endLine }} 行</n-button>
+                      <n-text v-else depth="3">行号未验证</n-text>
+                      <n-tag v-if="hit.sourceLabel" size="tiny" type="info" :bordered="false">{{ hit.sourceLabel }}</n-tag>
                     </div>
                     <div style="font-size: 12px; line-height: 1.4; opacity: 0.85">
                       {{ hit.text }}

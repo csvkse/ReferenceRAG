@@ -27,6 +27,59 @@ export function resolveEntityMeta(type = 'TERM') {
     return EntityTypeLabels[key] || EntityTypeLabels[EntityType.TERM];
 }
 
+export async function locateDocumentPassages({ query, document, searchIndex, searchLines, readRange, signal }) {
+    const normalize = value => value.replace(/\s+/g, ' ').trim();
+    const hits = [];
+    if (document) {
+        try {
+            const candidates = await searchIndex({
+                query, topK: 6, mode: 'auto', allowDegrade: true,
+                knowledgeBaseIds: [document.kbId], documentIds: [document.documentId]
+            });
+            signal.throwIfAborted();
+            for (const hit of candidates) {
+                if (hit.knowledgeBaseId !== document.kbId || hit.documentId !== document.documentId) continue;
+                const text = normalize(hit.excerpt || '');
+                if (!text) continue;
+                const { startLine, endLine } = hit;
+                let verified = false;
+                if (Number.isSafeInteger(startLine) && Number.isSafeInteger(endLine) &&
+                    startLine > 0 && endLine >= startLine && endLine - startLine < 200) {
+                    try {
+                        const lines = await readRange(startLine, endLine);
+                        verified = normalize(lines.join('\n')).includes(text);
+                    } catch {
+                        signal.throwIfAborted();
+                    }
+                }
+                signal.throwIfAborted();
+                const channels = hit.channels ?? [];
+                const lexical = channels.includes('lexical');
+                const vector = channels.includes('vector');
+                hits.push({
+                    text: hit.excerpt, startLine: verified ? startLine : null, endLine: verified ? endLine : null,
+                    sourceLabel: lexical && vector ? '混合召回' : vector ? '向量召回' : lexical ? '词法召回' : ''
+                });
+            }
+        } catch {
+            signal.throwIfAborted();
+        }
+    }
+    if (hits.some(hit => hit.startLine !== null)) return hits;
+
+    try {
+        const lines = await searchLines(query);
+        signal.throwIfAborted();
+        const exact = lines.filter(line => Number.isSafeInteger(line) && line > 0)
+            .map(line => ({ startLine: line, endLine: line, text: query, sourceLabel: '文件内原文' }));
+        return [...exact, ...hits].slice(0, 6);
+    } catch (error) {
+        signal.throwIfAborted();
+        if (hits.length === 0) throw error;
+        return hits;
+    }
+}
+
 export class ReaderSearchEngine {
     /**
      * 在行列表集合中高效执行内存关键字/正则搜索

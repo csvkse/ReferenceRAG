@@ -115,6 +115,7 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
     {
         patternBytes = Array.Empty<byte>();
         if (options.IsRegex || encoding.CodePage != Encoding.UTF8.CodePage) return false;
+        if (options.Pattern.AsSpan().IndexOfAny('\r', '\n') >= 0) return false;
         if (!options.CaseSensitive && ContainsAsciiLetter(options.Pattern)) return false;
 
         patternBytes = Encoding.UTF8.GetBytes(options.Pattern);
@@ -150,17 +151,37 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
         int currentLine = 1;
         int totalOccurrences = 0;
         int carryLen = 0;
+        int consumedMatchBytes = 0;
         bool truncated = false;
         bool hasAnyByte = false;
+        bool finalByteIsLineBreak = false;
+        bool previousIsCr = false;
         int lastRecordedLine = -1;
+
+        void CountLineBreaks(ReadOnlySpan<byte> span)
+        {
+            while (!span.IsEmpty)
+            {
+                int next = span.IndexOfAny((byte)'\r', (byte)'\n');
+                if (next < 0)
+                {
+                    previousIsCr = false;
+                    return;
+                }
+                bool isCr = span[next] == '\r';
+                if (isCr || next > 0 || !previousIsCr) currentLine++;
+                previousIsCr = isCr;
+                span = span[(next + 1)..];
+            }
+        }
 
         try
         {
             fs.Position = bomOffset;
             while (!ct.IsCancellationRequested)
             {
-                int bytesRead = await fs.ReadAsync(buffer.AsMemory(carryLen, chunkSize), ct);
-                if (bytesRead == 0) break;
+                int bytesRead = await fs.ReadAtLeastAsync(buffer.AsMemory(carryLen, chunkSize), chunkSize, false, ct);
+                if (bytesRead == 0 && carryLen == 0) break;
                 hasAnyByte = true;
 
                 int totalLen = carryLen + bytesRead;
@@ -169,8 +190,9 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
                 int scanLimit = isLastChunk ? totalLen : Math.Max(0, totalLen - overlap);
                 var scanSpan = buffer.AsSpan(0, totalLen);
 
-                int cursor = 0;
-                int newlineCursor = carryLen; // carry 部分已在上一块统计过 \n，避免重复计行
+                int cursor = consumedMatchBytes;
+                int newlineCursor = 0;
+                finalByteIsLineBreak = scanSpan[^1] is (byte)'\r' or (byte)'\n';
 
                 while (cursor < scanLimit)
                 {
@@ -183,11 +205,10 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
                     // 统计从 newlineCursor 到 matchPos 之间新增的 \n 数量
                     if (matchPos > newlineCursor)
                     {
-                        currentLine += scanSpan[newlineCursor..matchPos].Count((byte)'\n');
+                        CountLineBreaks(scanSpan[newlineCursor..matchPos]);
                         newlineCursor = matchPos;
                     }
 
-                    totalOccurrences++;
                     if (lastRecordedLine == currentLine)
                     {
                         lineHitCounts[^1]++;
@@ -204,6 +225,7 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
                         lastRecordedLine = currentLine;
                     }
 
+                    totalOccurrences++;
                     cursor = matchPos + patLen;
                 }
 
@@ -211,12 +233,13 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
 
                 if (scanLimit > newlineCursor)
                 {
-                    currentLine += scanSpan[newlineCursor..scanLimit].Count((byte)'\n');
+                    CountLineBreaks(scanSpan[newlineCursor..scanLimit]);
                 }
 
                 if (isLastChunk) break;
 
                 carryLen = totalLen - scanLimit;
+                consumedMatchBytes = Math.Max(0, cursor - scanLimit);
                 if (carryLen > 0)
                 {
                     Buffer.BlockCopy(buffer, scanLimit, buffer, 0, carryLen);
@@ -229,7 +252,7 @@ public sealed class SimdUtf8ByteSearchStrategy : IFileLineSearchStrategy
         }
 
         sw.Stop();
-        int totalLinesScanned = hasAnyByte ? currentLine : 0;
+        int totalLinesScanned = hasAnyByte ? currentLine - (finalByteIsLineBreak && !truncated ? 1 : 0) : 0;
         return new SingleFileLineSearchResult(
             Success: true,
             ErrorMessage: null,

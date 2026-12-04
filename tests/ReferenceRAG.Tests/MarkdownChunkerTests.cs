@@ -13,6 +13,26 @@ public class MarkdownChunkerTests
         _chunker = new MarkdownChunker();
     }
 
+    [Theory]
+    [InlineData("\n")]
+    [InlineData("\r\n")]
+    public void LongParagraph_PreservesPhysicalLinesAfterSentenceSplits(string newline)
+    {
+        var lines = Enumerable.Range(1, 125)
+            .Select(i => $"第 {i} 行有两个句子。填充文本用于触发分块。")
+            .ToArray();
+        lines[98] = "第九十九行有唯一锚点。它的位置必须保留。";
+        var chunks = _chunker.Chunk(string.Join(newline, lines), new ChunkingOptions
+        {
+            Mode = "Fixed", MaxTokens = 75, MinTokens = 5, OverlapTokens = 0
+        });
+
+        var hit = Assert.Single(chunks.Where(c => c.Content.Contains("唯一锚点", StringComparison.Ordinal)));
+        Assert.InRange(99, hit.StartLine, hit.EndLine);
+        Assert.InRange(hit.EndLine - hit.StartLine, 0, 5);
+        Assert.Equal(1, chunks[0].StartLine);
+    }
+
     [Fact]
     public void Chunk_WithEmptyContent_ReturnsAtLeastOneChunk()
     {

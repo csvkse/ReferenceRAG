@@ -26,7 +26,7 @@ export function enableLexicalSearchTemplate(template) {
         // 宽松兜底提示：地板层结果与精确命中在界面上完全一样，必须显式区分，
         // 否则用户会把"回落虚词"的结果当成真的匹配到了自己的查询。
         .replace('<n-tag size="small">耗时 {{ searchResponse.stats.durationMs }}ms</n-tag>',
-            '<n-tag v-if="searchResponse.noMatch" type="error" size="small" round :title="searchResponse.noMatchReason || \'返回内容与查询无关\'">⚠ 未命中查询</n-tag>\n          <n-tag v-if="searchResponse.usedRecallFloor" type="warning" size="small" round title="查询的内容词在本知识库中不存在，以下为回落高频虚词的宽松结果">⚠ 宽松兜底</n-tag>\n          <n-tag v-if="searchResponse.kbChannels" size="small" :bordered="false" round :title="`各库召回通道：${Object.values(searchResponse.kbChannels).join(\' / \')}`">通道 {{ Object.values(searchResponse.kbChannels).some(c => c === \'hybrid\') ? \'向量+词法\' : \'词法\' }}</n-tag>\n          <n-tag size="small">耗时 {{ searchResponse.stats.durationMs }}ms</n-tag>')
+            '<n-tag v-if="searchResponse.noMatch" type="error" size="small" round :title="searchResponse.noMatchReason || \'返回内容与查询无关\'">⚠ 未命中查询</n-tag>\n          <n-tag v-if="searchResponse.usedRecallFloor" type="warning" size="small" round title="查询的内容词在本知识库中不存在，以下为回落高频虚词的宽松结果">⚠ 宽松兜底</n-tag>\n          <n-tag v-if="recallChannelLabel(searchResponse.kbChannels)" size="small" :bordered="false" round>通道 {{ recallChannelLabel(searchResponse.kbChannels) }}</n-tag>\n          <n-tag size="small">耗时 {{ searchResponse.stats.durationMs }}ms</n-tag>')
         // 逐条覆盖率标签：覆盖率 = 命中锚点数 / 锚点总数。< 20% 基本等于"只是碰巧共享了虚词"。
         .replace('<n-tag :type="getScoreType(chunk.score)" size="small" title="融合分数">',
             '<n-tag v-if="chunk.coverage != null && chunk.coverage < 0.2" type="warning" size="small" :bordered="false" round :title="`查询词覆盖率 ${Math.round(chunk.coverage * 100)}%`">宽松匹配 {{ Math.round(chunk.coverage * 100) }}%</n-tag>\n                <n-tag :type="getScoreType(chunk.score)" size="small" title="融合分数">')
@@ -39,7 +39,8 @@ export function knowledgeBaseRequest(query, ids, topK, mode, folders = [], docum
     const payload = {
         query,
         topK,
-        useLexicalTokenizer: isLexical
+        mode: isLexical ? 'lexical' : 'auto',
+        allowDegrade: !isLexical
     };
     if (ids && ids.length > 0) {
         payload.knowledgeBaseIds = [...ids];
@@ -49,9 +50,36 @@ export function knowledgeBaseRequest(query, ids, topK, mode, folders = [], docum
     }
     if (documentIds.length > 0) {
         payload.documentIds = [...documentIds];
-        payload.allowDegrade = true;
     }
     return payload;
+}
+
+export function knowledgeBaseIndexSummary(data, ids) {
+    if (!data) return null;
+    const scoped = (data.accessibleKnowledgeBases ?? []).filter(kb =>
+        kb.enabled && (ids.length === 0 || ids.includes(kb.id)));
+    const available = scoped.filter(kb => kb.status === 'available');
+    const hybrid = available.filter(kb => !kb.isPureLexical);
+    return {
+        binding: [...new Set(scoped.filter(kb => !kb.isPureLexical && kb.embeddingSpecId)
+            .map(kb => kb.embeddingSpecId))].join(' / '),
+        embeddingEnabled: data.embeddingEnabled,
+        rerankEnabled: data.rerankEnabled,
+        incomplete: available.length !== scoped.length || ids.some(id => !scoped.some(kb => kb.id === id)),
+        countsAvailable: available.length > 0 || (scoped.length === 0 && ids.length === 0),
+        files: available.reduce((sum, kb) => sum + kb.documentCount, 0),
+        lexicalReady: available.filter(kb => kb.lexicalStatus === 'Ready' && kb.chunkCount > 0).length,
+        lexicalPending: available.some(kb => kb.chunkCount > 0 && kb.lexicalStatus !== 'Ready'),
+        vectorized: hybrid.reduce((sum, kb) => sum + kb.vectorizedChunkCount, 0),
+        vectorTarget: hybrid.reduce((sum, kb) => sum + kb.chunkCount, 0)
+    };
+}
+
+export function recallChannelLabel(channels) {
+    const values = Object.values(channels ?? {});
+    const lexical = values.includes('lexical') || values.includes('hybrid');
+    const vector = values.includes('vector') || values.includes('hybrid');
+    return lexical && vector ? '向量+词法' : vector ? '向量' : lexical ? '词法' : '';
 }
 
 export function knowledgeBaseResponse(data, mode) {

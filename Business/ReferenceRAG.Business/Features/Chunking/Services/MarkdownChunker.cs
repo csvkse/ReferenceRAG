@@ -640,8 +640,19 @@ public class MarkdownChunker : IMarkdownChunker
         var sentences = SplitSentences(para.Content);
         var buffer = new List<string>();
         var bufferTokens = 0;
-        int currentLine = para.StartLine;
+        var currentLine = para.StartLine;
+        var bufferStart = currentLine;
+        var bufferEnd = currentLine;
         var chunkIndex = startChunkIndex;
+
+        void Flush()
+        {
+            if (buffer.Count == 0) return;
+            result.Add(CreateChunk(string.Join("", buffer), allLines, bufferStart, bufferEnd,
+                chunkIndex++, section.HeadingPath, section.Level, fileId, ChunkType.Forced));
+            buffer.Clear();
+            bufferTokens = 0;
+        }
 
         foreach (var sentence in sentences)
         {
@@ -649,78 +660,41 @@ public class MarkdownChunker : IMarkdownChunker
 
             if (sentenceTokens > options.MaxTokens)
             {
-                // 单句超过 MaxTokens：先落盘缓冲区，再按预算强制拆分该句
-                if (buffer.Count > 0)
-                {
-                    result.Add(CreateChunk(
-                        string.Join("", buffer),
-                        allLines,
-                        currentLine,
-                        currentLine,
-                        chunkIndex++,
-                        section.HeadingPath,
-                        section.Level,
-                        fileId,
-                        ChunkType.Forced
-                    ));
-                    buffer.Clear();
-                    bufferTokens = 0;
-                }
-
+                Flush();
                 foreach (var part in SplitOversizedText(sentence, options.MaxTokens))
                 {
-                    result.Add(CreateChunk(
-                        part,
-                        allLines,
-                        para.StartLine,
-                        para.EndLine,
-                        chunkIndex++,
-                        section.HeadingPath,
-                        section.Level,
-                        fileId,
-                        ChunkType.Forced
-                    ));
+                    var (start, end) = ConsumePhysicalLines(part, ref currentLine);
+                    result.Add(CreateChunk(part, allLines, start, end, chunkIndex++,
+                        section.HeadingPath, section.Level, fileId, ChunkType.Forced));
                 }
                 continue;
             }
 
-            if (bufferTokens + sentenceTokens > options.MaxTokens && buffer.Count > 0)
-            {
-                result.Add(CreateChunk(
-                    string.Join("", buffer),
-                    allLines,
-                    currentLine,
-                    currentLine,
-                    chunkIndex++,
-                    section.HeadingPath,
-                    section.Level,
-                    fileId,
-                    ChunkType.Forced
-                ));
-                buffer.Clear();
-                bufferTokens = 0;
-            }
-
+            if (bufferTokens + sentenceTokens > options.MaxTokens)
+                Flush();
+            var (sentenceStart, sentenceEnd) = ConsumePhysicalLines(sentence, ref currentLine);
+            if (buffer.Count == 0) bufferStart = sentenceStart;
+            bufferEnd = sentenceEnd;
             buffer.Add(sentence);
             bufferTokens += sentenceTokens;
         }
 
-        if (buffer.Count > 0)
-        {
-            result.Add(CreateChunk(
-                string.Join("", buffer),
-                allLines,
-                currentLine,
-                para.EndLine,
-                chunkIndex,
-                section.HeadingPath,
-                section.Level,
-                fileId,
-                ChunkType.Forced
-            ));
-        }
-
+        Flush();
         return result;
+    }
+
+    private static (int Start, int End) ConsumePhysicalLines(string text, ref int line)
+    {
+        int? start = null;
+        var end = line;
+        foreach (var ch in text)
+        {
+            if (ch == '\n') line++;
+            if (char.IsWhiteSpace(ch)) continue;
+            start ??= line;
+            end = line;
+        }
+        return (start ?? end, end);
     }
 
     // ── Chunk 构建 ────────────────────────────────────────────────────────────

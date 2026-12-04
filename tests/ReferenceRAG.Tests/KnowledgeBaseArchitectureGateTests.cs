@@ -240,9 +240,52 @@ public class KnowledgeBaseArchitectureGateTests : IDisposable
             null, null, "hash", new[] { new ChunkData("chunk", 0, "lexical only", 2) }));
         Assert.True(commit.Success);
         Assert.Equal("chunk", Assert.Single(await store.GetChunksMissingVectorsAsync()).ChunkId);
-        await Assert.ThrowsAsync<InvalidOperationException>(() =>
+        await Assert.ThrowsAsync<IncompleteVectorCoverageException>(() =>
             store.RecallAsync(new RecallRequest("lexical", QueryVector: new float[] { 1, 0 })));
+        var degraded = await store.RecallAsync(new RecallRequest(
+            "unmatchablezzzz", QueryVector: new float[] { 1, 0 }, AllowDegrade: true));
+        Assert.Empty(degraded.Items);
+        Assert.True(degraded.Degraded);
+        Assert.True(degraded.VectorCoverageIncomplete);
+        Assert.Equal(RecallChannel.Lexical, degraded.ExecutedChannels);
         Assert.Single((await store.RecallAsync(new RecallRequest("lexical"))).Items);
+    }
+
+    [Fact]
+    public async Task KnowledgeBaseSearchStatus_ReportsScopedCountsAndMissingIndex()
+    {
+        using var catalog = new CatalogStore(Path.Combine(_tempDir, "status-catalog.db"));
+        using var storage = new KnowledgeBaseStorageManager(_tempDir);
+        foreach (var id in new[] { "kb_live", "kb_missing", "kb_other" })
+        {
+            await catalog.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition(
+                id, id, null, true, 1, 1, "model", DateTime.UtcNow, DateTime.UtcNow));
+        }
+        await using (var lease = await storage.AcquireLeaseAsync("kb_live", StorageAccess.ReadWrite))
+        {
+            var saved = await lease.Store.CommitDocumentAsync(new IndexBatch("kb_live", 1, 0, "conn",
+                "doc.txt", null, null, "hash",
+                [new ChunkData("a", 0, new string('语', 600), 300), new ChunkData("b", 1, "target", 2)]));
+            Assert.True(saved.Success);
+        }
+
+        var service = new KnowledgeBaseSearchService(catalog, storage, new RrfSearchFusionStrategy());
+        var caller = new SearchCaller("status-test", IsAdmin: true,
+            AuthorizedKnowledgeBaseIds: ["kb_live", "kb_missing"]);
+        var status = await service.GetStatusAsync(caller);
+
+        Assert.Equal(2, status.AccessibleKnowledgeBases.Count);
+        var live = Assert.Single(status.AccessibleKnowledgeBases, kb => kb.Id == "kb_live");
+        Assert.Equal("available", live.Status);
+        Assert.Equal(1, live.DocumentCount);
+        Assert.Equal(2, live.ChunkCount);
+        Assert.Equal(0, live.VectorizedChunkCount);
+        var missing = Assert.Single(status.AccessibleKnowledgeBases, kb => kb.Id == "kb_missing");
+        Assert.Equal("unavailable", missing.Status);
+        Assert.Null(missing.DocumentCount);
+        Assert.False(await storage.ExistsAsync("kb_missing"));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            service.GetStatusAsync(caller, new CancellationToken(true)));
     }
 
     [Fact]
@@ -261,7 +304,8 @@ public class KnowledgeBaseArchitectureGateTests : IDisposable
         var denied = request with { AuthorizeDocument = (_, _, _) => false };
         Assert.Empty((await store.RecallAsync(denied)).Items);
         Assert.Empty((await store.RecallAsync(denied with { QueryVector = new float[] { 1, 0 } })).Items);
-        await Assert.ThrowsAsync<InvalidOperationException>(() => store.RecallAsync(request with { QueryVector = new float[] { 1, 0 } }));
+        await Assert.ThrowsAsync<IncompleteVectorCoverageException>(() =>
+            store.RecallAsync(request with { QueryVector = new float[] { 1, 0 } }));
     }
 
     [Fact]

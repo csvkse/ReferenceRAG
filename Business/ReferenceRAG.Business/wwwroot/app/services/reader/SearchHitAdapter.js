@@ -16,6 +16,8 @@ export class SearchHitAdapter {
         const endLine = Number(chunk?.endLine) >= startLine ? Number(chunk.endLine) : startLine;
 
         return {
+            kbId: chunk?.citationRef?.knowledgeBaseId,
+            documentId: chunk?.citationRef?.documentId,
             sourceName: chunk?.source || '',
             filePath: filePath,
             fileName: filePath.split('/').pop() || '未命名文档',
@@ -57,11 +59,14 @@ export class SearchHitAdapter {
      * @returns {Object} vue-router push 参数
      */
     static toRouteLocation(target) {
+        const { kbId, documentId } = target;
+        const identity = kbId && documentId
+            ? { kbId, documentId }
+            : { source: target.sourceName || '', path: target.filePath };
         return {
             name: 'Reader',
             query: {
-                source: target.sourceName || '',
-                path: target.filePath,
+                ...identity,
                 line: String(target.targetLine || 1),
                 highlight: target.highlightPattern || '',
                 isRegex: target.isRegex ? '1' : '0'
