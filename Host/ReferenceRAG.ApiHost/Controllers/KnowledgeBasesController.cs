@@ -87,11 +87,16 @@ public class KnowledgeBasesController : ControllerBase
         return Ok(list);
     }
 
+    private const string RedactedSecret = "***";
+
+    private static EmbeddingSpec RedactEmbeddingSpec(EmbeddingSpec spec)
+        => string.IsNullOrWhiteSpace(spec.IngestionApiKey) ? spec : spec with { IngestionApiKey = RedactedSecret };
+
     [HttpGet("embedding-specs")]
     public async Task<ActionResult<IReadOnlyList<EmbeddingSpec>>> ListEmbeddingSpecs(CancellationToken ct)
     {
         var list = await _kbService.ListEmbeddingSpecsAsync(ct);
-        return Ok(list);
+        return Ok(list.Select(RedactEmbeddingSpec).ToList());
     }
 
     [RequireScope("sources:write", "Execute")]
@@ -218,6 +223,10 @@ public class KnowledgeBasesController : ControllerBase
             Publish(SourceLinkEventKind.SourceLinked, connector.TargetPath, id, connector.Id, "add-connector");
             return Ok(connector);
         }
+        catch (KnowledgeBaseForbiddenOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
         catch (InvalidOperationException ex)
         {
             return NotFound(new { message = ex.Message });
@@ -232,12 +241,19 @@ public class KnowledgeBasesController : ControllerBase
         [FromQuery] bool cascade = true,
         CancellationToken ct = default)
     {
-        var connector = await _kbService.GetConnectorAsync(connectorId, ct);
-        var success = await _kbService.DeleteConnectorAsync(id, connectorId, cascade, ct);
-        if (!success) return NotFound(new { message = $"连接器不存在: {connectorId}" });
-        Publish(SourceLinkEventKind.ConnectorDetached, connector?.TargetPath ?? string.Empty,
-            id, connectorId, $"delete-connector:cascade={cascade}");
-        return NoContent();
+        try
+        {
+            var connector = await _kbService.GetConnectorAsync(connectorId, ct);
+            var success = await _kbService.DeleteConnectorAsync(id, connectorId, cascade, ct);
+            if (!success) return NotFound(new { message = $"连接器不存在: {connectorId}" });
+            Publish(SourceLinkEventKind.ConnectorDetached, connector?.TargetPath ?? string.Empty,
+                id, connectorId, $"delete-connector:cascade={cascade}");
+            return NoContent();
+        }
+        catch (KnowledgeBaseForbiddenOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
     }
 
     [RequireScope("sources:write", "Execute")]
@@ -292,6 +308,10 @@ public class KnowledgeBasesController : ControllerBase
             var updated = await _kbService.UpdateConnectorAsync(id, connectorId, request, ct);
             return Ok(updated);
         }
+        catch (KnowledgeBaseForbiddenOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
+        }
         catch (KeyNotFoundException ex)
         {
             return NotFound(new { message = ex.Message });
@@ -318,7 +338,7 @@ public class KnowledgeBasesController : ControllerBase
         var id = string.IsNullOrWhiteSpace(spec.Id) ? $"spec_{Guid.NewGuid():N}"[..16] : spec.Id.Trim();
         var target = spec with { Id = id };
         await _kbService.SaveEmbeddingSpecAsync(target, ct);
-        return Ok(target);
+        return Ok(RedactEmbeddingSpec(target));
     }
 
     [RequireScope("sources:write", "Execute")]
@@ -328,9 +348,15 @@ public class KnowledgeBasesController : ControllerBase
         [FromBody] EmbeddingSpec spec,
         CancellationToken ct)
     {
-        var target = spec with { Id = specId };
+        var effectiveKey = spec.IngestionApiKey;
+        if (string.IsNullOrWhiteSpace(effectiveKey) || effectiveKey == RedactedSecret)
+        {
+            var existing = await _kbService.GetEmbeddingSpecAsync(specId, ct);
+            effectiveKey = existing?.IngestionApiKey;
+        }
+        var target = spec with { Id = specId, IngestionApiKey = effectiveKey };
         await _kbService.SaveEmbeddingSpecAsync(target, ct);
-        return Ok(target);
+        return Ok(RedactEmbeddingSpec(target));
     }
 
     [RequireScope("sources:write", "Dangerous")]
@@ -1026,6 +1052,10 @@ public class KnowledgeBasesController : ControllerBase
                 sourceMigrated = migratedSource != null,
                 sourceName = migratedSource?.Name
             });
+        }
+        catch (KnowledgeBaseForbiddenOperationException ex)
+        {
+            return StatusCode(StatusCodes.Status403Forbidden, new { message = ex.Message });
         }
         catch (KeyNotFoundException ex)
         {

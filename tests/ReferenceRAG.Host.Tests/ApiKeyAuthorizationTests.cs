@@ -332,11 +332,27 @@ public sealed class ApiKeyAuthorizationTests
             // 2. 管理员在后台停用该 Key（状态迁移：Active -> Disabled）
             await store.ToggleAsync(keyEntity.Id, false);
 
-            // 3. SSE 长连接未断开，但下一次工具调用必须被实时拦截！
+            // 3. SSE 长连接未断开，但下一次工具调用必须被实时拦截，并返回标准 G-D1 forbidden 信封！
             var blocked = ReferenceRAG.Service.McpTools.McpPermissionGuard.CheckPermission(sp, "SemanticSearch", out var err2);
             Assert.False(blocked);
             Assert.NotNull(err2);
             Assert.Contains("停用或废止", err2);
+            Assert.Contains("\"errorCode\": \"forbidden\"", err2);
+            Assert.Contains("\"isError\": true", err2);
+
+            // 3b. 启用状态但缺少 bookshelves:delete 模块权限时，同样返回标准 forbidden 错误码信封
+            var (limitedEntity, _) = await store.CreateAsync(
+                name: "LimitedBookshelfKey",
+                allowApi: true,
+                allowMcp: true,
+                allowedScopes: "[\"bookshelves:read\",\"bookshelves:write\"]",
+                allowedMcpTools: "[\"*\"]");
+            httpContext.Items["CurrentApiKey"] = limitedEntity;
+            var deniedDel = ReferenceRAG.Service.McpTools.McpPermissionGuard.CheckPermission(sp, "BookshelfDeleteBook", out var errDel);
+            Assert.False(deniedDel);
+            Assert.NotNull(errDel);
+            Assert.Contains("\"errorCode\": \"forbidden\"", errDel);
+            Assert.Contains("\"isError\": true", errDel);
 
             // 4. 超级管理员主密钥（system_master_key）免受影响
             httpContext.Items["CurrentApiKey"] = new ApiKeyEntity

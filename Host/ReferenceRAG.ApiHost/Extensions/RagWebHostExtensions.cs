@@ -104,6 +104,7 @@ public static class RagWebHostExtensions
             registry.RegisterLocalTool<IndexStatusTools>();
             registry.RegisterLocalTool<SourceManagementTools>();
             registry.RegisterLocalTool<KnowledgeBaseMcpTools>();
+            registry.RegisterLocalTool<BookshelfMcpTools>();
             registry.RegisterLocalTool<OcrMcpTools>();
             registry.RegisterLocalTool<TestTools>();
         });
@@ -124,7 +125,7 @@ public static class RagWebHostExtensions
     /// 注册共用中间件和端点：授权、控制器、SPA fallback、SignalR Hub、数据目录创建。
     /// 调用方须在此之前完成 UseCors()、静态文件等宿主特定中间件。
     /// </summary>
-    public static WebApplication UseRagEndpoints(this WebApplication app)
+    public static async Task<WebApplication> UseRagEndpointsAsync(this WebApplication app)
     {
         var dataConfig = app.Services.GetRequiredService<ConfigManager>().Load();
         app.Services.GetRequiredService<ReferenceRAG.Infrastructure.Features.Database.DataDirectoryLease>().Acquire(dataConfig.DataPath ?? "data");
@@ -163,7 +164,7 @@ public static class RagWebHostExtensions
             // 这些路径必须与前端 router 的 path 完全一致：后端只负责把 index.html 交出去，
             // 由 Vue Router 匹配。此前这里写 /api-keys 而 router 是 apikeys，
             // 导致深链 /api-keys 返回 200 但页面空白（路由匹配不上）。
-            foreach (var route in new[] { "/", "/login", "/dashboard", "/search", "/sources", "/knowledge-bases", "/apikeys", "/settings", "/performance", "/api-help", "/models", "/system", "/bm25-index", "/guide", "/graph", "/chat", "/logs", "/file-search", "/reader" })
+            foreach (var route in ReferenceRAG.ApiHost.Configuration.SpaRoutes.PageRoutes)
                 app.MapGet(route, () => Results.File(Path.Combine(webRootPath, "index.html"), "text/html"));
 
             app.MapFallbackToFile("index.html");
@@ -191,15 +192,16 @@ public static class RagWebHostExtensions
         var catalogStore = app.Services.GetService<ReferenceRAG.Core.Features.KnowledgeBase.Storage.ICatalogStore>();
         if (catalogStore != null)
         {
-            _ = Task.Run(async () =>
+            try
             {
-                try
-                {
-                    await ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.LegacySourceMigrator.MigrateLegacySourcesAsync(
-                        catalogStore, configManager, app.Logger);
-                }
-                catch { }
-            });
+                await ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.LegacySourceMigrator.MigrateLegacySourcesAsync(
+                    catalogStore, configManager, app.Logger);
+            }
+            catch (Exception ex)
+            {
+                app.Logger.LogCritical(ex, "旧版知识来源迁移失败；为避免未完成迁移时发生错误删除，宿主启动已中止");
+                throw;
+            }
         }
 
         return app;

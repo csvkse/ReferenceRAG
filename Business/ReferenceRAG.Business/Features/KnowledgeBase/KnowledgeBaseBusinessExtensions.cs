@@ -10,6 +10,7 @@ public static class KnowledgeBaseBusinessExtensions
         // 进程级作业协调器：Scoped 服务跨请求共享 CTS 注册表与单飞互斥占位
         services.AddSingleton<KnowledgeBaseJobCoordinator>();
         services.AddScoped<IKnowledgeBaseService, KnowledgeBaseService>();
+        services.AddScoped<IBookshelfService, BookshelfService>();
         services.AddScoped<IKnowledgeBaseSearchService, KnowledgeBaseSearchService>();
         services.AddScoped<IKnowledgeBaseChatService, KnowledgeBaseChatService>();
 

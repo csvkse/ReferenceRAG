@@ -64,7 +64,8 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     embedding_spec_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
-                    chunking_spec_id TEXT NOT NULL DEFAULT 'spec_chunk_default'
+                    chunking_spec_id TEXT NOT NULL DEFAULT 'spec_chunk_default',
+                    kb_kind TEXT NOT NULL DEFAULT 'Standard'
                 );
 
                 CREATE TABLE IF NOT EXISTS chunking_specs (
@@ -105,6 +106,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     enabled INTEGER NOT NULL DEFAULT 1,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
+                    is_managed INTEGER NOT NULL DEFAULT 0,
                     FOREIGN KEY(knowledge_base_id) REFERENCES knowledge_bases(id) ON DELETE CASCADE
                 );
 
@@ -167,6 +169,11 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     version INTEGER NOT NULL DEFAULT 1,
                     updated_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS connector_migrations (
+                    migration_id TEXT PRIMARY KEY,
+                    completed_at TEXT NOT NULL
+                );
             ";
             await cmd.ExecuteNonQueryAsync(ct);
 
@@ -175,6 +182,22 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                 using var alterCmd = conn.CreateCommand();
                 alterCmd.CommandText = "ALTER TABLE knowledge_bases ADD COLUMN chunking_spec_id TEXT NOT NULL DEFAULT 'spec_chunk_default';";
                 await alterCmd.ExecuteNonQueryAsync(ct);
+            }
+            catch (SqliteException) { /* column exists */ }
+
+            try
+            {
+                using var alterKindCmd = conn.CreateCommand();
+                alterKindCmd.CommandText = "ALTER TABLE knowledge_bases ADD COLUMN kb_kind TEXT NOT NULL DEFAULT 'Standard';";
+                await alterKindCmd.ExecuteNonQueryAsync(ct);
+            }
+            catch (SqliteException) { /* column exists */ }
+
+            try
+            {
+                using var alterManagedCmd = conn.CreateCommand();
+                alterManagedCmd.CommandText = "ALTER TABLE connectors ADD COLUMN is_managed INTEGER NOT NULL DEFAULT 0;";
+                await alterManagedCmd.ExecuteNonQueryAsync(ct);
             }
             catch (SqliteException) { /* column exists */ }
 
@@ -261,7 +284,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT id, name, description, enabled, desired_config_revision,
-                   effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id
+                   effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id, kb_kind
             FROM knowledge_bases
             WHERE id = @id;
         ";
@@ -282,7 +305,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT id, name, description, enabled, desired_config_revision,
-                   effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id
+                   effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id, kb_kind
             FROM knowledge_bases
             ORDER BY created_at DESC;
         ";
@@ -305,11 +328,11 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.CommandText = @"
                 INSERT INTO knowledge_bases (
                     id, name, description, enabled, desired_config_revision,
-                    effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id
+                    effective_config_revision, embedding_spec_id, created_at, updated_at, chunking_spec_id, kb_kind
                 )
                 VALUES (
                     @id, @name, @description, @enabled, @desired_rev,
-                    @effective_rev, @spec_id, @created_at, @updated_at, @chunking_spec_id
+                    @effective_rev, @spec_id, @created_at, @updated_at, @chunking_spec_id, @kb_kind
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
@@ -319,7 +342,8 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     effective_config_revision = excluded.effective_config_revision,
                     embedding_spec_id = excluded.embedding_spec_id,
                     updated_at = excluded.updated_at,
-                    chunking_spec_id = excluded.chunking_spec_id;
+                    chunking_spec_id = excluded.chunking_spec_id,
+                    kb_kind = excluded.kb_kind;
             ";
             cmd.Parameters.AddWithValue("@id", kb.Id);
             cmd.Parameters.AddWithValue("@name", kb.Name);
@@ -331,6 +355,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.Parameters.AddWithValue("@created_at", kb.CreatedAt.ToString("O"));
             cmd.Parameters.AddWithValue("@updated_at", kb.UpdatedAt.ToString("O"));
             cmd.Parameters.AddWithValue("@chunking_spec_id", string.IsNullOrWhiteSpace(kb.ChunkingSpecId) ? "spec_chunk_default" : kb.ChunkingSpecId);
+            cmd.Parameters.AddWithValue("@kb_kind", string.IsNullOrWhiteSpace(kb.Kind) ? "Standard" : kb.Kind);
 
             await cmd.ExecuteNonQueryAsync(ct);
             return kb;
@@ -371,11 +396,11 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.CommandText = @"
                 INSERT INTO connectors (
                     id, knowledge_base_id, kind, target_path, path_key, file_pattern,
-                    config_revision, enabled, created_at, updated_at
+                    config_revision, enabled, created_at, updated_at, is_managed
                 )
                 VALUES (
                     @id, @kb_id, @kind, @target_path, @path_key, @file_pattern,
-                    @config_rev, @enabled, @created_at, @updated_at
+                    @config_rev, @enabled, @created_at, @updated_at, @is_managed
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     kind = excluded.kind,
@@ -384,7 +409,8 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
                     file_pattern = excluded.file_pattern,
                     config_revision = excluded.config_revision,
                     enabled = excluded.enabled,
-                    updated_at = excluded.updated_at;
+                    updated_at = excluded.updated_at,
+                    is_managed = excluded.is_managed;
             ";
             cmd.Parameters.AddWithValue("@id", connector.Id);
             cmd.Parameters.AddWithValue("@kb_id", connector.KnowledgeBaseId);
@@ -396,6 +422,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.Parameters.AddWithValue("@enabled", connector.Enabled ? 1 : 0);
             cmd.Parameters.AddWithValue("@created_at", connector.CreatedAt.ToString("O"));
             cmd.Parameters.AddWithValue("@updated_at", connector.UpdatedAt.ToString("O"));
+            cmd.Parameters.AddWithValue("@is_managed", connector.IsManaged ? 1 : 0);
 
             await cmd.ExecuteNonQueryAsync(ct);
             return connector;
@@ -422,7 +449,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT id, knowledge_base_id, kind, target_path, file_pattern,
-                   config_revision, enabled, created_at, updated_at
+                   config_revision, enabled, created_at, updated_at, is_managed
             FROM connectors
             WHERE id = @id;
         ";
@@ -443,7 +470,7 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
         using var cmd = conn.CreateCommand();
         cmd.CommandText = @"
             SELECT id, knowledge_base_id, kind, target_path, file_pattern,
-                   config_revision, enabled, created_at, updated_at
+                   config_revision, enabled, created_at, updated_at, is_managed
             FROM connectors
             WHERE knowledge_base_id = @kb_id
             ORDER BY created_at ASC;
@@ -469,6 +496,106 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             cmd.Parameters.AddWithValue("@id", connectorId);
             var affected = await cmd.ExecuteNonQueryAsync(ct);
             return affected > 0;
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    public async Task<LegacySourceMigrationResult> ApplyLegacySourceMigrationOnceAsync(
+        IReadOnlyList<LegacySourceConnectorInput> sources,
+        CancellationToken ct = default)
+    {
+        ArgumentNullException.ThrowIfNull(sources);
+        await InitializeAsync(ct);
+        await _gate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var transaction = conn.BeginTransaction(deferred: false);
+
+            using (var checkCmd = conn.CreateCommand())
+            {
+                checkCmd.Transaction = transaction;
+                checkCmd.CommandText = "SELECT 1 FROM connector_migrations WHERE migration_id = 'legacy-sources-to-connectors-v1' LIMIT 1;";
+                if (await checkCmd.ExecuteScalarAsync(ct) != null)
+                {
+                    return new LegacySourceMigrationResult(true, null, 0);
+                }
+            }
+
+            string? knowledgeBaseId;
+            using (var findKbCmd = conn.CreateCommand())
+            {
+                findKbCmd.Transaction = transaction;
+                findKbCmd.CommandText = "SELECT id FROM knowledge_bases ORDER BY enabled DESC, created_at ASC LIMIT 1;";
+                knowledgeBaseId = (string?)await findKbCmd.ExecuteScalarAsync(ct);
+            }
+
+            if (knowledgeBaseId == null && sources.Count > 0)
+            {
+                knowledgeBaseId = Guid.NewGuid().ToString("N")[..16];
+                var now = DateTime.UtcNow.ToString("O");
+                using var createKbCmd = conn.CreateCommand();
+                createKbCmd.Transaction = transaction;
+                createKbCmd.CommandText = @"
+                    INSERT INTO knowledge_bases (
+                        id, name, description, enabled, desired_config_revision,
+                        effective_config_revision, embedding_spec_id, created_at, updated_at
+                    ) VALUES (
+                        @id, '默认知识库', '从旧版本全局数据源迁移', 1, 1, 1,
+                        'default-spec', @created_at, @updated_at
+                    );";
+                createKbCmd.Parameters.AddWithValue("@id", knowledgeBaseId);
+                createKbCmd.Parameters.AddWithValue("@created_at", now);
+                createKbCmd.Parameters.AddWithValue("@updated_at", now);
+                await createKbCmd.ExecuteNonQueryAsync(ct);
+                _logger?.LogInformation("[CatalogStore] 为旧源迁移创建默认知识库: {KbId}", knowledgeBaseId);
+            }
+
+            var addedConnectorCount = 0;
+            if (knowledgeBaseId != null)
+            {
+                foreach (var source in sources)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    if (string.IsNullOrWhiteSpace(source.TargetPath)) continue;
+
+                    var now = DateTime.UtcNow.ToString("O");
+                    using var insertCmd = conn.CreateCommand();
+                    insertCmd.Transaction = transaction;
+                    insertCmd.CommandText = @"
+                        INSERT INTO connectors (
+                            id, knowledge_base_id, kind, target_path, path_key, file_pattern,
+                            config_revision, enabled, created_at, updated_at
+                        ) VALUES (
+                            @id, @kb_id, 'LocalFolder', @target_path, @path_key, @file_pattern,
+                            1, @enabled, @created_at, @updated_at
+                        ) ON CONFLICT(knowledge_base_id, path_key) DO NOTHING;";
+                    insertCmd.Parameters.AddWithValue("@id", Guid.NewGuid().ToString("N")[..16]);
+                    insertCmd.Parameters.AddWithValue("@kb_id", knowledgeBaseId);
+                    insertCmd.Parameters.AddWithValue("@target_path", source.TargetPath);
+                    insertCmd.Parameters.AddWithValue("@path_key", NormalizePathKey(source.TargetPath));
+                    insertCmd.Parameters.AddWithValue("@file_pattern", (object?)source.FilePattern ?? DBNull.Value);
+                    insertCmd.Parameters.AddWithValue("@enabled", source.Enabled ? 1 : 0);
+                    insertCmd.Parameters.AddWithValue("@created_at", now);
+                    insertCmd.Parameters.AddWithValue("@updated_at", now);
+                    addedConnectorCount += await insertCmd.ExecuteNonQueryAsync(ct);
+                }
+            }
+
+            using (var markCmd = conn.CreateCommand())
+            {
+                markCmd.Transaction = transaction;
+                markCmd.CommandText = "INSERT INTO connector_migrations (migration_id, completed_at) VALUES ('legacy-sources-to-connectors-v1', @completed_at);";
+                markCmd.Parameters.AddWithValue("@completed_at", DateTime.UtcNow.ToString("O"));
+                await markCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            ct.ThrowIfCancellationRequested();
+            transaction.Commit();
+            return new LegacySourceMigrationResult(false, knowledgeBaseId, addedConnectorCount);
         }
         finally
         {
@@ -697,7 +824,8 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             EmbeddingSpecId: reader.GetString(6),
             CreatedAt: DateTime.Parse(reader.GetString(7)),
             UpdatedAt: DateTime.Parse(reader.GetString(8)),
-            ChunkingSpecId: reader.FieldCount > 9 && !reader.IsDBNull(9) ? reader.GetString(9) : "spec_chunk_default"
+            ChunkingSpecId: reader.FieldCount > 9 && !reader.IsDBNull(9) ? reader.GetString(9) : "spec_chunk_default",
+            Kind: reader.FieldCount > 10 && !reader.IsDBNull(10) ? reader.GetString(10) : "Standard"
         );
     }
 
@@ -712,7 +840,8 @@ public sealed class CatalogStore : ICatalogStore, IDisposable
             ConfigRevision: reader.GetInt64(5),
             Enabled: reader.GetInt32(6) == 1,
             CreatedAt: DateTime.Parse(reader.GetString(7)),
-            UpdatedAt: DateTime.Parse(reader.GetString(8))
+            UpdatedAt: DateTime.Parse(reader.GetString(8)),
+            IsManaged: reader.FieldCount > 9 && !reader.IsDBNull(9) && reader.GetInt32(9) == 1
         );
     }
 

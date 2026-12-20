@@ -223,6 +223,44 @@ public interface IKnowledgeBaseStore
     /// 直接从 kb.db 聚合读取各已成功解析文档的分块文本（供图谱/实体抽取复用，避免二次磁盘读取与解析）。
     /// </summary>
     Task<IReadOnlyList<(string SourceKey, string TextContent)>> GetDocumentTextsForGraphAsync(CancellationToken ct = default);
+
+    // ==================== 快速书架 / 单书扩展契约 ====================
+    Task<KnowledgeBaseDocumentRecord> RegisterUploadedDocumentAsync(
+        string connectorId,
+        string sourceKey,
+        string locator,
+        string contentHash,
+        long fileSizeBytes,
+        string? sourceRevision = null,
+        string? title = null,
+        CancellationToken ct = default);
+
+    Task UpdateDocumentBookConfigAsync(
+        string documentId,
+        string? chunkingSpecId,
+        string? bookConfigJson,
+        CancellationToken ct = default);
+
+    Task UpdateDocumentProcessingStatusAsync(
+        string documentId,
+        string? embeddingStatus = null,
+        string? graphStatus = null,
+        string? diagnosticMessage = null,
+        CancellationToken ct = default);
+
+    Task<int> ReplaceDocumentVectorsAsync(
+        string documentId,
+        IReadOnlyList<(string ChunkId, float[] Vector)> vectors,
+        string? producerCohort = null,
+        CancellationToken ct = default);
+
+    Task<int> ClearDocumentVectorsAsync(string documentId, CancellationToken ct = default);
+
+    Task<int> GetDocumentVectorCountAsync(string documentId, CancellationToken ct = default);
+
+    Task<IReadOnlyDictionary<string, (int VectorCount, int GraphNodeCount)>> GetDocumentReadinessStatsAsync(CancellationToken ct = default);
+
+    Task<string?> GetDocumentTextForGraphAsync(string documentId, CancellationToken ct = default);
 }
 
 public sealed record ConnectorIndexSnapshot(
@@ -241,6 +279,10 @@ public sealed record ConnectorIndexedDocument(
 public sealed record ConnectorIndexDeleteCandidate(string DocumentId, string SourceKey, long Version);
 
 public sealed record ConnectorIndexDeleteResult(bool Applied, int DeletedCount, long ReadRevision);
+
+public sealed record LegacySourceConnectorInput(string TargetPath, string? FilePattern, bool Enabled);
+
+public sealed record LegacySourceMigrationResult(bool AlreadyCompleted, string? KnowledgeBaseId, int AddedConnectorCount);
 
 /// <summary>
 /// 知识库存储管理器（按库提供 Lease，隔离物理句柄与连接）
@@ -285,6 +327,10 @@ public interface ICatalogStore
     Task<IReadOnlyList<ConnectorDefinition>> GetConnectorsByKnowledgeBaseAsync(string kbId, CancellationToken ct = default);
 
     Task<bool> DeleteConnectorAsync(string connectorId, CancellationToken ct = default);
+
+    Task<LegacySourceMigrationResult> ApplyLegacySourceMigrationOnceAsync(
+        IReadOnlyList<LegacySourceConnectorInput> sources,
+        CancellationToken ct = default);
 
     Task<JobDefinition> SaveJobAsync(JobDefinition job, CancellationToken ct = default);
 

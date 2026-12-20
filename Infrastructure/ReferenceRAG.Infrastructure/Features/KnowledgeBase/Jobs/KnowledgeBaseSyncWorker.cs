@@ -126,7 +126,8 @@ public sealed class KnowledgeBaseSyncWorker
         JobDefinition job,
         IDataConnector connector,
         CancellationToken ct = default,
-        FolderReconciliationRequest? reconciliation = null)
+        FolderReconciliationRequest? reconciliation = null,
+        bool forceRechunk = false)
     {
         var smLogger = _loggerFactory?.CreateLogger<JobStateMachine>();
         var stateMachine = new JobStateMachine(job, _catalog, smLogger);
@@ -186,7 +187,7 @@ public sealed class KnowledgeBaseSyncWorker
             }
 
             Dictionary<string, string>? existingRevisions = null;
-            if (plan == null && changes.Count > 0 && await _storageManager.ExistsAsync(job.KnowledgeBaseId, ct))
+            if (!forceRechunk && plan == null && changes.Count > 0 && await _storageManager.ExistsAsync(job.KnowledgeBaseId, ct))
             {
                 try
                 {

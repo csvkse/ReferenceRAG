@@ -1814,6 +1814,9 @@ component.template = `
           <n-card :title="kb.name" hoverable>
             <template #header-extra>
               <n-space :size="6" align="center">
+                <n-tag v-if="kb.isBookshelf || kb.kind === 'Bookshelf'" size="small" type="warning" :bordered="false" round>
+                  🔒 书架·锁定
+                </n-tag>
                 <n-tag v-if="kbActiveJob(kb.id)" size="small" type="warning" round style="cursor: pointer" @click="openReindexDrawer(kb)">
                   ⏳ 重构中 {{ reindexBadgePercent(kb.id) }}%
                 </n-tag>
@@ -1878,6 +1881,10 @@ component.template = `
                   <n-button size="small" secondary @click="openExplorerDrawer(kb)">
                     <template #icon><n-icon :component="DocumentTextOutline" /></template>
                     文档切片
+                  </n-button>
+                  <n-button v-if="kb.isBookshelf || kb.kind === 'Bookshelf'" size="small" secondary type="warning" @click="router.push({ path: '/bookshelves', query: { shelfId: kb.id } })">
+                    <template #icon><n-icon :component="BookOutline" /></template>
+                    打开书架
                   </n-button>
                   <n-button size="small" secondary @click="openConnectorsDrawer(kb)">
                     <template #icon><n-icon :component="FolderOutline" /></template>
@@ -2201,12 +2208,15 @@ component.template = `
     <n-drawer v-model:show="showConnectorDrawer" :placement="isMobile ? 'bottom' : 'right'" :width="isMobile ? '100%' : 560" :height="isMobile ? '85dvh' : '100%'">
       <n-drawer-content :title="'连接器管理 - ' + (currentKb?.name || '')">
         <n-space vertical :size="16">
-          <n-alert type="info">
+          <n-alert v-if="currentKb?.isBookshelf || currentKb?.kind === 'Bookshelf'" type="warning">
+            🔒 当前知识库为「快速书架」托管模式：内部文件夹源已锁定，禁止手动新增、修改、重绑或删除连接器；请前往「快速书架」执行文件上传与删除。
+          </n-alert>
+          <n-alert v-else type="info">
             连接器是知识库的数据输入管道。一个知识库可挂载多个本地目录，各目录变更将增量同步到此库专属的底层数据库中。
           </n-alert>
 
           <!-- 添加新连接器表单 -->
-          <n-card title="挂载本地新目录" size="small">
+          <n-card v-if="!(currentKb?.isBookshelf || currentKb?.kind === 'Bookshelf')" title="挂载本地新目录" size="small">
             <n-space vertical :size="10">
               <n-input-group style="width: 100%;">
                 <n-input v-model:value="newConnectorPath" placeholder="本地完整路径 (如 E:\\Notes)" />
@@ -2239,7 +2249,10 @@ component.template = `
                   <n-thing :title="conn.targetPath">
                     <template #description>
                       <n-space align="center" :size="8" style="margin-top: 4px;">
-                        <n-tag size="small" type="default" :bordered="false" round>
+                        <n-tag v-if="conn.isManaged" size="small" type="warning" :bordered="false" round>
+                          🔒 系统托管·只增删
+                        </n-tag>
+                        <n-tag v-else size="small" type="default" :bordered="false" round>
                           来源：{{ getConnectorOrigin(conn) }}
                         </n-tag>
                         <n-tooltip :trigger="isMobile ? 'click' : 'hover'">
@@ -2268,14 +2281,14 @@ component.template = `
                         <n-button v-if="['folder', 'localfolder'].includes(conn.kind?.toLowerCase())" size="small" secondary @click="openFolderReconciliation(conn)">
                           对账预览
                         </n-button>
-                        <n-button size="small" secondary @click="openEditConnectorModal(conn)">
+                        <n-button v-if="!conn.isManaged" size="small" secondary @click="openEditConnectorModal(conn)">
                           <template #icon><n-icon :component="CreateOutline" /></template>
                           编辑
                         </n-button>
-                        <n-button size="small" tertiary type="info" @click="viewInSourceManagement(conn)">
+                        <n-button v-if="!conn.isManaged" size="small" tertiary type="info" @click="viewInSourceManagement(conn)">
                           在源管理中查看
                         </n-button>
-                        <n-button size="small" quaternary type="error" @click="handleDeleteConnector(conn)">
+                        <n-button v-if="!conn.isManaged" size="small" quaternary type="error" @click="handleDeleteConnector(conn)">
                           <template #icon><n-icon :component="TrashOutline" /></template>
                         </n-button>
                       </n-space>

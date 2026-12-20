@@ -9,6 +9,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.ApiHost.Authentication;
+using ReferenceRAG.ApiHost.Configuration;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
@@ -30,31 +31,8 @@ public class ApiKeyMiddleware
     public const string ApiKeyHeaderName = "X-API-Key";
     public const string ApiKeyCookieName = "reference_rag_api_key";
 
-    // 显式白名单：前端 SPA 页面视图路径（仅限 GET / HEAD 请求）
-    private static readonly HashSet<string> WhitelistedSpaPageRoutes = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "/",
-        "/index.html",
-        "/login",
-        "/dashboard",
-        "/search",
-        "/sources",
-        "/knowledge-bases",
-        "/file-search",
-        "/reader",
-        "/settings",
-        "/performance",
-        "/api-help",
-        "/models",
-        "/system",
-        "/bm25-index",
-        "/guide",
-        "/graph",
-        "/ner-curation",
-        "/chat",
-        "/logs",
-        "/apikeys"
-    };
+    // 显式白名单：前端 SPA 页面视图路径（与 RagWebHostExtensions 共享 SpaRoutes 单一事实源）
+    private static readonly HashSet<string> WhitelistedSpaPageRoutes = SpaRoutes.WhitelistedPageRoutes;
 
     // 显式白名单：前端静态资源目录前缀
     private static readonly string[] WhitelistedStaticPrefixes = new[]

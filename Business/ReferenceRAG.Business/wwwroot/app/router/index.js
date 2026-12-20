@@ -46,6 +46,12 @@ const routes = [
                 meta: { title: '知识库管理' }
             },
             {
+                path: 'bookshelves',
+                name: 'Bookshelves',
+                component: () => import('/app/views/Bookshelves.js'),
+                meta: { title: '快速书架' }
+            },
+            {
                 path: 'sources',
                 name: 'Sources',
                 component: () => import('/app/views/Sources.js'),

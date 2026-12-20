@@ -124,14 +124,21 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             else
             {
                 var snapshotSpecId = $"spec_emb_{id}";
+                var isApiBackend = string.Equals(globalCfg?.ActiveBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase)
+                    || !string.IsNullOrWhiteSpace(globalCfg?.ApiBaseUrl);
+                var snapshotDim = isApiBackend && globalCfg?.ApiDimension is > 0
+                    ? globalCfg.ApiDimension.Value
+                    : (_embeddingService?.Dimension > 0 ? _embeddingService.Dimension : 512);
                 var snapshotSpec = new EmbeddingSpec(
                     Id: snapshotSpecId,
                     ModelName: globalCfg?.ModelName ?? "default-model",
-                    Dimension: _embeddingService?.Dimension > 0 ? _embeddingService.Dimension : 1024,
+                    Dimension: snapshotDim,
                     Metric: "cosine",
-                    MaxTokens: 512,
-                    IngestionBackend: globalCfg?.ActiveBackend ?? "local",
-                    SearchBackend: globalCfg?.ActiveBackend ?? "local"
+                    MaxTokens: globalCfg?.MaxSequenceLength > 0 ? globalCfg.MaxSequenceLength : 512,
+                    IngestionBackend: isApiBackend ? "OpenAiApi" : (globalCfg?.ActiveBackend ?? "local"),
+                    IngestionBaseUrl: isApiBackend ? globalCfg?.ApiBaseUrl : null,
+                    IngestionApiKey: isApiBackend ? globalCfg?.ApiKey : null,
+                    SearchBackend: isApiBackend ? "OpenAiApi" : (globalCfg?.ActiveBackend ?? "local")
                 );
                 await _catalog.SaveEmbeddingSpecAsync(snapshotSpec, ct);
                 finalEmbeddingSpecId = snapshotSpecId;
@@ -228,6 +235,10 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         {
             throw new InvalidOperationException($"知识库未找到: {knowledgeBaseId}");
         }
+        if (!KnowledgeBaseMutationPolicies.For(kb).CanManageConnectors)
+        {
+            throw new KnowledgeBaseForbiddenOperationException($"托管书架知识库 [{kb.Name}] 的数据源已锁定，禁止手动新增连接器。");
+        }
 
         var id = Guid.NewGuid().ToString("N")[..16];
         var now = DateTime.UtcNow;
@@ -260,6 +271,10 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         if (kb == null)
         {
             throw new InvalidOperationException($"知识库未找到: {knowledgeBaseId}");
+        }
+        if (!KnowledgeBaseMutationPolicies.For(kb).CanManageConnectors)
+        {
+            throw new KnowledgeBaseForbiddenOperationException($"托管书架知识库 [{kb.Name}] 的数据源已锁定，禁止手动新增连接器。");
         }
 
         var key = NormalizePathKey(targetPath);
@@ -323,8 +338,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             StringComparer.OrdinalIgnoreCase);
         var issues = new List<SourceLinkDriftIssue>();
 
-        // 1) 事实侧：连接器指向的物理目录是否还在
-        foreach (var group in connectors.GroupBy(x => NormalizePathKey(x.Connector.TargetPath)))
+        // 1) 事实侧：连接器指向的物理目录是否还在（跳过托管书架内部连接器，避免产生外部源误报）
+        foreach (var group in connectors.Where(x => !x.Connector.IsManaged && !x.Kb.IsBookshelf).GroupBy(x => NormalizePathKey(x.Connector.TargetPath)))
         {
             ct.ThrowIfCancellationRequested();
             var path = group.First().Connector.TargetPath;
@@ -452,6 +467,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         var connector = await _catalog.GetConnectorAsync(connectorId, ct);
         if (connector == null || !string.Equals(connector.KnowledgeBaseId, knowledgeBaseId, StringComparison.OrdinalIgnoreCase))
             throw new KeyNotFoundException($"连接器未找到: {connectorId}");
+        if (connector.IsManaged)
+            throw new KnowledgeBaseForbiddenOperationException("托管书架内部数据源已锁定，禁止重绑路径。");
 
         var key = NormalizePathKey(newTargetPath);
         var conflict = (await _catalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBaseId, ct))
@@ -494,7 +511,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
                     ChunkCount: chunkCount,
                     IsReachable: isReachable,
                     Reachability: state,
-                    DiagnosticMessage: diagMsg
+                    DiagnosticMessage: diagMsg,
+                    IsManaged: c.IsManaged
                 ));
             }
             return result;
@@ -520,7 +538,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
                     ChunkCount: 0,
                     IsReachable: isReachable,
                     Reachability: state,
-                    DiagnosticMessage: diagMsg ?? $"统计暂不可用: {ex.Message}"
+                    DiagnosticMessage: diagMsg ?? $"统计暂不可用: {ex.Message}",
+                    IsManaged: c.IsManaged
                 ));
             }
             return result;
@@ -598,6 +617,16 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
 
     public async Task<bool> DeleteConnectorAsync(string knowledgeBaseId, string connectorId, bool cascade = true, CancellationToken ct = default)
     {
+        var connector = await _catalog.GetConnectorAsync(connectorId, ct);
+        if (connector == null || !string.Equals(connector.KnowledgeBaseId, knowledgeBaseId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+        if (connector.IsManaged)
+        {
+            throw new KnowledgeBaseForbiddenOperationException("托管书架内部数据源已锁定，禁止删除连接器。");
+        }
+
         if (cascade)
         {
             try
@@ -608,7 +637,8 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             }
             catch (Exception ex)
             {
-                _logger?.LogWarning(ex, "[KnowledgeBaseService] 级联清除连接器 {ConnectorId} 物理数据异常: {Message}", connectorId, ex.Message);
+                _logger?.LogError(ex, "[KnowledgeBaseService] 级联清除连接器 {ConnectorId} 失败，保留连接器记录以允许安全重试", connectorId);
+                throw;
             }
         }
         return await _catalog.DeleteConnectorAsync(connectorId, ct);
@@ -1020,6 +1050,10 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         var connectors = await _catalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBaseId, ct);
         var existing = connectors.FirstOrDefault(c => c.Id == connectorId)
             ?? throw new KeyNotFoundException($"连接器不存在: {connectorId}");
+        if (existing.IsManaged)
+        {
+            throw new KnowledgeBaseForbiddenOperationException("托管书架内部数据源已锁定，禁止修改连接器配置。");
+        }
 
         var targetPath = string.IsNullOrWhiteSpace(request.TargetPath) ? existing.TargetPath : request.TargetPath.Trim();
         var pattern = request.FilePattern != null ? request.FilePattern.Trim() : existing.FilePattern;
@@ -1335,24 +1369,70 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             }
         }
 
-        // 3. 计算向量（若启用且非纯词法）
+        // 3. 计算向量（若启用且非纯词法，并显式透出成功/降级状态而非静默吞异常）
         List<float[]>? vectors = null;
-        if (enableEmbedding && !isPureLexical && _modelRouter != null && sanitizedChunks.Count > 0)
+        string embeddingStatus = isPureLexical || !enableEmbedding ? "NotRequired" : "Pending";
+        string? embeddingWarning = null;
+        int embeddedCount = 0;
+        if (enableEmbedding && !isPureLexical && (_adapterResolver != null || _modelRouter != null) && sanitizedChunks.Count > 0)
         {
+            IEmbeddingBackendAdapter? resolvedAdapter = null;
+            IModelLease<IEmbeddingBackendAdapter>? modelLease = null;
+            string? docPrefix = null;
             try
             {
-                await using var modelLease = await _modelRouter.AcquireLeaseAsync<IEmbeddingBackendAdapter>(
-                    new ModelSelection(specId, "embedding"),
-                    new WorkloadContext($"rechunk_{doc.Id}", Priority: 1),
-                    ct);
+                if (_adapterResolver != null)
+                {
+                    var spec = await _catalog.GetEmbeddingSpecAsync(specId, ct);
+                    if (spec == null)
+                    {
+                        var allSpecs = await ListEmbeddingSpecsAsync(ct);
+                        spec = allSpecs.FirstOrDefault(s => string.Equals(s.Id, specId, StringComparison.OrdinalIgnoreCase));
+                    }
+                    if (spec != null)
+                    {
+                        docPrefix = spec.DocumentPrefix;
+                        resolvedAdapter = await _adapterResolver.CreateForSpecAsync(spec, ct);
+                    }
+                }
+
+                if (resolvedAdapter == null && _modelRouter != null)
+                {
+                    modelLease = await _modelRouter.AcquireLeaseAsync<IEmbeddingBackendAdapter>(
+                        new ModelSelection(specId, "embedding"),
+                        new WorkloadContext($"rechunk_{doc.Id}", Priority: 1),
+                        ct);
+                }
+
+                var client = resolvedAdapter ?? modelLease?.Client
+                    ?? throw new InvalidOperationException($"无法解析向量模型规格 '{specId}' 的可用适配器。");
+
                 var texts = sanitizedChunks.Select(c => c.EmbeddingText ?? c.Text).ToList();
-                var rawVectors = await modelLease.Client.EncodeBatchAsync(texts, null, ct);
+                var rawVectors = await client.EncodeBatchAsync(texts, docPrefix, ct);
                 vectors = rawVectors.ToList();
+                embeddedCount = vectors.Count;
+                embeddingStatus = embeddedCount == sanitizedChunks.Count ? "Ready" : "Degraded";
+                if (embeddingStatus == "Degraded")
+                {
+                    embeddingWarning = $"仅完成 {embeddedCount}/{sanitizedChunks.Count} 个切片向量化。";
+                }
             }
             catch (Exception ex)
             {
+                embeddingStatus = "Degraded";
+                embeddingWarning = $"向量提取异常，已降级保留词法切片: {ex.Message}";
                 _logger?.LogWarning(ex, "[KnowledgeBaseService] 重新切片向量提取异常，降级为词法索引: {Msg}", ex.Message);
             }
+            finally
+            {
+                if (resolvedAdapter != null) await resolvedAdapter.DisposeAsync();
+                if (modelLease != null) await modelLease.DisposeAsync();
+            }
+        }
+        else if (!isPureLexical && enableEmbedding && _adapterResolver == null && _modelRouter == null && sanitizedChunks.Count > 0)
+        {
+            embeddingStatus = "Pending";
+            embeddingWarning = "未配置可用模型路由器或适配器解析器，切片已保存但尚未向量化。";
         }
 
         // 4. 原子提交更新
@@ -1442,7 +1522,10 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
             Status: parseStatus,
             Message: sanitizedChunks.Count > 0
                 ? $"文档重新切片完成，成功生成 {sanitizedChunks.Count} 个切片"
-                : (diagMsg ?? "文档未生成有效切片")
+                : (diagMsg ?? "文档未生成有效切片"),
+            EmbeddingStatus: embeddingStatus,
+            EmbeddingWarning: embeddingWarning,
+            EmbeddedCount: embeddedCount
         );
     }
 

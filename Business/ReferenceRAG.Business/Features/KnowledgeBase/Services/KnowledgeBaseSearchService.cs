@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
+using ReferenceRAG.Core.Features.ModelManagement.Services;
 using ReferenceRAG.Core.Features.Search.Fusion;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
@@ -21,6 +22,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
     private readonly ILogger<KnowledgeBaseSearchService>? _logger;
     private readonly ConfigManager? _configManager;
     private readonly IEmbeddingService? _embeddingService;
+    private readonly IEmbeddingAdapterResolver? _adapterResolver;
+    private readonly IKnowledgeBaseService? _kbService;
     private readonly ResilienceCircuitBreaker _circuitBreaker;
 
     public KnowledgeBaseSearchService(
@@ -30,7 +33,9 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         ILogger<KnowledgeBaseSearchService>? logger = null,
         ConfigManager? configManager = null,
         IEmbeddingService? embeddingService = null,
-        ResilienceCircuitBreaker? circuitBreaker = null)
+        ResilienceCircuitBreaker? circuitBreaker = null,
+        IEmbeddingAdapterResolver? adapterResolver = null,
+        IKnowledgeBaseService? kbService = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _storageManager = storageManager ?? throw new ArgumentNullException(nameof(storageManager));
@@ -38,6 +43,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         _logger = logger;
         _configManager = configManager;
         _embeddingService = embeddingService;
+        _adapterResolver = adapterResolver;
+        _kbService = kbService;
         _circuitBreaker = circuitBreaker ?? new ResilienceCircuitBreaker(failureThreshold: 3, breakDuration: TimeSpan.FromSeconds(30));
     }
 
@@ -246,6 +253,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
 
         var embeddingEnabled = _configManager?.Load().Indexing.EmbeddingEnabled ?? true;
         float[]? queryVector = request.QueryVector;
+        var specQueryVectors = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+        var specQueryErrors = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         bool isDegraded = false;
         string? degradationReason = null;
 
@@ -265,46 +274,106 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             needEmbedding = true;
         }
 
+        // 按目标知识库自己的 EmbeddingSpec 编码查询向量（根治全局模型与独立书架/知识库模型维度或语义空间不一致导致的静默降级）
         if (needEmbedding && (queryVector == null || queryVector.Length == 0))
         {
-            if (!embeddingEnabled || _embeddingService == null)
+            var distinctSpecs = kbDefs.Values
+                .Where(k => !k.IsPureLexical && !string.Equals(k.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase))
+                .Select(k => k.EmbeddingSpecId)
+                .Where(s => !string.IsNullOrWhiteSpace(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            var globalModelName = _configManager?.Load()?.Embedding?.ModelName;
+            var globalDim = _embeddingService?.Dimension ?? 0;
+
+            foreach (var specId in distinctSpecs)
             {
-                if (mode == "semantic" && !request.AllowDegrade)
+                if (!embeddingEnabled)
                 {
-                    throw new InvalidOperationException("Embedding 服务未启用，无法执行语义检索。");
+                    specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
+                    continue;
                 }
-                isDegraded = true;
-                degradationReason = "Embedding 服务未启用，已降级为词法检索";
-            }
-            else if (_circuitBreaker.IsOpen)
-            {
-                if (!request.AllowDegrade)
-                {
-                    throw new InvalidOperationException("向量模型服务暂时不可用（断路器开启）。");
-                }
-                isDegraded = true;
-                degradationReason = "向量模型断路器开启，已降级为词法检索";
-            }
-            else
-            {
+
                 try
                 {
-                    using var embedSpan = TimingScope.Begin("embed.infer", SpanCategory.ModelLoad, "查询向量推理");
-                    queryVector = await _embeddingService.EncodeAsync(request.Query, EmbeddingMode.Query, ct);
-                    embedSpan.SetOutput(queryVector.Length);
-                    _circuitBreaker.RecordSuccess();
+                    EmbeddingSpec? spec = null;
+                    if (_adapterResolver != null)
+                    {
+                        spec = await _catalog.GetEmbeddingSpecAsync(specId, ct);
+                        if (spec == null && _kbService != null)
+                        {
+                            var allSpecs = await _kbService.ListEmbeddingSpecsAsync(ct);
+                            spec = allSpecs.FirstOrDefault(s => string.Equals(s.Id, specId, StringComparison.OrdinalIgnoreCase));
+                        }
+                    }
+
+                    bool isCustomOrRemoteSpec = spec != null && (
+                        string.Equals(spec.IngestionBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase) ||
+                        spec.Id.StartsWith("prov_", StringComparison.OrdinalIgnoreCase) ||
+                        !string.IsNullOrWhiteSpace(spec.IngestionBaseUrl) ||
+                        (globalDim > 0 && spec.Dimension > 0 && spec.Dimension != globalDim) ||
+                        (!string.IsNullOrWhiteSpace(globalModelName) && !string.Equals(spec.ModelName, globalModelName, StringComparison.OrdinalIgnoreCase)));
+
+                    if (isCustomOrRemoteSpec && _adapterResolver != null && spec != null)
+                    {
+                        using var embedSpan = TimingScope.Begin("embed.infer.spec", SpanCategory.ModelLoad, $"按库规格推理查询向量 ({spec.Id})");
+                        await using var adapter = await _adapterResolver.CreateForSpecAsync(spec, ct);
+                        var batch = await adapter.EncodeBatchAsync(new[] { request.Query }, spec.QueryPrefix, ct);
+                        if (batch is { Length: > 0 } && batch[0] is { Length: > 0 })
+                        {
+                            specQueryVectors[specId] = batch[0];
+                            embedSpan.SetOutput(batch[0].Length);
+                            continue;
+                        }
+                    }
+
+                    // 回退使用全局 _embeddingService（仅当规格与全局兼容或未注入 _adapterResolver）
+                    if (_embeddingService == null)
+                    {
+                        specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
+                    }
+                    else if (_circuitBreaker.IsOpen)
+                    {
+                        specQueryErrors[specId] = "向量模型断路器开启，已降级为词法检索";
+                    }
+                    else if (spec != null && globalDim > 0 && spec.Dimension > 0 && spec.Dimension != globalDim)
+                    {
+                        specQueryErrors[specId] = $"查询向量维度({globalDim})与知识库规格 {specId} ({spec.Dimension}) 不匹配";
+                    }
+                    else
+                    {
+                        using var embedSpan = TimingScope.Begin("embed.infer", SpanCategory.ModelLoad, "查询向量推理");
+                        var vec = await _embeddingService.EncodeAsync(request.Query, EmbeddingMode.Query, ct);
+                        embedSpan.SetOutput(vec.Length);
+                        _circuitBreaker.RecordSuccess();
+                        specQueryVectors[specId] = vec;
+                        queryVector ??= vec;
+                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     _circuitBreaker.RecordFailure();
-                    if (!request.AllowDegrade)
-                    {
-                        throw;
-                    }
-                    isDegraded = true;
-                    _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败，降级为词法检索");
-                    degradationReason = "向量模型异常，已降级为词法检索";
+                    _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败 (spec={SpecId}): {Msg}", specId, ex.Message);
+                    specQueryErrors[specId] = $"向量模型异常 ({specId}): {ex.Message}";
                 }
+            }
+
+            // 如果全部非词法库都没拿到查询向量
+            if (distinctSpecs.Count > 0 && specQueryVectors.Count == 0 && queryVector == null)
+            {
+                var firstErr = specQueryErrors.Values.FirstOrDefault() ?? "Embedding 服务未启用，已降级为词法检索";
+                if (mode == "semantic" && !request.AllowDegrade)
+                {
+                    throw new InvalidOperationException(firstErr);
+                }
+                isDegraded = true;
+                degradationReason = firstErr;
+            }
+            else if (specQueryErrors.Count > 0)
+            {
+                isDegraded = true;
+                degradationReason = specQueryErrors.Values.First();
             }
         }
 
@@ -324,12 +393,15 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             {
                 var kbDef = kbDefs[kbId];
                 var isKbPureLexical = kbDef.IsPureLexical || string.Equals(kbDef.EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase);
+                float[]? kbResolvedQueryVector = request.QueryVector is { Length: > 0 }
+                    ? request.QueryVector
+                    : (specQueryVectors.TryGetValue(kbDef.EmbeddingSpecId, out var sv) ? sv : queryVector);
 
                 if (isKbPureLexical)
                 {
                     plannedChannels.Add("lexical");
                 }
-                else if (mode == "lexical" || request.UseLexicalTokenizer || (isDegraded && request.AllowDegrade))
+                else if (mode == "lexical" || request.UseLexicalTokenizer || (kbResolvedQueryVector == null && request.AllowDegrade))
                 {
                     plannedChannels.Add("lexical");
                 }
@@ -340,7 +412,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 else // hybrid or auto
                 {
                     plannedChannels.Add("lexical");
-                    if (queryVector != null && queryVector.Length > 0)
+                    if (kbResolvedQueryVector != null && kbResolvedQueryVector.Length > 0)
                     {
                         plannedChannels.Add("vector");
                     }
@@ -387,7 +459,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     }
                     var topKCandidate = Math.Min(80, Math.Max(20, 3 * request.TopK));
                     var kbUseLexical = plannedChannels.Contains("lexical");
-                    var kbQueryVector = plannedChannels.Contains("vector") ? queryVector : null;
+                    var kbQueryVector = plannedChannels.Contains("vector") ? kbResolvedQueryVector : null;
 
                     var snapshot = await lease.Store.RecallAsync(new RecallRequest(
                         Query: request.Query,

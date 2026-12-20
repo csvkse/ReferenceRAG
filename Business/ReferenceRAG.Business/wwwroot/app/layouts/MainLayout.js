@@ -86,6 +86,11 @@ const component = /*@__PURE__*/ _defineComponent({
                         icon: renderIcon(LayersOutline)
                     },
                     {
+                        label: '快速书架',
+                        key: 'Bookshelves',
+                        icon: renderIcon(BookOutline)
+                    },
+                    {
                         label: '模型管理',
                         key: 'Models',
                         icon: renderIcon(CubeOutline)

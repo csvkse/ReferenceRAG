@@ -1,5 +1,4 @@
 using System;
-using System.Text.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using ReferenceRAG.Core.Interfaces;
@@ -16,11 +15,6 @@ namespace ReferenceRAG.Service.McpTools;
 /// </summary>
 public static class McpPermissionGuard
 {
-    private static readonly JsonSerializerOptions JsonOptions = new()
-    {
-        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
     public static bool CheckPermission(IServiceProvider sp, string toolName, out string? errorJson)
     {
         var httpContextAccessor = sp.GetService<IHttpContextAccessor>();
@@ -35,21 +29,13 @@ public static class McpPermissionGuard
                 var liveKey = keyStore.GetByIdAsync(currentKey.Id).GetAwaiter().GetResult();
                 if (liveKey == null || !liveKey.IsEnabled)
                 {
-                    errorJson = JsonSerializer.Serialize(new
-                    {
-                        success = false,
-                        error = $"此 API Key 已被停用或废止（名称: '{currentKey.Name}'）"
-                    }, JsonOptions);
+                    errorJson = McpResult.Fail($"此 API Key 已被停用或废止（名称: '{currentKey.Name}'）", McpErrorCodes.Forbidden);
                     return false;
                 }
 
                 if (liveKey.ExpiresAt.HasValue && liveKey.ExpiresAt.Value < DateTime.UtcNow)
                 {
-                    errorJson = JsonSerializer.Serialize(new
-                    {
-                        success = false,
-                        error = $"此 API Key 已过期（名称: '{currentKey.Name}'）"
-                    }, JsonOptions);
+                    errorJson = McpResult.Fail($"此 API Key 已过期（名称: '{currentKey.Name}'）", McpErrorCodes.Forbidden);
                     return false;
                 }
 
@@ -63,11 +49,9 @@ public static class McpPermissionGuard
         if (currentKey != null && !ApiKeyPermissionMatrix.IsMcpToolPermitted(currentKey, toolName))
         {
             var module = McpCatalogRegistry.GetModuleByToolName(toolName) ?? "unknown";
-            errorJson = JsonSerializer.Serialize(new
-            {
-                success = false,
-                error = $"此 API Key 未被授权调用 MCP 工具 '{toolName}'（归属业务模块: '{module}'）"
-            }, JsonOptions);
+            errorJson = McpResult.Fail(
+                $"此 API Key 未被授权调用 MCP 工具 '{toolName}'（归属业务模块: '{module}'）",
+                McpErrorCodes.Forbidden);
             return false;
         }
 

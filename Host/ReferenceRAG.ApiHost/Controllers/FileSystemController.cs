@@ -236,6 +236,9 @@ public sealed partial class FileSystemController : ControllerBase
             return Conflict(new { error = "目标目录已存在" });
         }
 
+        if (TryBlockManagedBookshelfMutation(normalized, out var managedErr))
+            return managedErr!;
+
         try
         {
             Directory.CreateDirectory(normalized);
@@ -568,6 +571,9 @@ public sealed partial class FileSystemController : ControllerBase
         if (!TryAuthorizeSandboxPath(normalized, request.SourcePath, "无权限在指定知识源范围之外写入文件", out var sandboxErr))
             return sandboxErr!;
 
+        if (TryBlockManagedBookshelfMutation(normalized, out var managedErr))
+            return managedErr!;
+
         var contentBytes = Encoding.UTF8.GetByteCount(request.Content ?? string.Empty);
         if (contentBytes > MaxTextBytes)
             return BadRequest(new { error = $"内容大小超过 5MB 限制（当前 {contentBytes / 1024 / 1024}MB）" });
@@ -606,6 +612,18 @@ public sealed partial class FileSystemController : ControllerBase
 
         if (FileBrowserPath.IsRoot(from))
             return BadRequest(new { error = "禁止对系统根目录进行破坏性操作" });
+
+        if (TryBlockManagedBookshelfMutation(from, out var managedFromErr))
+            return managedFromErr!;
+
+        if (!string.IsNullOrWhiteSpace(request.TargetPath))
+        {
+            string normActionTarget;
+            try { normActionTarget = FileBrowserPath.Normalize(request.TargetPath); }
+            catch (ArgumentException ex) { return BadRequest(new { error = ex.Message }); }
+            if (TryBlockManagedBookshelfMutation(normActionTarget, out var managedTargetErr))
+                return managedTargetErr!;
+        }
 
         if (!string.IsNullOrWhiteSpace(request.SandBoxRoot))
         {
@@ -732,6 +750,9 @@ public sealed partial class FileSystemController : ControllerBase
         if (!TryAuthorizeSandboxPath(normalized, sourcePath, "上传目标越出授权的知识源沙箱范围", out var sandboxErr))
             return sandboxErr!;
 
+        if (TryBlockManagedBookshelfMutation(normalized, out var managedErr))
+            return managedErr!;
+
         if (!Directory.Exists(normalized))
             return BadRequest(new { error = $"目标目录不存在: {normalized}" });
 
@@ -850,6 +871,21 @@ public sealed partial class FileSystemController : ControllerBase
         }
 
         return true;
+    }
+
+    private bool TryBlockManagedBookshelfMutation(string normalizedPath, out IActionResult? errorResult)
+    {
+        errorResult = null;
+        var configManager = HttpContext?.RequestServices?.GetService<ConfigManager>();
+        var dataRoot = configManager?.Load()?.DataPath ?? "data";
+        if (ManagedBookshelfPathGuard.IsProtectedManagedPath(dataRoot, normalizedPath, _linkProbe))
+        {
+            _logger.LogWarning("[FileSystemController] 拒绝直接修改内部托管书架/知识库目录: {Path}", normalizedPath);
+            errorResult = StatusCode(StatusCodes.Status403Forbidden,
+                new { error = "该路径属于系统内部托管知识库/书架目录，只允许通过书架接口进行上传或删除操作。" });
+            return true;
+        }
+        return false;
     }
 
     private static void CopyDirectoryRecursively(string sourceDir, string destinationDir, IFileSystemLinkProbe? linkProbe = null)

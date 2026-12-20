@@ -190,7 +190,7 @@ public sealed class KnowledgeBaseJobWorker : BackgroundService
                             FinishedAt: null
                         );
                         await catalog.SaveJobAsync(childJob, linkedToken);
-                        var childResult = await syncWorker.ExecuteSyncAsync(childJob, connectorInstance, linkedToken);
+                        var childResult = await syncWorker.ExecuteSyncAsync(childJob, connectorInstance, linkedToken, forceRechunk: true);
                         if (childResult.Status is JobStatus.Succeeded or JobStatus.PartiallySucceeded)
                         {
                             succeeded++;

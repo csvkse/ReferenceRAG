@@ -27,6 +27,19 @@ public enum KnowledgeBaseMode
 }
 
 /// <summary>
+/// 知识库类型（标准自由挂载库 vs 快速书架托管库）
+/// </summary>
+[JsonConverter(typeof(JsonStringEnumConverter))]
+public enum KnowledgeBaseKind
+{
+    /// <summary>标准知识库：自由绑定/编辑外部文件夹与单文件连接器</summary>
+    Standard,
+
+    /// <summary>快速书架托管库：绑定系统内部不可编辑文件夹源，文件只允许增删，按书籍为单位处理</summary>
+    Bookshelf
+}
+
+/// <summary>
 /// 知识库定义实体（保存在全局 Catalog）
 /// </summary>
 public sealed record KnowledgeBaseDefinition(
@@ -39,10 +52,13 @@ public sealed record KnowledgeBaseDefinition(
     string EmbeddingSpecId,
     DateTime CreatedAt,
     DateTime UpdatedAt,
-    string ChunkingSpecId = "spec_chunk_default")
+    string ChunkingSpecId = "spec_chunk_default",
+    string Kind = "Standard")
 {
     [JsonIgnore]
     public bool IsPureLexical => string.Equals(EmbeddingSpecId, "spec_lexical_only", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(EmbeddingSpecId);
+
+    public bool IsBookshelf => string.Equals(Kind, "Bookshelf", StringComparison.OrdinalIgnoreCase);
 
     public KnowledgeBaseMode Mode => IsPureLexical ? KnowledgeBaseMode.PureLexical : KnowledgeBaseMode.Hybrid;
 }
@@ -138,7 +154,8 @@ public record ConnectorDefinition(
     long ConfigRevision,
     bool Enabled,
     DateTime CreatedAt,
-    DateTime UpdatedAt);
+    DateTime UpdatedAt,
+    bool IsManaged = false);
 
 /// <summary>
 /// 连接器综合详情（含物理切片统计与可达性及诊断）
@@ -157,7 +174,8 @@ public sealed record ConnectorDetailDto(
     int ChunkCount,
     bool IsReachable,
     ConnectorReachabilityState Reachability = ConnectorReachabilityState.Reachable,
-    string? DiagnosticMessage = null) : ConnectorDefinition(Id, KnowledgeBaseId, Kind, TargetPath, FilePattern, ConfigRevision, Enabled, CreatedAt, UpdatedAt);
+    string? DiagnosticMessage = null,
+    bool IsManaged = false) : ConnectorDefinition(Id, KnowledgeBaseId, Kind, TargetPath, FilePattern, ConfigRevision, Enabled, CreatedAt, UpdatedAt, IsManaged);
 
 /// <summary>
 /// 连接器物理统计快照（跨库聚合用轻量读模型：不含可达性探测与诊断信息）。
@@ -526,11 +544,100 @@ public sealed record KnowledgeBaseDocumentRecord(
     string? ParseStatus = null,
     string? DiagnosticMessage = null,
     string? Title = null,
-    string? NameMatchField = null)
+    string? NameMatchField = null,
+    string? ChunkingSpecId = null,
+    string? BookConfigJson = null,
+    string? EmbeddingStatus = null,
+    string? GraphStatus = null,
+    long FileSizeBytes = 0)
 {
     public string FileName => GetFileName(SourceKey);
 
     internal static string GetFileName(string sourceKey) => sourceKey[(sourceKey.LastIndexOfAny(['/', '\\']) + 1)..];
+}
+
+/// <summary>
+/// 单书（文档级）可覆写配置（不包含 EmbeddingSpecId，保障同库向量空间可比性）
+/// </summary>
+public sealed record BookProcessingConfig(
+    string? ChunkingSpecId = null,
+    int? InlineMaxTokens = null,
+    int? InlineMinTokens = null,
+    int? InlineOverlapTokens = null,
+    string? InlineStrategyType = null,
+    bool? EnableOcr = null,
+    int? StartPage = null,
+    int? MaxPages = null,
+    string? GraphStrategy = null,
+    string? GraphTier = null);
+
+/// <summary>
+/// 知识库变更策略违例异常（映射到 HTTP 403 Forbidden）
+/// </summary>
+public sealed class KnowledgeBaseForbiddenOperationException : InvalidOperationException
+{
+    public KnowledgeBaseForbiddenOperationException(string message) : base(message) { }
+}
+
+/// <summary>
+/// 书架同名文件上传冲突异常（映射到 HTTP 409 Conflict，携带已存在书籍信息供前端提示用户选择）
+/// </summary>
+public sealed class BookshelfFileConflictException : InvalidOperationException
+{
+    public string FileName { get; }
+    public string? ExistingBookId { get; }
+    public string SuggestedFileName { get; }
+
+    public BookshelfFileConflictException(string fileName, string? existingBookId, string suggestedFileName)
+        : base($"书架中已存在同名文件 '{fileName}'，请选择重命名共存、覆盖替换或取消。")
+    {
+        FileName = fileName;
+        ExistingBookId = existingBookId;
+        SuggestedFileName = suggestedFileName;
+    }
+}
+
+/// <summary>
+/// 知识库变更权限策略（Strategy Pattern）：收敛标准库与托管书架库的允许/禁止边界。
+/// </summary>
+public interface IKnowledgeBaseMutationPolicy
+{
+    bool CanManageConnectors { get; }
+    bool CanEditConnectorTarget { get; }
+    bool CanModifyPhysicalFiles { get; }
+    bool CanUploadManagedFiles { get; }
+    bool AutoDeleteDiskOnDocumentDelete { get; }
+    bool SkipExternalSourceReconciliation { get; }
+}
+
+public sealed class StandardKnowledgeBaseMutationPolicy : IKnowledgeBaseMutationPolicy
+{
+    public static StandardKnowledgeBaseMutationPolicy Instance { get; } = new();
+    public bool CanManageConnectors => true;
+    public bool CanEditConnectorTarget => true;
+    public bool CanModifyPhysicalFiles => true;
+    public bool CanUploadManagedFiles => false;
+    public bool AutoDeleteDiskOnDocumentDelete => false;
+    public bool SkipExternalSourceReconciliation => false;
+}
+
+public sealed class BookshelfKnowledgeBaseMutationPolicy : IKnowledgeBaseMutationPolicy
+{
+    public static BookshelfKnowledgeBaseMutationPolicy Instance { get; } = new();
+    public bool CanManageConnectors => false;
+    public bool CanEditConnectorTarget => false;
+    public bool CanModifyPhysicalFiles => false;
+    public bool CanUploadManagedFiles => true;
+    public bool AutoDeleteDiskOnDocumentDelete => true;
+    public bool SkipExternalSourceReconciliation => true;
+}
+
+public static class KnowledgeBaseMutationPolicies
+{
+    public static IKnowledgeBaseMutationPolicy For(KnowledgeBaseDefinition? kb)
+        => kb?.IsBookshelf == true
+            ? BookshelfKnowledgeBaseMutationPolicy.Instance
+            : StandardKnowledgeBaseMutationPolicy.Instance;
 }
 
 /// <summary>
@@ -643,7 +750,10 @@ public sealed record RechunkDocumentResult(
     int ChunkCount,
     long DocumentVersion,
     string Status,
-    string? Message = null);
+    string? Message = null,
+    string? EmbeddingStatus = null,
+    string? EmbeddingWarning = null,
+    int EmbeddedCount = 0);
 
 /// <summary>
 /// 连接器更新请求

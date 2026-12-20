@@ -250,6 +250,24 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await alterDiag.ExecuteNonQueryAsync(ct);
             } catch (SqliteException) { }
 
+            foreach (var colSql in new[]
+            {
+                "ALTER TABLE documents ADD COLUMN chunking_spec_id TEXT;",
+                "ALTER TABLE documents ADD COLUMN book_config_json TEXT;",
+                "ALTER TABLE documents ADD COLUMN embedding_status TEXT;",
+                "ALTER TABLE documents ADD COLUMN graph_status TEXT;",
+                "ALTER TABLE documents ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;"
+            })
+            {
+                try
+                {
+                    using var alterBookCol = conn.CreateCommand();
+                    alterBookCol.CommandText = colSql;
+                    await alterBookCol.ExecuteNonQueryAsync(ct);
+                }
+                catch (SqliteException) { }
+            }
+
             try {
                 using var alterEntityGen = conn.CreateCommand();
                 alterEntityGen.CommandText = "ALTER TABLE kb_manifest ADD COLUMN entity_generation INTEGER NOT NULL DEFAULT 0;";
@@ -2478,6 +2496,13 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         var headingPath = reader.IsDBNull(10) ? null : reader.GetString(10);
 
                         var docVec = BytesToFloats(blob);
+                        if (queryVector.Length != docVec.Length)
+                        {
+                            _logger?.LogWarning(
+                                "[SqliteKnowledgeBaseStore] 向量维度不匹配，跳过文档向量评分: KbId={KbId}, ChunkId={ChunkId}, QueryDim={QueryDim}, DocDim={DocDim}",
+                                KnowledgeBaseId, chunkId, queryVector.Length, docVec.Length);
+                            continue;
+                        }
                         var sim = CosineSimilarity(queryVector.AsSpan(), docVec.AsSpan());
                         if (sim > 0.0)
                         {
@@ -3507,7 +3532,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                        d.content_hash, d.document_version,
                        (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
                        d.created_at, d.updated_at,
-                       d.parse_status, d.diagnostic_message, d.title, {matchedField}
+                       d.parse_status, d.diagnostic_message, d.title, {matchedField},
+                       d.chunking_spec_id, d.book_config_json, d.embedding_status, d.graph_status, d.file_size_bytes
                 FROM documents d
                 {whereSql}
                 ORDER BY {order}
@@ -3535,7 +3561,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     ParseStatus: reader.IsDBNull(10) ? null : reader.GetString(10),
                     DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11),
                     Title: reader.IsDBNull(12) ? null : reader.GetString(12),
-                    NameMatchField: reader.IsDBNull(13) ? null : reader.GetString(13)
+                    NameMatchField: reader.IsDBNull(13) ? null : reader.GetString(13),
+                    ChunkingSpecId: reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : null,
+                    BookConfigJson: reader.FieldCount > 15 && !reader.IsDBNull(15) ? reader.GetString(15) : null,
+                    EmbeddingStatus: reader.FieldCount > 16 && !reader.IsDBNull(16) ? reader.GetString(16) : null,
+                    GraphStatus: reader.FieldCount > 17 && !reader.IsDBNull(17) ? reader.GetString(17) : null,
+                    FileSizeBytes: reader.FieldCount > 18 && !reader.IsDBNull(18) ? reader.GetInt64(18) : 0
                 ));
             }
         }
@@ -3552,7 +3583,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                    d.content_hash, d.document_version,
                    (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
                    d.created_at, d.updated_at,
-                   d.parse_status, d.diagnostic_message, d.title
+                   d.parse_status, d.diagnostic_message, d.title,
+                   d.chunking_spec_id, d.book_config_json, d.embedding_status, d.graph_status, d.file_size_bytes
             FROM documents d
             WHERE d.id = @id;
         ";
@@ -3573,7 +3605,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 UpdatedAt: DateTime.Parse(reader.GetString(9)),
                 ParseStatus: reader.IsDBNull(10) ? null : reader.GetString(10),
                 DiagnosticMessage: reader.IsDBNull(11) ? null : reader.GetString(11),
-                Title: reader.IsDBNull(12) ? null : reader.GetString(12)
+                Title: reader.IsDBNull(12) ? null : reader.GetString(12),
+                ChunkingSpecId: reader.FieldCount > 13 && !reader.IsDBNull(13) ? reader.GetString(13) : null,
+                BookConfigJson: reader.FieldCount > 14 && !reader.IsDBNull(14) ? reader.GetString(14) : null,
+                EmbeddingStatus: reader.FieldCount > 15 && !reader.IsDBNull(15) ? reader.GetString(15) : null,
+                GraphStatus: reader.FieldCount > 16 && !reader.IsDBNull(16) ? reader.GetString(16) : null,
+                FileSizeBytes: reader.FieldCount > 17 && !reader.IsDBNull(17) ? reader.GetInt64(17) : 0
             );
         }
         return null;
@@ -5065,5 +5102,396 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         }
 
         return result;
+    }
+
+    // ==================== 快速书架 / 单书扩展存储实现 ====================
+    public async Task<KnowledgeBaseDocumentRecord> RegisterUploadedDocumentAsync(
+        string connectorId,
+        string sourceKey,
+        string locator,
+        string contentHash,
+        long fileSizeBytes,
+        string? sourceRevision = null,
+        string? title = null,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var tx = conn.BeginTransaction();
+
+            var now = DateTime.UtcNow;
+            var nowStr = now.ToString("O");
+            var finalTitle = string.IsNullOrWhiteSpace(title) ? Path.GetFileNameWithoutExtension(sourceKey) : title;
+
+            string? existingId = null;
+            using (var checkCmd = conn.CreateCommand())
+            {
+                checkCmd.Transaction = tx;
+                checkCmd.CommandText = "SELECT id FROM documents WHERE connector_id = @conn_id AND source_key = @key LIMIT 1;";
+                checkCmd.Parameters.AddWithValue("@conn_id", connectorId);
+                checkCmd.Parameters.AddWithValue("@key", sourceKey);
+                existingId = (await checkCmd.ExecuteScalarAsync(ct)) as string;
+            }
+
+            var docId = existingId ?? $"doc_{Guid.NewGuid():N}"[..16];
+            if (existingId == null)
+            {
+                using var insertCmd = conn.CreateCommand();
+                insertCmd.Transaction = tx;
+                insertCmd.CommandText = @"
+                    INSERT INTO documents (
+                        id, connector_id, source_key, locator, source_revision, content_hash,
+                        document_version, parse_status, title, diagnostic_message,
+                        embedding_status, graph_status, file_size_bytes, created_at, updated_at
+                    ) VALUES (
+                        @id, @conn_id, @key, @locator, @rev, @hash,
+                        1, 'Uploaded', @title, NULL,
+                        'None', 'None', @size, @now, @now
+                    );";
+                insertCmd.Parameters.AddWithValue("@id", docId);
+                insertCmd.Parameters.AddWithValue("@conn_id", connectorId);
+                insertCmd.Parameters.AddWithValue("@key", sourceKey);
+                insertCmd.Parameters.AddWithValue("@locator", locator);
+                insertCmd.Parameters.AddWithValue("@rev", (object?)sourceRevision ?? DBNull.Value);
+                insertCmd.Parameters.AddWithValue("@hash", contentHash);
+                insertCmd.Parameters.AddWithValue("@title", finalTitle);
+                insertCmd.Parameters.AddWithValue("@size", fileSizeBytes);
+                insertCmd.Parameters.AddWithValue("@now", nowStr);
+                await insertCmd.ExecuteNonQueryAsync(ct);
+            }
+            else
+            {
+                using var updateCmd = conn.CreateCommand();
+                updateCmd.Transaction = tx;
+                updateCmd.CommandText = @"
+                    UPDATE documents
+                    SET locator = @locator,
+                        source_revision = @rev,
+                        content_hash = @hash,
+                        title = @title,
+                        parse_status = 'Uploaded',
+                        diagnostic_message = NULL,
+                        embedding_status = 'None',
+                        graph_status = 'None',
+                        file_size_bytes = @size,
+                        document_version = document_version + 1,
+                        updated_at = @now
+                    WHERE id = @id;";
+                updateCmd.Parameters.AddWithValue("@id", docId);
+                updateCmd.Parameters.AddWithValue("@locator", locator);
+                updateCmd.Parameters.AddWithValue("@rev", (object?)sourceRevision ?? DBNull.Value);
+                updateCmd.Parameters.AddWithValue("@hash", contentHash);
+                updateCmd.Parameters.AddWithValue("@title", finalTitle);
+                updateCmd.Parameters.AddWithValue("@size", fileSizeBytes);
+                updateCmd.Parameters.AddWithValue("@now", nowStr);
+                await updateCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            tx.Commit();
+
+            return new KnowledgeBaseDocumentRecord(
+                Id: docId,
+                ConnectorId: connectorId,
+                SourceKey: sourceKey,
+                Locator: locator,
+                SourceRevision: sourceRevision,
+                ContentHash: contentHash,
+                DocumentVersion: 1,
+                ChunkCount: 0,
+                CreatedAt: now,
+                UpdatedAt: now,
+                ParseStatus: "Uploaded",
+                Title: finalTitle,
+                EmbeddingStatus: "None",
+                GraphStatus: "None",
+                FileSizeBytes: fileSizeBytes);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task UpdateDocumentBookConfigAsync(
+        string documentId,
+        string? chunkingSpecId,
+        string? bookConfigJson,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = @"
+                UPDATE documents
+                SET chunking_spec_id = @chunk_spec,
+                    book_config_json = @cfg_json,
+                    updated_at = @now
+                WHERE id = @id;";
+            cmd.Parameters.AddWithValue("@id", documentId);
+            cmd.Parameters.AddWithValue("@chunk_spec", string.IsNullOrWhiteSpace(chunkingSpecId) ? DBNull.Value : chunkingSpecId);
+            cmd.Parameters.AddWithValue("@cfg_json", string.IsNullOrWhiteSpace(bookConfigJson) ? DBNull.Value : bookConfigJson);
+            cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task UpdateDocumentProcessingStatusAsync(
+        string documentId,
+        string? embeddingStatus = null,
+        string? graphStatus = null,
+        string? diagnosticMessage = null,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var cmd = conn.CreateCommand();
+            var sets = new List<string> { "updated_at = @now" };
+            cmd.Parameters.AddWithValue("@id", documentId);
+            cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+
+            if (embeddingStatus != null)
+            {
+                sets.Add("embedding_status = @emb_status");
+                cmd.Parameters.AddWithValue("@emb_status", embeddingStatus);
+            }
+            if (graphStatus != null)
+            {
+                sets.Add("graph_status = @graph_status");
+                cmd.Parameters.AddWithValue("@graph_status", graphStatus);
+            }
+            if (diagnosticMessage != null)
+            {
+                sets.Add("diagnostic_message = @diag");
+                cmd.Parameters.AddWithValue("@diag", diagnosticMessage);
+            }
+
+            cmd.CommandText = $"UPDATE documents SET {string.Join(", ", sets)} WHERE id = @id;";
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<int> ReplaceDocumentVectorsAsync(
+        string documentId,
+        IReadOnlyList<(string ChunkId, float[] Vector)> vectors,
+        string? producerCohort = null,
+        CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var tx = conn.BeginTransaction();
+
+            using (var delCmd = conn.CreateCommand())
+            {
+                delCmd.Transaction = tx;
+                delCmd.CommandText = "DELETE FROM chunk_vectors WHERE document_id = @doc_id;";
+                delCmd.Parameters.AddWithValue("@doc_id", documentId);
+                await delCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            int inserted = 0;
+            using (var insCmd = conn.CreateCommand())
+            {
+                insCmd.Transaction = tx;
+                insCmd.CommandText = @"
+                    INSERT INTO chunk_vectors (chunk_id, document_id, vector_blob, dimension, producer_cohort)
+                    VALUES (@chunk_id, @doc_id, @blob, @dim, @cohort);";
+                var pChunkId = insCmd.Parameters.Add("@chunk_id", SqliteType.Text);
+                var pDocId = insCmd.Parameters.Add("@doc_id", SqliteType.Text);
+                var pBlob = insCmd.Parameters.Add("@blob", SqliteType.Blob);
+                var pDim = insCmd.Parameters.Add("@dim", SqliteType.Integer);
+                var pCohort = insCmd.Parameters.Add("@cohort", SqliteType.Text);
+
+                pDocId.Value = documentId;
+                pCohort.Value = (object?)producerCohort ?? DBNull.Value;
+
+                foreach (var (chunkId, vec) in vectors)
+                {
+                    if (vec == null || vec.Length == 0) continue;
+                    pChunkId.Value = chunkId;
+                    pBlob.Value = FloatsToBytes(vec);
+                    pDim.Value = vec.Length;
+                    await insCmd.ExecuteNonQueryAsync(ct);
+                    inserted++;
+                }
+            }
+
+            using (var bumpCmd = conn.CreateCommand())
+            {
+                bumpCmd.Transaction = tx;
+                bumpCmd.CommandText = @"
+                    UPDATE kb_manifest
+                    SET read_revision = read_revision + 1,
+                        vector_generation = vector_generation + 1,
+                        active_vector_count = (SELECT COUNT(*) FROM chunk_vectors),
+                        updated_at = @now
+                    WHERE kb_id = @kb_id;";
+                bumpCmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+                bumpCmd.Parameters.AddWithValue("@kb_id", KnowledgeBaseId);
+                await bumpCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            tx.Commit();
+            return inserted;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<int> ClearDocumentVectorsAsync(string documentId, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        await _writeGate.WaitAsync(ct);
+        try
+        {
+            using var conn = CreateConnection();
+            using var tx = conn.BeginTransaction();
+            int removed;
+            using (var delCmd = conn.CreateCommand())
+            {
+                delCmd.Transaction = tx;
+                delCmd.CommandText = "DELETE FROM chunk_vectors WHERE document_id = @doc_id;";
+                delCmd.Parameters.AddWithValue("@doc_id", documentId);
+                removed = await delCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            using (var bumpCmd = conn.CreateCommand())
+            {
+                bumpCmd.Transaction = tx;
+                bumpCmd.CommandText = @"
+                    UPDATE kb_manifest
+                    SET read_revision = read_revision + 1,
+                        vector_generation = vector_generation + 1,
+                        active_vector_count = (SELECT COUNT(*) FROM chunk_vectors),
+                        updated_at = @now
+                    WHERE kb_id = @kb_id;";
+                bumpCmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
+                bumpCmd.Parameters.AddWithValue("@kb_id", KnowledgeBaseId);
+                await bumpCmd.ExecuteNonQueryAsync(ct);
+            }
+
+            tx.Commit();
+            return removed;
+        }
+        finally
+        {
+            _writeGate.Release();
+        }
+    }
+
+    public async Task<int> GetDocumentVectorCountAsync(string documentId, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection(readOnly: true);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM chunk_vectors WHERE document_id = @doc_id;";
+        cmd.Parameters.AddWithValue("@doc_id", documentId);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct));
+    }
+
+    public async Task<IReadOnlyDictionary<string, (int VectorCount, int GraphNodeCount)>> GetDocumentReadinessStatsAsync(CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        var vecMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        var sourceKeyToDocId = new Dictionary<string, string>(StringComparer.Ordinal);
+        var result = new Dictionary<string, (int VectorCount, int GraphNodeCount)>(StringComparer.Ordinal);
+
+        using var conn = CreateConnection(readOnly: true);
+        using (var docCmd = conn.CreateCommand())
+        {
+            docCmd.CommandText = "SELECT id, source_key FROM documents;";
+            using var reader = await docCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var docId = reader.GetString(0);
+                var key = reader.GetString(1);
+                sourceKeyToDocId[key] = docId;
+                result[docId] = (0, 0);
+            }
+        }
+
+        using (var vecCmd = conn.CreateCommand())
+        {
+            vecCmd.CommandText = "SELECT document_id, COUNT(*) FROM chunk_vectors GROUP BY document_id;";
+            using var reader = await vecCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                vecMap[reader.GetString(0)] = reader.GetInt32(1);
+            }
+        }
+
+        var graphMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        using (var graphCmd = conn.CreateCommand())
+        {
+            graphCmd.CommandText = "SELECT from_id, COUNT(DISTINCT to_id) FROM graph_edges GROUP BY from_id;";
+            using var reader = await graphCmd.ExecuteReaderAsync(ct);
+            while (await reader.ReadAsync(ct))
+            {
+                var fromId = reader.GetString(0);
+                if (sourceKeyToDocId.TryGetValue(fromId, out var docId))
+                {
+                    graphMap[docId] = reader.GetInt32(1);
+                }
+            }
+        }
+
+        foreach (var docId in result.Keys.ToList())
+        {
+            vecMap.TryGetValue(docId, out var vc);
+            graphMap.TryGetValue(docId, out var gc);
+            result[docId] = (vc, gc);
+        }
+
+        return result;
+    }
+
+    public async Task<string?> GetDocumentTextForGraphAsync(string documentId, CancellationToken ct = default)
+    {
+        await InitializeAsync(ct);
+        using var conn = CreateConnection(readOnly: true);
+        using var cmd = conn.CreateCommand();
+        cmd.CommandText = @"
+            SELECT c.text, c.text_blob
+            FROM chunks c
+            WHERE c.document_id = @doc_id
+              AND c.enabled = 1
+            ORDER BY c.ordinal;";
+        cmd.Parameters.AddWithValue("@doc_id", documentId);
+
+        var sb = new System.Text.StringBuilder();
+        using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+        {
+            var rawText = reader.IsDBNull(0) ? string.Empty : reader.GetString(0);
+            var textBlob = reader.IsDBNull(1) ? null : (byte[])reader.GetValue(1);
+            var chunkText = ChunkTextCodec.Decode(rawText, textBlob);
+            if (!string.IsNullOrWhiteSpace(chunkText))
+            {
+                if (sb.Length > 0) sb.Append("\n\n");
+                sb.Append(chunkText);
+            }
+        }
+        return sb.Length > 0 ? sb.ToString() : null;
     }
 }

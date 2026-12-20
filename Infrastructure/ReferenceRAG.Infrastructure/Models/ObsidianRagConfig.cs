@@ -61,6 +61,11 @@ public class ObsidianRagConfig
     public IndexingConfig Indexing { get; set; } = new();
 
     /// <summary>
+    /// 快速书架托管模式配置
+    /// </summary>
+    public BookshelfConfig Bookshelf { get; set; } = new();
+
+    /// <summary>
     /// 模型中心与下载配置 (HuggingFace / 镜像源 / Token)
     /// </summary>
     public ModelHubConfig ModelHub { get; set; } = new();
@@ -973,6 +978,24 @@ public class RerankConfig
 /// <summary>
 /// 索引配置
 /// </summary>
+/// <summary>
+/// 快速书架托管模式配置
+/// </summary>
+public class BookshelfConfig
+{
+    /// <summary>快速书架功能总开关（回退降级用，关闭后保留只读查询并拦截写入与处理入口）</summary>
+    public bool Enabled { get; set; } = true;
+
+    /// <summary>单文件上传大小上限（字节），默认 200 MiB，可配置为 150~200 MiB 或按部署环境调整</summary>
+    public long MaxUploadBytes { get; set; } = 200L * 1024 * 1024;
+
+    /// <summary>允许上传的电子书/文档扩展名白名单</summary>
+    public string[] AllowedExtensions { get; set; } = new[]
+    {
+        ".pdf", ".epub", ".docx", ".txt", ".md", ".markdown", ".csv", ".rst", ".html", ".htm", ".json", ".yaml", ".yml", ".xml", ".log"
+    };
+}
+
 public class IndexingConfig
 {
     /// <summary>文件夹对账达到此删除数量时需要额外确认。</summary>

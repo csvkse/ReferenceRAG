@@ -11,6 +11,7 @@ public static class McpErrorCodes
 {
     public const string InternalError = "internal_error";
     public const string InvalidArgument = "invalid_argument";
+    public const string Conflict = "conflict";
     public const string Forbidden = "forbidden";
     public const string ServiceUnavailable = "service_unavailable";
 

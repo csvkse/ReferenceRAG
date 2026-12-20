@@ -496,6 +496,35 @@ export const knowledgeBasesApi = {
     getLinkEvents: (take = 50) => api.get('/knowledge-bases/link-events', { params: { take } })
 };
 
+// 快速书架模式 API
+export const bookshelvesApi = {
+    getMeta: () => api.get('/bookshelves/meta'),
+    getTemplates: () => api.get('/bookshelves/templates'),
+    getAll: () => api.get('/bookshelves'),
+    create: (data) => api.post('/bookshelves', data),
+    update: (id, data) => api.put(`/bookshelves/${encodeURIComponent(id)}`, data),
+    delete: (id) => api.delete(`/bookshelves/${encodeURIComponent(id)}`),
+    listBooks: (id, params) => api.get(`/bookshelves/${encodeURIComponent(id)}/books`, { params }),
+    getBook: (id, bookId) => api.get(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}`),
+    uploadBook: (id, file, { conflictPolicy = 'prompt', autoProcess = 'none', onUploadProgress } = {}) => {
+        const formData = new FormData();
+        formData.append('file', file);
+        return api.post(`/bookshelves/${encodeURIComponent(id)}/books`, formData, {
+            params: { conflictPolicy, autoProcess },
+            headers: { 'Content-Type': 'multipart/form-data' },
+            timeout: 600000,
+            onUploadProgress
+        });
+    },
+    deleteBook: (id, bookId) => api.delete(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}`),
+    updateBookConfig: (id, bookId, data) => api.put(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/config`, data),
+    chunkBook: (id, bookId, data = {}) => api.post(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/chunk`, data, { timeout: 600000 }),
+    embedBook: (id, bookId) => api.post(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/embed`, null, { timeout: 600000 }),
+    buildBookGraph: (id, bookId, params = {}) => api.post(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/graph`, null, { params, timeout: 600000 }),
+    verifyBook: (id, bookId) => api.get(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/verify`),
+    compareBook: (id, bookId, data) => api.post(`/bookshelves/${encodeURIComponent(id)}/books/${encodeURIComponent(bookId)}/compare`, data)
+};
+
 // 跨知识库受控单轨检索与证据链 API
 export const knowledgeBaseSearchApi = {
     search: (data, config) => api.post('/knowledge-base-search', data, config),
