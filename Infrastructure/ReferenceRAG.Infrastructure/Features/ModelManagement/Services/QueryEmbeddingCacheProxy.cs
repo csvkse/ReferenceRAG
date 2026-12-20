@@ -13,7 +13,7 @@ namespace ReferenceRAG.Core.Features.ModelManagement.Services;
 /// 查询向量高性能有界 LRU 缓存代理 (Query Embedding Cache Proxy)
 /// 针对高频重复/变体问句，实现 0ms 向量生成，避免重复 200~500ms 模型推理耗时。
 /// </summary>
-public sealed class QueryEmbeddingCacheProxy : IEmbeddingService, IModelRuntimeTelemetryProvider
+public sealed class QueryEmbeddingCacheProxy : IEmbeddingService, IModelRuntimeTelemetryProvider, IModelRetentionPolicyTarget
 {
     private readonly IEmbeddingService _inner;
     private readonly int _maxCapacity;
@@ -78,6 +78,21 @@ public sealed class QueryEmbeddingCacheProxy : IEmbeddingService, IModelRuntimeT
     {
         _cache.Clear();
     }
+
+    public void UpdateRetentionPolicy(ModelRetentionStrategy strategy, int idleTimeoutSeconds, bool unloadOnlyWhenMinimizedToTray)
+    {
+        GetRetentionPolicyTarget().UpdateRetentionPolicy(strategy, idleTimeoutSeconds, unloadOnlyWhenMinimizedToTray);
+    }
+
+    public void UpdateRetentionPolicy(ObsidianRagConfig config)
+    {
+        ArgumentNullException.ThrowIfNull(config);
+        GetRetentionPolicyTarget().UpdateRetentionPolicy(config);
+    }
+
+    private IModelRetentionPolicyTarget GetRetentionPolicyTarget() =>
+        _inner as IModelRetentionPolicyTarget
+        ?? throw new InvalidOperationException("The wrapped embedding service does not support retention policy updates.");
 
     public int CachedCount => _cache.Count;
 

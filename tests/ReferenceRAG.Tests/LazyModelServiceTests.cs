@@ -147,6 +147,29 @@ public class LazyModelServiceTests
     }
 
     [Fact]
+    public async Task SlidingExpiration_UnloadsInHeadlessHost_WhenTrayOnlySettingIsEnabled()
+    {
+        var config = new ObsidianRagConfig
+        {
+            ModelIdleTimeoutSeconds = 1,
+            UnloadOnlyWhenMinimizedToTray = true
+        };
+        var configManager = new ConfigManager(config);
+        using var service = new LazyEmbeddingService(
+            new EmbeddingOptions { ModelPath = "missing.onnx", ModelName = "test" },
+            null,
+            () => new EmbeddingService(new EmbeddingOptions { ModelPath = "missing.onnx", ModelName = "test" }),
+            configManager: configManager);
+
+        await service.EncodeAsync("headless idle test");
+        Assert.True(service.IsModelLoaded);
+
+        await Task.Delay(1500);
+
+        Assert.False(service.IsModelLoaded, "Web-hosted models should unload when idle without a window state service.");
+    }
+
+    [Fact]
     public async Task SlidingExpiration_CancelIdleTimer_WhenRestoredToForeground()
     {
         var windowState = new WindowStateService();

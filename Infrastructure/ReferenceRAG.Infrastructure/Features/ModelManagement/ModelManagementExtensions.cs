@@ -23,9 +23,6 @@ public static class ModelManagementExtensions
         services.AddSingleton<IModelTelemetryStrategy, OpenAiTelemetryStrategy>();
         services.AddSingleton<IModelTelemetryService, ModelTelemetryService>();
 
-        // 注册窗口与托盘生命周期感知服务（单例）
-        services.AddSingleton<IWindowStateService, WindowStateService>();
-
         // 注册 GPU 显存管理器（单例 + HostedService）
         services.AddSingleton<IGpuMemoryManager, GpuMemoryManager>();
         services.AddHostedService(sp => (GpuMemoryManager)sp.GetRequiredService<IGpuMemoryManager>());

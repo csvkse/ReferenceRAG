@@ -340,4 +340,30 @@ pwsh scripts/deploy-linux.ps1 -Mode Official -FrontendOnly
 - Linux 目标需提供 Docker、`flock`、`timeout` 和 `curl`。同一 `DEPLOY_REMOTE_DIR` 下，同一容器的热更与容器切换使用同一把锁。应急恢复前查看脚本报告及旧容器状态。
 - 本地可运行 `pwsh -NoProfile -File scripts/test-deploy-linux.ps1` 和 `python scripts/test-deployment-remote.py`。Windows 运行后一项时，可把 `REFERENCERAG_TEST_SH` 指向 Git for Windows 的 `bin/sh.exe`。两套测试均使用隔离夹具。
 
+### 8.7 构建与验证产物清理规范 (`support/artifacts` 体积治理)
+
+`support/artifacts/` 用于存放本地桌面变体打包验证（`desktop-variant-qa-*`）、端到端测试运行快照（`test-runs/*`）及性能冒烟报告。由于自包含发布（self-contained `dotnet publish`）会反复拷贝完整 .NET 运行时与 CUDA/ONNX/LLamaSharp 原生库，单次 QA 或多轮 `publish`/`publish-v2` 测试极易累积数 GB 冗余文件。
+
+虽已在 `.gitignore` 与 `.dockerignore` 中排除（不会进入 Git 仓库或 Docker 构建上下文），但为避免本地磁盘膨胀及干扰后续部署/排障，**每次完成桌面打包验证、端到端测试或正式发布部署后，应按以下规范清理**：
+
+1. **禁止跨轮次堆积全量发布目录**：
+   - 端到端测试或 QA 验证结束后，及时删除 `support/artifacts/desktop-variant-qa-*` 与 `support/artifacts/test-runs/*/publish*`；如需留档，仅保留体积极小的报告/日志（如 `smoke-perf-report.*`、`fixture.json`、`logs/`）。
+2. **部署前/发版后一键清理命令（PowerShell）**：
+   ```powershell
+   # 查看 support/artifacts 各子目录占用
+   Get-ChildItem support/artifacts -Directory | ForEach-Object {
+       $mb = ((Get-ChildItem $_.FullName -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum) / 1MB
+       "{0,-55} {1,8:N2} MB" -f $_.Name, $mb
+   }
+
+   # 清理一次性桌面变体 QA 产物与测试运行中的冗余 publish 目录（保留顶层报告与 logs）
+   Remove-Item support/artifacts/desktop-variant-qa-* -Recurse -Force -ErrorAction SilentlyContinue
+   Get-ChildItem support/artifacts/test-runs -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+       Get-ChildItem $_.FullName -Directory -Filter "publish*" | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+   }
+   ```
+3. **脚本与自动化约束**：
+   - 新增 QA 或验证脚本若需在 `support/artifacts/` 下生成 `dotnet publish` 产物，应优先复用单一输出目录（覆盖而非递增 `publish-v2`/`publish-v3`），并在验证通过后自动清理二进制目录，仅保留摘要报告。
+
+
 

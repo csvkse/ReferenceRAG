@@ -222,7 +222,7 @@ if (swaggerEnabled)
 // 共用端点注册、目录初始化（与 Desktop/HostBootstrapper 共用）
 try
 {
-    app.UseRagEndpoints();
+    await app.UseRagEndpointsAsync();
 }
 catch (UnauthorizedAccessException ex)
 {

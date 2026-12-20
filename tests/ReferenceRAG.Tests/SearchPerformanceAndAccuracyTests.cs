@@ -6,6 +6,9 @@ using ReferenceRAG.Core.Features.Search;
 using ReferenceRAG.Core.Features.Search.Fusion;
 using ReferenceRAG.Core.Helpers;
 using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Extensions;
+using Microsoft.Extensions.DependencyInjection;
+using ReferenceRAG.Core.Models;
 using Xunit;
 
 namespace ReferenceRAG.Tests;
@@ -100,6 +103,54 @@ public class SearchPerformanceAndAccuracyTests
         // 再次调用应当重新编码
         await proxy.EncodeAsync("金庸武侠小说", EmbeddingMode.Query, CancellationToken.None);
         Assert.Equal(4, encodeCallCount);
+    }
+
+    [Fact]
+    public void QueryEmbeddingCacheProxy_ForwardsRetentionPolicyToInnerTarget()
+    {
+        var mockInner = new Mock<IEmbeddingService>();
+        var retentionTarget = mockInner.As<IModelRetentionPolicyTarget>();
+        var config = new ObsidianRagConfig
+        {
+            ModelRetentionStrategy = ModelRetentionStrategy.SlidingExpiration,
+            ModelIdleTimeoutSeconds = 12,
+            UnloadOnlyWhenMinimizedToTray = false
+        };
+        var proxy = new QueryEmbeddingCacheProxy(mockInner.Object);
+
+        ((IModelRetentionPolicyTarget)proxy).UpdateRetentionPolicy(config);
+        ((IModelRetentionPolicyTarget)proxy).UpdateRetentionPolicy(
+            ModelRetentionStrategy.Permanent,
+            0,
+            true);
+
+        retentionTarget.Verify(target => target.UpdateRetentionPolicy(config), Times.Once);
+        retentionTarget.Verify(target => target.UpdateRetentionPolicy(
+            ModelRetentionStrategy.Permanent,
+            0,
+            true), Times.Once);
+    }
+
+    [Fact]
+    public void QueryEmbeddingCacheProxy_RejectsRetentionUpdateWhenInnerDoesNotSupportIt()
+    {
+        var proxy = new QueryEmbeddingCacheProxy(Mock.Of<IEmbeddingService>());
+
+        Assert.Throws<InvalidOperationException>(() =>
+            ((IModelRetentionPolicyTarget)proxy).UpdateRetentionPolicy(
+                ModelRetentionStrategy.Permanent,
+                0,
+                false));
+    }
+
+    [Fact]
+    public void AddModelManagement_DoesNotRegisterWindowStateForHeadlessHosts()
+    {
+        var services = new ServiceCollection();
+
+        services.AddModelManagement();
+
+        Assert.DoesNotContain(services, descriptor => descriptor.ServiceType == typeof(IWindowStateService));
     }
 
     [Fact]

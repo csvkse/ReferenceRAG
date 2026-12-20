@@ -427,7 +427,7 @@ public sealed class E2ESmokeFixture : IAsyncLifetime
 
         App = builder.Build();
         App.UseApiKeyAuthentication();
-        App.UseRagEndpoints();
+        await App.UseRagEndpointsAsync();
 
         await App.InitializeSearchAsync();
         await App.StartAsync();

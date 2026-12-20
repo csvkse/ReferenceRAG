@@ -189,6 +189,88 @@ public class KnowledgeBaseConvergenceGateTests : IDisposable
     }
 
     [Fact]
+    public async Task LegacySourceMigrator_DoesNotRecreateDeletedConnectorAfterRestart()
+    {
+        var catalogDbPath = Path.Combine(_tempDir, "restart-catalog.db");
+        var sourcePath = Path.Combine(_tempDir, "legacy-temp-source");
+        Directory.CreateDirectory(sourcePath);
+        var configManager = new ConfigManager(new ObsidianRagConfig
+        {
+            Sources = new List<SourceFolder>
+            {
+                new() { Name = "Temp", Path = sourcePath, Enabled = true }
+            }
+        });
+
+        string knowledgeBaseId;
+        string connectorId;
+        using (var catalog = new CatalogStore(catalogDbPath))
+        {
+            await LegacySourceMigrator.MigrateLegacySourcesAsync(catalog, configManager);
+            var knowledgeBase = Assert.Single(await catalog.ListKnowledgeBasesAsync());
+            var connector = Assert.Single(await catalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBase.Id));
+            knowledgeBaseId = knowledgeBase.Id;
+            connectorId = connector.Id;
+            Assert.True(await catalog.DeleteConnectorAsync(connectorId));
+        }
+
+        using var restartedCatalog = new CatalogStore(catalogDbPath);
+        await restartedCatalog.InitializeAsync();
+
+        await LegacySourceMigrator.MigrateLegacySourcesAsync(restartedCatalog, configManager);
+
+        Assert.Empty(await restartedCatalog.GetConnectorsByKnowledgeBaseAsync(knowledgeBaseId));
+    }
+
+    [Fact]
+    public async Task DeleteConnectorAsync_DoesNotDeleteConnectorOwnedByAnotherKnowledgeBase()
+    {
+        using var catalog = new CatalogStore(Path.Combine(_tempDir, "connector-ownership.db"));
+        await catalog.InitializeAsync();
+        var now = DateTime.UtcNow;
+        await catalog.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition(
+            "kb-route", "Route KB", null, true, 1, 1, "spec_lexical_only", now, now));
+        await catalog.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition(
+            "kb-owner", "Owner KB", null, true, 1, 1, "spec_lexical_only", now, now));
+        var connector = new ConnectorDefinition(
+            "connector-owned", "kb-owner", "LocalFolder", Path.Combine(_tempDir, "owned"), "*.md",
+            1, true, now, now);
+        await catalog.SaveConnectorAsync(connector);
+        var service = new KnowledgeBaseService(catalog, Mock.Of<IKnowledgeBaseStorageManager>());
+
+        var deleted = await service.DeleteConnectorAsync("kb-route", connector.Id, cascade: false);
+
+        Assert.False(deleted);
+        Assert.Equal("kb-owner", (await catalog.GetConnectorAsync(connector.Id))?.KnowledgeBaseId);
+    }
+
+    [Fact]
+    public async Task DeleteConnectorAsync_PreservesConnectorWhenCascadeCleanupFails()
+    {
+        using var catalog = new CatalogStore(Path.Combine(_tempDir, "connector-cascade-failure.db"));
+        await catalog.InitializeAsync();
+        var now = DateTime.UtcNow;
+        await catalog.SaveKnowledgeBaseAsync(new KnowledgeBaseDefinition(
+            "kb-cascade", "Cascade KB", null, true, 1, 1, "spec_lexical_only", now, now));
+        var connector = new ConnectorDefinition(
+            "connector-cascade", "kb-cascade", "LocalFolder", Path.Combine(_tempDir, "cascade"), "*.md",
+            1, true, now, now);
+        await catalog.SaveConnectorAsync(connector);
+
+        var storageManager = new Mock<IKnowledgeBaseStorageManager>();
+        storageManager
+            .Setup(manager => manager.AcquireLeaseAsync(
+                "kb-cascade", StorageAccess.ReadWrite, It.IsAny<CancellationToken>()))
+            .Returns(ValueTask.FromException<IStorageLease>(new IOException("fixture cleanup failure")));
+        var service = new KnowledgeBaseService(catalog, storageManager.Object);
+
+        await Assert.ThrowsAsync<IOException>(
+            () => service.DeleteConnectorAsync("kb-cascade", connector.Id, cascade: true));
+
+        Assert.NotNull(await catalog.GetConnectorAsync(connector.Id));
+    }
+
+    [Fact]
     public async Task Gate4_SearchService_FederatesKnowledgeBases_WhenSourcesEmpty()
     {
         // Arrange: 构造 Mock 知识库搜索服务，包含《神雕侠侣》切片

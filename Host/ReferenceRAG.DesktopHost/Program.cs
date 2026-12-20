@@ -90,6 +90,7 @@ internal static partial class Program
         builder.Services.AddInProcessServer(enableApi);
         var platform = new DesktopPlatformActions();
         builder.Services.AddSingleton<ReferenceRAG.Business.Features.App.Contracts.IPlatformActions>(platform);
+        builder.Services.AddSingleton<IWindowStateService, ReferenceRAG.Core.Services.WindowStateService>();
         builder.Services.AddControllers().AddApplicationPart(typeof(AIQueryController).Assembly).AddJsonOptions(o => {
             o.JsonSerializerOptions.PropertyNamingPolicy = null;
             o.JsonSerializerOptions.NumberHandling = JsonNumberHandling.AllowNamedFloatingPointLiterals;
@@ -109,7 +110,7 @@ internal static partial class Program
         app.UseAppMcpHelper();
         app.UseSwagger();
         if (enableApi) app.UseSwaggerUI(c => c.SwaggerEndpoint("/swagger/v1/swagger.json", "ReferenceRAG API v1"));
-        app.UseRagEndpoints();
+        app.UseRagEndpointsAsync().GetAwaiter().GetResult();
         LogStartup("Initializing search");
         Task.Run(async () => { await app.InitializeSearchAsync(); await app.StartAsync(); }).GetAwaiter().GetResult();
         LogStartup("Business host started");
