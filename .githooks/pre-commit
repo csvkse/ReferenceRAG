@@ -10,10 +10,47 @@ if [ ! -f "$SCAN_SCRIPT" ]; then
     exit 0
 fi
 
-# 优先尝试 pwsh (PowerShell 7+), 其次尝试 powershell (Windows PowerShell 5.1)
-if command -v pwsh >/dev/null 2>&1; then
+# 优先尝试可用 pwsh (PowerShell 7+, 规避损坏的 shim)，其次尝试 powershell，最后回退 python3 只读凭据扫描
+run_pwsh_scan() {
+    pwsh -NoProfile -Command 'exit 0' >/dev/null 2>&1 || return 127
     pwsh -NoProfile -File "$SCAN_SCRIPT" -StagedOnly
+}
+
+if command -v pwsh >/dev/null 2>&1; then
+    run_pwsh_scan
     EXIT_CODE=$?
+    if [ $EXIT_CODE -eq 127 ]; then
+        if command -v python3 >/dev/null 2>&1; then
+            python3 - "$REPO_ROOT" <<'PY'
+import re, subprocess, sys
+root = sys.argv[1]
+files = subprocess.check_output(["git", "-C", root, "diff", "--cached", "--name-only", "--diff-filter=ACMR"], text=True).splitlines()
+patterns = [
+    ("openai/sf key", re.compile(r'sk-[A-Za-z0-9]{20,}')),
+    ("rag_live key", re.compile(r'rag_live_[0-9a-f]{16,}')),
+    ("private key", re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----')),
+]
+hits = []
+for rel in files:
+    if rel.endswith((".nupkg", ".png", ".jpg", ".onnx", ".gguf", ".db", ".md")):
+        continue
+    try:
+        txt = subprocess.check_output(["git", "-C", root, "show", f":{rel}"], text=True, errors="ignore")
+    except Exception:
+        continue
+    for label, pat in patterns:
+        if pat.search(txt):
+            hits.append((rel, label))
+if hits:
+    print("Staged credential scan violations:", hits, file=sys.stderr)
+    sys.exit(1)
+PY
+            EXIT_CODE=$?
+        else
+            echo "Warning: pwsh shim failed and python3 not found. Skipping client-side hook."
+            exit 0
+        fi
+    fi
 elif command -v powershell >/dev/null 2>&1; then
     powershell -NoProfile -File "$SCAN_SCRIPT" -StagedOnly
     EXIT_CODE=$?

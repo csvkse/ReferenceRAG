@@ -89,12 +89,20 @@ try {
     }
     else {
         Write-Host "Running QualityGateContractTests & AuditFixRegressionTests..." -ForegroundColor Yellow
-        dotnet test tests/ReferenceRAG.Tests/ReferenceRAG.Tests.csproj --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~AuditFixRegressionTests|FullyQualifiedName~ModelDownloadArchitectureTests" --logger "console;verbosity=normal"
+        $testsAssets = Join-Path $RepoRoot "tests\ReferenceRAG.Tests\obj\project.assets.json"
+        if (-not (Test-Path $testsAssets)) {
+            throw "Missing $testsAssets — run 'dotnet restore' before executing backend tests to avoid silent no-op exit code 0."
+        }
+        dotnet test tests/ReferenceRAG.Tests/ReferenceRAG.Tests.csproj --no-restore --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~AuditFixRegressionTests|FullyQualifiedName~ModelDownloadArchitectureTests|FullyQualifiedName~BookshelfRootCauseGatesTests|FullyQualifiedName~BookshelfModeTests" --logger "console;verbosity=normal"
         if ($LASTEXITCODE -ne 0) {
             throw "ReferenceRAG.Tests failed with code $LASTEXITCODE"
         }
 
-        dotnet test tests/ReferenceRAG.Host.Tests/ReferenceRAG.Host.Tests.csproj --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~MafChatServiceTests|FullyQualifiedName~ThreeTierSlmOptimizationTests|FullyQualifiedName~ChatToolCalling|FullyQualifiedName~ChatThoughtAndContextUsageTests|FullyQualifiedName~ChatMultimodalAndMultiTurnToolTests|FullyQualifiedName~FrontendViewIntegrityTests|FullyQualifiedName~DesktopHostIdentityGateTests|FullyQualifiedName~StartupWindowCoordinatorTests|FullyQualifiedName~StartupWindowSizingTests|FullyQualifiedName~ConfigBootstrap|FullyQualifiedName~ConfigPathResolver|FullyQualifiedName~NetworkBindingResolver|FullyQualifiedName~DataDirectoryLease|FullyQualifiedName~LoggingPathResolution|FullyQualifiedName~ApiKeyAuthorizationTests|FullyQualifiedName~EndpointScopeParityGateTests|FullyQualifiedName~MetaCatalogContractTests|FullyQualifiedName~OcrCustomApiAndMcpTests|FullyQualifiedName~ApiKeyMiddlewareWhitelistTests|FullyQualifiedName~McpInputSchemaGateTests|FullyQualifiedName~ControllerDependencyInjectionQualityGateTests|FullyQualifiedName~SpaRouteContractGateTests" --logger "console;verbosity=normal"
+        $hostTestsAssets = Join-Path $RepoRoot "tests\ReferenceRAG.Host.Tests\obj\project.assets.json"
+        if (-not (Test-Path $hostTestsAssets)) {
+            throw "Missing $hostTestsAssets — run 'dotnet restore' before executing host tests to avoid silent no-op exit code 0."
+        }
+        dotnet test tests/ReferenceRAG.Host.Tests/ReferenceRAG.Host.Tests.csproj --no-restore --filter "FullyQualifiedName~ContractTests|FullyQualifiedName~MafChatServiceTests|FullyQualifiedName~ThreeTierSlmOptimizationTests|FullyQualifiedName~ChatToolCalling|FullyQualifiedName~ChatThoughtAndContextUsageTests|FullyQualifiedName~ChatMultimodalAndMultiTurnToolTests|FullyQualifiedName~FrontendViewIntegrityTests|FullyQualifiedName~DesktopHostIdentityGateTests|FullyQualifiedName~StartupWindowCoordinatorTests|FullyQualifiedName~StartupWindowSizingTests|FullyQualifiedName~ConfigBootstrap|FullyQualifiedName~ConfigPathResolver|FullyQualifiedName~NetworkBindingResolver|FullyQualifiedName~DataDirectoryLease|FullyQualifiedName~LoggingPathResolution|FullyQualifiedName~ApiKeyAuthorizationTests|FullyQualifiedName~EndpointScopeParityGateTests|FullyQualifiedName~MetaCatalogContractTests|FullyQualifiedName~OcrCustomApiAndMcpTests|FullyQualifiedName~ApiKeyMiddlewareWhitelistTests|FullyQualifiedName~McpInputSchemaGateTests|FullyQualifiedName~ControllerDependencyInjectionQualityGateTests|FullyQualifiedName~SpaRouteContractGateTests" --logger "console;verbosity=normal"
         if ($LASTEXITCODE -ne 0) {
             throw "ReferenceRAG.Host.Tests failed with code $LASTEXITCODE"
         }

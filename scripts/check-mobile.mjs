@@ -29,21 +29,23 @@ function extractTemplates(src) {
   const out = [];
   const dq = src.match(/^component\.template = (".*");$/m);
   if (dq) { out.push(JSON.parse(dq[1])); return out; }
-  const marker = 'component.template = `';
-  const start = src.indexOf(marker);
-  if (start !== -1) {
-    let i = start + marker.length, buf = '';
-    while (i < src.length) {
-      const c = src[i];
-      if (c === '\\') {
-        const n = src[i + 1];
-        buf += n === 'n' ? '\n' : n === 't' ? '\t' : n;
-        i += 2; continue;
+  for (const marker of ['component.template = `', '    template: `']) {
+    const start = src.indexOf(marker);
+    if (start !== -1) {
+      let i = start + marker.length, buf = '';
+      while (i < src.length) {
+        const c = src[i];
+        if (c === '\\') {
+          const n = src[i + 1];
+          buf += n === 'n' ? '\n' : n === 't' ? '\t' : n;
+          i += 2; continue;
+        }
+        if (c === '`') break;
+        buf += c; i++;
       }
-      if (c === '`') break;
-      buf += c; i++;
+      out.push(buf);
+      return out;
     }
-    out.push(buf);
   }
   return out;
 }

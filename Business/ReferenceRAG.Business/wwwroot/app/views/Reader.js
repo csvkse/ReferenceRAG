@@ -2432,7 +2432,7 @@ component.template = `
     :style="{
       display: 'flex',
       flexDirection: 'column',
-      height: isZenMode ? '100vh' : 'calc(100dvh - 100px)',
+      height: isZenMode ? '100dvh' : 'calc(100dvh - 100px)',
       gap: isZenMode ? '4px' : '12px',
       position: isZenMode ? 'fixed' : 'relative',
       inset: isZenMode ? '0' : 'auto',

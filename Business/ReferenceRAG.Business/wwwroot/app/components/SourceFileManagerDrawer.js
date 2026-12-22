@@ -735,17 +735,17 @@ export default _defineComponent({
         </n-modal>
 
         <!-- 新建文件夹弹窗 -->
-        <n-modal v-model:show="showMkdirModal" preset="dialog" title="新建文件夹" positive-text="创建" negative-text="取消" :loading="creatingFolder" @positive-click="handleCreateFolder">
+        <n-modal v-model:show="showMkdirModal" preset="dialog" title="新建文件夹" style="max-width: 95vw;" positive-text="创建" negative-text="取消" :loading="creatingFolder" @positive-click="handleCreateFolder">
           <n-input v-model:value="newFolderName" placeholder="输入文件夹名称" autofocus @keydown.enter="handleCreateFolder" />
         </n-modal>
 
         <!-- 新建文件弹窗 -->
-        <n-modal v-model:show="showNewFileModal" preset="dialog" title="新建文件" positive-text="创建并编辑" negative-text="取消" @positive-click="handleCreateFile">
+        <n-modal v-model:show="showNewFileModal" preset="dialog" title="新建文件" style="max-width: 95vw;" positive-text="创建并编辑" negative-text="取消" @positive-click="handleCreateFile">
           <n-input v-model:value="newFileName" placeholder="例如: new_note.md" autofocus @keydown.enter="handleCreateFile" />
         </n-modal>
 
         <!-- 重命名弹窗 -->
-        <n-modal v-model:show="showRenameModal" preset="dialog" title="重命名" positive-text="确定" negative-text="取消" :loading="renaming" @positive-click="handleConfirmRename">
+        <n-modal v-model:show="showRenameModal" preset="dialog" title="重命名" style="max-width: 95vw;" positive-text="确定" negative-text="取消" :loading="renaming" @positive-click="handleConfirmRename">
           <n-input v-model:value="renameNewName" placeholder="输入新名称" autofocus @keydown.enter="handleConfirmRename" />
         </n-modal>
 
