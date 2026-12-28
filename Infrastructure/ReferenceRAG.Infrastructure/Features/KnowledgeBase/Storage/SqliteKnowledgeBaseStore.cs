@@ -1112,10 +1112,16 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         ReferenceRAG.Infrastructure.Features.Graph.Curation.CompiledCurationRuleSet? rules = null)
     {
         var baseTokens = LexicalSegmenter.CutForSearch(text).ToList();
-        if (rules == null) return string.Join(' ', baseTokens);
-
-        var outTokens = new List<string>(baseTokens.Count + 4);
+        var expanded = new List<string>(baseTokens.Count + 8);
         foreach (var tok in baseTokens)
+        {
+            expanded.Add(tok);
+            ReferenceRAG.Core.Features.Codebase.CamelSnakeIdentifierTokenizerStrategy.Default.ExpandIdentifiers(tok, expanded);
+        }
+        if (rules == null) return string.Join(' ', expanded);
+
+        var outTokens = new List<string>(expanded.Count + 4);
+        foreach (var tok in expanded)
         {
             if (rules.Stopwords.Contains(tok)) continue;
             if (rules.ForceSplits.TryGetValue(tok, out var parts))
@@ -2342,10 +2348,20 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
 
         var queriesToTry = new List<string>();
         LexicalQueryPlan? lexicalQueryPlan = null;
-        if (useLexicalRecall && useLexicalTable)
+        if (useLexicalRecall && useLexicalTable && lexicalReady)
         {
             lexicalQueryPlan = await BuildLexicalQueryPlanAsync(conn, tx, request.Query ?? string.Empty, readRevision, ct);
             queriesToTry.AddRange(lexicalQueryPlan.Queries);
+
+            // 长句优化：当锚点词 >= 6 且存在宽泛 OR 地板层时，在地板层前插入 Top-4 高 IDF 核心锚点组合，
+            // 避免 12 词全 AND 归零后直接跌落到全量 12 词 OR 造成冷缓存 IO 尖刺。
+            if (lexicalQueryPlan.AnchorTerms.Count >= 6 && queriesToTry.Count >= 2)
+            {
+                static string Q(string t) => $"\"{t.Replace("\"", "\"\"")}\"";
+                var a = lexicalQueryPlan.AnchorTerms;
+                var midTier = $"({Q(a[0])} OR {Q(a[1])}) AND ({Q(a[2])} OR {Q(a[3])})";
+                queriesToTry.Insert(queriesToTry.Count - 1, midTier);
+            }
         }
         else if (useLexicalRecall)
         {
@@ -2364,9 +2380,11 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
 
         var seenChunkIds = new HashSet<string>(StringComparer.Ordinal);
         var usedRecallFloorHit = false;
+        var usedLikeFallback = false;
         if (useLexicalRecall && useLexicalTable && !lexicalReady)
         {
             // 降级通道：词法倒排索引尚未补齐时，用关键词 LIKE 扫描兜底（毫秒级，绝不阻塞在分词建索引上）
+            usedLikeFallback = true;
             using var fb = TimingScope.Begin("kb.lexical.like-fallback", SpanCategory.Io, "关键词扫描兜底");
             var fallbackItems = await ExecuteLikeFallbackAsync(conn, tx, request, scopeClause, folderClause, folderParams, seenChunkIds, ct);
             bm25Items.AddRange(fallbackItems);
@@ -2387,10 +2405,22 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             }
         }
 
+        static RecallItem TraceLexical(RecallItem item, int rank, int hop) =>
+            item with { ScoreTrace = new ScoreTrace(Lexical: item.Score, LexicalRank: rank, Hop: hop) };
+
+        for (int j = 0; j < bm25Items.Count; j++)
+            bm25Items[j] = TraceLexical(bm25Items[j], j + 1, 1);
+
         // 1.1 级联早停状态机裁决 (Cascade Early-Pruning State Machine)
-        if (request.Query != null && bm25Items.Count > 0 && (request.DocumentIds == null || request.QueryVector is not { Length: > 0 }))
+        // 命中 like-fallback 降级时直接短路跳过，避免在 Stale 索引上浪费早停与无效二跳开销
+        if (!usedLikeFallback && request.Query != null && bm25Items.Count > 0 && (request.DocumentIds == null || request.QueryVector is not { Length: > 0 }))
         {
+            using var decision = TimingScope.Begin("kb.lexical.early-exit", SpanCategory.SubPhase, "首轮召回与早停判断");
+            decision.SetInput(bm25Items.Count);
+            decision.AddAttribute("hop", "1");
             var (shouldEarlyExit, earlyExitReason) = CascadeEarlyPruningStateMachine.CheckEarlyExit(request.Query, bm25Items);
+            decision.AddAttribute("status", shouldEarlyExit ? "early_exit" : "continue");
+            decision.AddAttribute("reason", earlyExitReason);
             if (shouldEarlyExit)
             {
                 _logger?.LogInformation("[SqliteKnowledgeBaseStore] 触发词法级联早停: {Reason}，短路跳过向量检索与融合", earlyExitReason);
@@ -2405,9 +2435,13 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         }
 
         // 1.2 上下文共现多跳扩展与公平交错 (Context-IDF Expansion & Interleave)
-        if (request.Query != null && bm25Items.Count > 0 && bm25Items.Count < request.TopK)
+        if (!usedLikeFallback && request.Query != null && bm25Items.Count > 0 && bm25Items.Count < request.TopK)
         {
+            using var expansion = TimingScope.Begin("kb.lexical.expand", SpanCategory.Phase, "Context-IDF 共现扩展");
+            expansion.SetInput(bm25Items.Count);
             var expansions = ContextIdfTermSelector.SelectExpansionTerms(request.Query, bm25Items, limit: 2);
+            expansion.AddAttribute("termCount", expansions.Count.ToString());
+            if (expansions.Count == 0) expansion.AddAttribute("reason", "no_terms");
             if (expansions.Count > 0)
             {
                 var hopLists = new List<IReadOnlyList<RecallItem>> { bm25Items };
@@ -2415,21 +2449,41 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 {
                     var hopQuery = exp.IsNamePhrase ? $"\"{exp.Term.Replace("\"", "\"\"")}\"" : TokenizeLexical(exp.Term);
                     if (string.IsNullOrWhiteSpace(hopQuery)) continue;
+                    using var hop = TimingScope.Begin("kb.lexical.hop", SpanCategory.Io, "第二跳召回");
+                    hop.AddAttribute("hop", "2");
+                    hop.AddAttribute("source", "context_idf");
+                    hop.SetDetail(exp.Term);
                     var hopRetrieved = await ExecuteLexicalQueryInternalAsync(conn, tx, table, hopQuery, request, scopeClause, folderClause, folderParams, seenChunkIds, ct);
+                    hop.SetOutput(hopRetrieved.Count);
                     if (hopRetrieved.Count > 0)
                     {
-                        hopLists.Add(hopRetrieved);
+                        hopLists.Add(hopRetrieved.Select((item, j) => TraceLexical(item, j + 1, 2)).ToList());
                     }
                 }
+                using var merge = TimingScope.Begin("kb.lexical.interleave", SpanCategory.Cpu, "多跳候选交错");
+                merge.SetInput(hopLists.Sum(list => list.Count));
                 bm25Items = InterleaveAlgorithm.Interleave(hopLists, request.TopK * 2).ToList();
+                merge.SetOutput(bm25Items.Count);
             }
+            expansion.SetOutput(bm25Items.Count);
+        }
+        else if (useLexicalRecall)
+        {
+            using var skipped = TimingScope.Begin("kb.lexical.expand", SpanCategory.SubPhase, "跳过共现扩展");
+            skipped.AddAttribute("status", "skipped");
+            skipped.AddAttribute("reason", usedLikeFallback ? "like_fallback" : (bm25Items.Count == 0 ? "no_hits" : "candidate_limit"));
         }
 
         // PRF 统计伪相关反馈重排
         if (longQueryPlan != null && bm25Items.Count > 0 && request.Query != null && request.Query.Length > 20)
         {
+            using var prf = TimingScope.Begin("kb.lexical.prf", SpanCategory.Cpu, "统计伪相关反馈");
+            prf.SetInput(bm25Items.Count);
             var prfTerms = ReferenceRAG.Core.Features.Search.Lexical.StatisticalPrfOperator.MineExpansionTerms(
                 bm25Items.Select(i => i.Text), longQueryPlan.DistilledTerms, 3);
+            prf.AddAttribute("termCount", prfTerms.Count.ToString());
+            prf.SetOutput(bm25Items.Count);
+            prf.SetDetail(string.Join(", ", prfTerms));
             if (prfTerms.Count > 0)
             {
                 for (int i = 0; i < bm25Items.Count; i++)
@@ -2449,6 +2503,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         var useVectorRecall = hasVectorCoverage && request.QueryVector is { Length: > 0 };
         if (useVectorRecall && request.QueryVector is { } queryVector)
         {
+            using var dense = TimingScope.Begin("kb.vector.search", SpanCategory.Io, "库内向量召回");
+            dense.AddAttribute("dimension", queryVector.Length.ToString());
             try
             {
                 var simdItems = new List<RecallItem>();
@@ -2529,16 +2585,23 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
             {
+                dense.Fail(ex);
                 _logger?.LogWarning(ex, "[SqliteKnowledgeBaseStore] 向量相似度查询异常");
                 throw;
             }
+            dense.SetOutput(vectorItems.Count);
+            for (int j = 0; j < vectorItems.Count; j++)
+                vectorItems[j] = vectorItems[j] with { ScoreTrace = new ScoreTrace(Vector: vectorItems[j].Score, VectorRank: j + 1) };
         }
 
         // 3. 多路融合裁决 (自适应动态意图权重与 Z-Score 正态标准化融合)
         IReadOnlyList<RecallItem> finalItems;
         if (vectorItems.Count > 0 && bm25Items.Count > 0)
         {
+            using var fusion = TimingScope.Begin("kb.fusion.zscore", SpanCategory.Cpu, "库内自适应融合");
+            fusion.SetInput(bm25Items.Count + vectorItems.Count);
             finalItems = AdaptiveQueryAwareFusion.FuseWithZScore(bm25Items, vectorItems, request.Query, request.TopK);
+            fusion.SetOutput(finalItems.Count);
         }
         else if (vectorItems.Count > 0)
         {

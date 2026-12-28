@@ -423,7 +423,16 @@ public sealed record RecallItem(
     /// 所属物理知识库 ID（跨库扇出后由 SearchService 回填）。
     /// 调用方以此把结果关联回具体库，例如 kb_drilldown 定位切片时必需。
     /// </summary>
-    string? KnowledgeBaseId = null);
+    string? KnowledgeBaseId = null)
+{
+    public ScoreTrace? ScoreTrace { get; init; }
+}
+
+public sealed record ScoreTrace(
+    double? Lexical = null, int? LexicalRank = null, int? Hop = null,
+    double? Vector = null, int? VectorRank = null,
+    double? LexicalContribution = null, double? VectorContribution = null,
+    int? RrfRank = null, double? RrfWeight = null, double? RrfContribution = null);
 
 /// <summary>
 /// 某库检索返回的快照

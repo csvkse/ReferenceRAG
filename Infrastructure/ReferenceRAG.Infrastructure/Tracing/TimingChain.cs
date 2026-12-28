@@ -106,7 +106,7 @@ public sealed class TimingChainBuilder
     private long _lockWaitMs;
     private long _coldStartMs;
 
-    public string TraceId { get; } = Guid.NewGuid().ToString("N")[..12];
+    public string TraceId { get; } = Activity.Current?.TraceId.ToHexString() ?? ActivityTraceId.CreateRandom().ToHexString();
 
     internal long ElapsedMs => _clock.ElapsedMilliseconds;
 
@@ -265,6 +265,7 @@ public static class SearchTimeline
 /// </summary>
 public readonly struct TimingScope : IDisposable
 {
+    public static readonly ActivitySource Source = new("ReferenceRAG.Search");
     private readonly SpanState? _state;
 
     private TimingScope(SpanState state) => _state = state;
@@ -276,8 +277,11 @@ public readonly struct TimingScope : IDisposable
 
         var id = builder.NextId();
         var parent = SearchTimeline.ParentSpan;
+        var activity = Source.StartActivity(name);
+        activity?.SetTag("search.trace_id", builder.TraceId);
         var state = new SpanState
         {
+            Activity = activity,
             Builder = builder,
             Id = id,
             Name = name,
@@ -308,13 +312,27 @@ public readonly struct TimingScope : IDisposable
     /// <summary>标注锁等待耗时（已包含在总耗时内，单独呈现）。</summary>
     public void SetWait(long ms) { if (_state != null) _state.WaitMs = ms; }
 
-    public void Fail(Exception ex) { if (_state != null) _state.Detail = $"异常: {ex.Message}"; }
+    public void Fail(Exception ex)
+    {
+        AddAttribute("status", ex is OperationCanceledException ? "cancelled" : "error");
+        AddAttribute("error.type", ex.GetType().Name);
+        _state?.Activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
+    }
 
     public void Dispose()
     {
-        if (_state == null) return;
+        if (_state == null || Interlocked.Exchange(ref _state.Closed, 1) != 0) return;
         var elapsed = (long)Stopwatch.GetElapsedTime(_state.StartTimestamp).TotalMilliseconds;
         SearchTimeline.ParentSpan = _state.ParentId;
+        if (_state.Activity is { } activity)
+        {
+            activity.SetTag("search.input", _state.Input);
+            activity.SetTag("search.output", _state.Output);
+            foreach (var key in new[] { "mode", "status", "reason", "channels", "hop" })
+                if (_state.Attributes?.TryGetValue(key, out var value) == true)
+                    activity.SetTag("search." + key, value);
+            activity.Dispose();
+        }
 
         if (_state.ColdStart) _state.Builder.AddColdStart(elapsed);
         if (_state.WaitMs > 0) _state.Builder.AddLockWait(_state.WaitMs);
@@ -340,6 +358,8 @@ public readonly struct TimingScope : IDisposable
 
     private sealed class SpanState
     {
+        public Activity? Activity;
+        public int Closed;
         public TimingChainBuilder Builder = null!;
         public string Id = string.Empty;
         public string Name = string.Empty;

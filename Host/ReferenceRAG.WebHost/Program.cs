@@ -32,7 +32,18 @@ if (args.Length > 0 && (args[0] == "--probe-hardware" || args[0] == "-probe-hard
     return;
 }
 
-ReferenceRAG.Core.Features.HardwareAcceleration.OnnxExecutionProviderHelper.InitializeNativeResolver();
+var isRemoteSlimProfile = string.Equals(
+    Environment.GetEnvironmentVariable("REFERENCERAG_PROFILE"),
+    "remote",
+    StringComparison.OrdinalIgnoreCase);
+if (isRemoteSlimProfile)
+{
+    Console.WriteLine("[配置] 运行档位: remote (Remote/Slim 远端向量模式，跳过本地原生推理库初始化)");
+}
+else
+{
+    ReferenceRAG.Core.Features.HardwareAcceleration.OnnxExecutionProviderHelper.InitializeNativeResolver();
+}
 var bootstrapReport = ReferenceRAG.Infrastructure.Features.Storage.Bootstrap.ConfigBootstrap.EnsureInitialized();
 if (bootstrapReport.FinalState == ReferenceRAG.Infrastructure.Features.Storage.Bootstrap.ConfigLifecycleState.Failed)
 {

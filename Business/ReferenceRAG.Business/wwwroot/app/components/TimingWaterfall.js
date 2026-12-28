@@ -50,6 +50,38 @@ const component = /*@__PURE__*/ _defineComponent({
         defaultExpanded: { type: Boolean, default: false }
     },
     setup(props) {
+        // Only retain timing metadata. Queries, excerpts and attributes stay in memory.
+        const historyKey = 'rr.search.timings.v1';
+        const history = ref([]);
+        const baseline = ref('');
+        const filter = ref('');
+        const slowOnly = ref(false);
+        const chain = computed(() => {
+            const normalize = obj => Object.fromEntries(Object.entries(obj || {}).map(([k, v]) =>
+                [k.charAt(0).toLowerCase() + k.slice(1), v]));
+            const c = normalize(props.chain);
+            return { ...c, summary: c.summary && normalize(c.summary), spans: (c.spans || []).map(normalize) };
+        });
+        const comparisons = computed(() => history.value.filter(x =>
+            x.id.includes(filter.value.trim()) && (!slowOnly.value || x.ms >= 1000)));
+        const previous = computed(() => history.value.find(x => x.id === baseline.value));
+        const clearHistory = () => {
+            history.value = [];
+            baseline.value = '';
+            try { localStorage.removeItem(historyKey); } catch { /* private browsing */ }
+        };
+        watch(chain, c => {
+            if (!c.traceId || !c.spans.length) return;
+            try {
+                const old = JSON.parse(localStorage.getItem(historyKey) || '[]');
+                if (Array.isArray(old)) history.value = old.filter(x => x && typeof x.id === 'string');
+            } catch { /* storage unavailable */ }
+            const slowest = c.spans.reduce((a, x) => x.selfMs > a.selfMs ? x : a);
+            const entry = { id: c.traceId, ms: c.totalMs, at: Date.now(),
+                stage: slowest.name, self: slowest.selfMs };
+            history.value = [entry, ...history.value.filter(x => x.id !== entry.id)].slice(0, 50);
+            try { localStorage.setItem(historyKey, JSON.stringify(history.value)); } catch { /* memory only */ }
+        }, { immediate: true });
         const expanded = ref(readLayoutPreference(LayoutPreferenceKey.TIMING_WATERFALL_EXPANDED, props.defaultExpanded));
         // 展开后仍先给前 N 行，避免一次渲染上百行；"展开全部"再放开
         const showAll = ref(false);
@@ -66,13 +98,13 @@ const component = /*@__PURE__*/ _defineComponent({
         const toggleShowAll = () => { showAll.value = !showAll.value; };
 
         const hasData = computed(() => {
-            const c = props.chain;
+            const c = chain.value;
             return !!(c && Array.isArray(c.spans) && c.spans.length > 0);
         });
 
-        const total = computed(() => Math.max(1, props.chain?.totalMs || 1));
-        const summary = computed(() => props.chain?.summary || null);
-        const unattributed = computed(() => props.chain?.unattributedMs || 0);
+        const total = computed(() => Math.max(1, chain.value?.totalMs || 1));
+        const summary = computed(() => chain.value?.summary || null);
+        const unattributed = computed(() => chain.value?.unattributedMs || 0);
         const legend = CATEGORY_LABELS;
 
         const verdictType = computed(() => {
@@ -85,7 +117,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const rows = computed(() => {
-            const c = props.chain;
+            const c = chain.value;
             if (!c || !Array.isArray(c.spans) || c.spans.length === 0) return [];
             const byId = new Map(c.spans.map(s => [s.id, s]));
             // 先还原成树再深度优先展开：若只按 startMs 排序，并行分支的子 Span
@@ -111,8 +143,8 @@ const component = /*@__PURE__*/ _defineComponent({
                 if (!span || visited.has(span.id)) return;   // 防御环形 parentId
                 visited.add(span.id);
                 const kids = childrenOf.get(span.id) || [];
-                // 0ms 的叶子是噪音（租约、状态裁决），但 0ms 的父节点要留，否则子节点会丢失缩进
-                if ((span.durationMs || 0) > 0 || kids.length > 0) ordered.push([span, depth]);
+                // 保留不足 1ms 的决策节点及父节点，避免丢失早停和降级原因。
+                if (span.durationMs > 0 || kids.length || span.detail || Object.keys(span.attributes || {}).length) ordered.push([span, depth]);
                 kids.forEach(k => walk(k, depth + 1));
             };
             roots.forEach(r => walk(r, 0));
@@ -127,6 +159,7 @@ const component = /*@__PURE__*/ _defineComponent({
                 const color = SPAN_COLORS[s.category] || '#94a3b8';
                 const parts = [s.name || ''];
                 if (s.detail) parts.push(s.detail);
+                for (const [key, value] of Object.entries(s.attributes || {})) parts.push(key + '=' + value);
                 parts.push('总 ' + (s.durationMs || 0) + 'ms');
                 parts.push('自身 ' + selfMs + 'ms');
                 if (s.waitMs) parts.push('等待 ' + s.waitMs + 'ms');
@@ -189,6 +222,7 @@ const component = /*@__PURE__*/ _defineComponent({
         });
 
         const __returned__ = {
+            chainView: chain, comparisons, baseline, previous, filter, slowOnly, clearHistory,
             expanded,
             showAll,
             toggleExpanded,
@@ -216,6 +250,6 @@ const component = /*@__PURE__*/ _defineComponent({
     }
 });
 
-component.template = "<div v-if=\"hasData\" style=\"margin: 12px 0 4px;\">\n  <div style=\"display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;\">\n    <n-space align=\"center\" :size=\"8\">\n      <n-button text size=\"tiny\" type=\"primary\" :title=\"expanded ? '收起明细' : '展开明细'\" @click=\"toggleExpanded\">\n        <span style=\"font-size: 11px;\">{{ expanded ? '▾' : '▸' }}</span>\n      </n-button>\n      <n-text strong style=\"font-size: 13px; cursor: pointer; user-select: none;\" @click=\"toggleExpanded\">耗时链瀑布</n-text>\n      <n-tag size=\"small\" :bordered=\"false\" round>总 {{ total }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.verdict\" size=\"small\" :type=\"verdictType\" :bordered=\"false\" round>{{ summary.verdict }}</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" type=\"success\" :bordered=\"false\" round>纯检索 {{ summary.pureRetrievalMs }}ms</n-tag>\n      <n-tag v-if=\"unattributed > 0\" size=\"small\" type=\"info\" :bordered=\"false\" round title=\"未能归因到任何子 Span 的时间\">未归因 {{ unattributed }}ms</n-tag>\n      <n-text v-if=\"!expanded\" depth=\"3\" style=\"font-size: 11px;\">共 {{ spanCount }} 个 Span，点击标题展开明细</n-text>\n    </n-space>\n    <n-space align=\"center\" :size=\"6\">\n      <n-tag v-if=\"summary && summary.modelLoadMs > 0\" size=\"small\" type=\"warning\" :bordered=\"false\" round title=\"向量推理/模型加载耗时（不含检索本身）\">模型 {{ summary.modelLoadMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.indexBuildMs > 0\" size=\"small\" type=\"error\" :bordered=\"false\" round>索引构建 {{ summary.indexBuildMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.coldStartMs > 0\" size=\"small\" type=\"warning\" :bordered=\"false\" round>冷启动 {{ summary.coldStartMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.lockWaitMs > 0\" size=\"small\" type=\"error\" :bordered=\"false\" round>锁等待 {{ summary.lockWaitMs }}ms</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" :bordered=\"false\" round>IO {{ summary.ioMs }}ms</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" :bordered=\"false\" round>CPU {{ summary.cpuMs }}ms</n-tag>\n    </n-space>\n  </div>\n  <div v-if=\"expanded\" style=\"border: 1px solid rgba(128,128,128,0.18); border-radius: 8px; overflow: hidden;\">\n    <div v-for=\"row in visibleRows\" :key=\"row.id\" :style=\"rowStyle(row)\">\n      <div :title=\"row.title\" style=\"width: 230px; flex: 0 0 230px; display: flex; align-items: center; gap: 6px; overflow: hidden;\">\n        <span :style=\"dotStyle(row)\"></span>\n        <span style=\"font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\">{{ row.label }}</span>\n        <span v-if=\"row.cold\" style=\"font-size: 10px; color: #d97706;\">冷</span>\n        <span v-if=\"row.waitMs > 0\" style=\"font-size: 10px; color: #dc2626;\">等{{ row.waitMs }}</span>\n      </div>\n      <div style=\"flex: 1; min-width: 120px; position: relative; height: 14px; background: rgba(128,128,128,0.08); border-radius: 3px;\">\n        <div :title=\"row.title\" :style=\"barStyle(row)\"></div>\n      </div>\n      <div style=\"width: 122px; flex: 0 0 122px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums;\">\n        <b>{{ row.durationMs }}ms</b>\n        <span v-if=\"row.selfMs !== row.durationMs\" style=\"color: #94a3b8; font-size: 11px;\"> / 自身 {{ row.selfMs }}</span>\n      </div>\n    </div>\n  </div>\n  <div v-if=\"expanded\" style=\"display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 6px;\">\n    <n-space align=\"center\" :size=\"10\">\n      <span v-for=\"item in legend\" :key=\"item.key\" style=\"display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #94a3b8;\">\n        <span :style=\"{ width: '8px', height: '8px', borderRadius: '2px', background: item.color, display: 'inline-block' }\"></span>{{ item.label }}\n      </span>\n    </n-space>\n    <n-space align=\"center\" :size=\"6\">\n      <n-button v-if=\"hasMoreRows\" text size=\"tiny\" type=\"primary\" @click=\"toggleShowAll\">\n        {{ showAll ? ('只看前 ' + previewLimit + ' 个') : ('展开全部 ' + spanCount + ' 个 Span') }}\n      </n-button>\n      <n-button text size=\"tiny\" @click=\"toggleExpanded\">收起明细</n-button>\n    </n-space>\n  </div>\n</div>\n";
+component.template = "<div v-if=\"hasData\" style=\"margin: 12px 0 4px;\">\n  <details style=\"margin:8px 0;overflow-wrap:anywhere\">\n    <summary style=\"cursor:pointer\">追踪 {{ chainView.traceId }} · {{ chainView.totalMs }} ms · 历史对比</summary>\n    <p>本浏览器最近 50 条耗时摘要，仅保存标识、时间与最慢阶段。</p>\n    <input v-model=\"filter\" placeholder=\"按 Trace ID 筛选\" aria-label=\"按 Trace ID 筛选\"/>\n    <label><input type=\"checkbox\" v-model=\"slowOnly\"/> 仅慢查询（≥ 1 秒）</label>\n    <button type=\"button\" @click=\"clearHistory\">清空历史</button>\n    <select v-model=\"baseline\" style=\"max-width:100%\" aria-label=\"选择对比记录\">\n      <option value=\"\">选择对比记录</option>\n      <option v-for=\"x in comparisons\" :key=\"x.id\" :value=\"x.id\">{{ new Date(x.at).toLocaleString() }} · {{ x.ms }} ms · {{ x.id }}</option>\n    </select>\n    <p v-if=\"previous\">当前比所选记录 {{ chainView.totalMs >= previous.ms ? '慢' : '快' }} {{ Math.abs(chainView.totalMs - previous.ms) }} ms，所选记录最慢阶段 {{ previous.stage }}（自身 {{ previous.self }} ms）</p>\n    <div style=\"max-height:35vh;overflow:auto\">\n      <div v-for=\"row in rows\" :key=\"row.id\" :style=\"{paddingLeft:row.indent+'px'}\">{{ row.title }}</div>\n    </div>\n  </details>\n  <div style=\"display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;\">\n    <n-space align=\"center\" :size=\"8\">\n      <n-button text size=\"tiny\" type=\"primary\" :title=\"expanded ? '收起明细' : '展开明细'\" @click=\"toggleExpanded\">\n        <span style=\"font-size: 11px;\">{{ expanded ? '▾' : '▸' }}</span>\n      </n-button>\n      <n-text strong style=\"font-size: 13px; cursor: pointer; user-select: none;\" @click=\"toggleExpanded\">耗时链瀑布</n-text>\n      <n-tag size=\"small\" :bordered=\"false\" round>总 {{ total }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.verdict\" size=\"small\" :type=\"verdictType\" :bordered=\"false\" round>{{ summary.verdict }}</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" type=\"success\" :bordered=\"false\" round>纯检索 {{ summary.pureRetrievalMs }}ms</n-tag>\n      <n-tag v-if=\"unattributed > 0\" size=\"small\" type=\"info\" :bordered=\"false\" round title=\"未能归因到任何子 Span 的时间\">未归因 {{ unattributed }}ms</n-tag>\n      <n-text v-if=\"!expanded\" depth=\"3\" style=\"font-size: 11px;\">共 {{ spanCount }} 个 Span，点击标题展开明细</n-text>\n    </n-space>\n    <n-space align=\"center\" :size=\"6\">\n      <n-tag v-if=\"summary && summary.modelLoadMs > 0\" size=\"small\" type=\"warning\" :bordered=\"false\" round title=\"向量推理/模型加载耗时（不含检索本身）\">模型 {{ summary.modelLoadMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.indexBuildMs > 0\" size=\"small\" type=\"error\" :bordered=\"false\" round>索引构建 {{ summary.indexBuildMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.coldStartMs > 0\" size=\"small\" type=\"warning\" :bordered=\"false\" round>冷启动 {{ summary.coldStartMs }}ms</n-tag>\n      <n-tag v-if=\"summary && summary.lockWaitMs > 0\" size=\"small\" type=\"error\" :bordered=\"false\" round>锁等待 {{ summary.lockWaitMs }}ms</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" :bordered=\"false\" round>IO {{ summary.ioMs }}ms</n-tag>\n      <n-tag v-if=\"summary\" size=\"small\" :bordered=\"false\" round>CPU {{ summary.cpuMs }}ms</n-tag>\n    </n-space>\n  </div>\n  <div v-if=\"expanded\" style=\"border: 1px solid rgba(128,128,128,0.18); border-radius: 8px; overflow: hidden;\">\n    <div v-for=\"row in visibleRows\" :key=\"row.id\" :style=\"rowStyle(row)\">\n      <div :title=\"row.title\" style=\"width: 230px; flex: 0 0 230px; display: flex; align-items: center; gap: 6px; overflow: hidden;\">\n        <span :style=\"dotStyle(row)\"></span>\n        <span style=\"font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;\">{{ row.label }}</span>\n        <span v-if=\"row.cold\" style=\"font-size: 10px; color: #d97706;\">冷</span>\n        <span v-if=\"row.waitMs > 0\" style=\"font-size: 10px; color: #dc2626;\">等{{ row.waitMs }}</span>\n      </div>\n      <div style=\"flex: 1; min-width: 120px; position: relative; height: 14px; background: rgba(128,128,128,0.08); border-radius: 3px;\">\n        <div :title=\"row.title\" :style=\"barStyle(row)\"></div>\n      </div>\n      <div style=\"width: 122px; flex: 0 0 122px; text-align: right; font-size: 12px; font-variant-numeric: tabular-nums;\">\n        <b>{{ row.durationMs }}ms</b>\n        <span v-if=\"row.selfMs !== row.durationMs\" style=\"color: #94a3b8; font-size: 11px;\"> / 自身 {{ row.selfMs }}</span>\n      </div>\n    </div>\n  </div>\n  <div v-if=\"expanded\" style=\"display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-top: 6px;\">\n    <n-space align=\"center\" :size=\"10\">\n      <span v-for=\"item in legend\" :key=\"item.key\" style=\"display: inline-flex; align-items: center; gap: 4px; font-size: 11px; color: #94a3b8;\">\n        <span :style=\"{ width: '8px', height: '8px', borderRadius: '2px', background: item.color, display: 'inline-block' }\"></span>{{ item.label }}\n      </span>\n    </n-space>\n    <n-space align=\"center\" :size=\"6\">\n      <n-button v-if=\"hasMoreRows\" text size=\"tiny\" type=\"primary\" @click=\"toggleShowAll\">\n        {{ showAll ? ('只看前 ' + previewLimit + ' 个') : ('展开全部 ' + spanCount + ' 个 Span') }}\n      </n-button>\n      <n-button text size=\"tiny\" @click=\"toggleExpanded\">收起明细</n-button>\n    </n-space>\n  </div>\n</div>\n";
 
 export default component;

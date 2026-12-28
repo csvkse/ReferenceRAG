@@ -240,7 +240,21 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
                 int totalNodes = 0;
                 int totalEdges = 0;
 
-                for (int offset = 0; offset < items.Count; offset += WindowSize)
+                // 混合库画像过滤：仅对 TechDoc / Narrative 执行中文 NER，跳过 Code / StructuredData 避免图谱噪音与 CPU 浪费
+                var nerItems = items
+                    .Where(x => ReferenceRAG.Core.Features.KnowledgeBase.Domain.DefaultDocumentProfileClassifier.Default.ShouldRunChineseNer(
+                        ReferenceRAG.Core.Features.KnowledgeBase.Domain.DefaultDocumentProfileClassifier.Default.Classify(x.SourceKey)))
+                    .ToList();
+                var profileSkipped = items.Count - nerItems.Count;
+                if (profileSkipped > 0)
+                {
+                    totalSkipped += profileSkipped;
+                    _logger.LogInformation(
+                        "[EntityExtractionBackfill] 知识库 {KbId} 按文档画像跳过 {Skipped} 篇非自然语言文档（Code/StructuredData）",
+                        knowledgeBaseId, profileSkipped);
+                }
+
+                for (int offset = 0; offset < nerItems.Count; offset += WindowSize)
                 {
                     if (ct.IsCancellationRequested) return false;
 
@@ -250,12 +264,12 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
                         _schedulerState = EntityBackfillSchedulerState.Yielded;
                         _logger.LogInformation(
                             "[EntityExtractionBackfill] 知识库 {KbId} 在第 {Offset}/{Total} 篇处被前景 sync 抢占让渡，已保留断点进度",
-                            knowledgeBaseId, offset, items.Count);
+                            knowledgeBaseId, offset, nerItems.Count);
                         return false;
                     }
 
                     _schedulerState = EntityBackfillSchedulerState.RunningWindow;
-                    var window = items.Skip(offset).Take(WindowSize).ToList();
+                    var window = nerItems.Skip(offset).Take(WindowSize).ToList();
                     var stateMachine = new GraphBuildStateMachine();
                     stateMachine.BeginScan(knowledgeBaseId);
 

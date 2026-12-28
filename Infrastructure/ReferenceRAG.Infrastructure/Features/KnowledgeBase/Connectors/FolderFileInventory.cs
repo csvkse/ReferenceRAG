@@ -23,6 +23,8 @@ public sealed record FolderFileSnapshot(
 
 public static class FolderFileInventory
 {
+    private static readonly ReferenceRAG.Core.Features.Codebase.BuiltinArtifactBlacklistStrategy ArtifactBlacklist = new();
+
     private static readonly EnumerationOptions Options = new()
     {
         IgnoreInaccessible = false,
@@ -85,6 +87,7 @@ public static class FolderFileInventory
         var allFiles = new List<FolderFileEntry>();
         var seenKeys = new HashSet<string>(SourceKeyComparer);
         var pending = new Stack<string>();
+        var gitIgnore = ReferenceRAG.Core.Features.Codebase.GitIgnoreRuleStrategy.LoadFromDirectory(fullRoot);
         pending.Push(fullRoot);
         while (pending.TryPop(out var directory))
         {
@@ -108,12 +111,16 @@ public static class FolderFileInventory
                             continue;
                         if (entry.IsDirectory)
                         {
-                            pending.Push(path);
+                            var relDir = Path.GetRelativePath(fullRoot, path);
+                            if (!ArtifactBlacklist.ShouldIgnoreDirectory(relDir) && !gitIgnore.ShouldIgnoreDirectory(relDir))
+                                pending.Push(path);
                             continue;
                         }
 
                         var relativePath = Path.GetRelativePath(fullRoot, path);
                         var sourceKey = relativePath.Replace(Path.DirectorySeparatorChar, '/');
+                        if (gitIgnore.ShouldIgnoreFile(sourceKey, 0, ReadOnlySpan<byte>.Empty).ShouldIgnore)
+                            continue;
                         if (!seenKeys.Add(sourceKey))
                             throw new IOException($"相对路径键重复: {sourceKey}");
 

@@ -56,25 +56,34 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         CancellationToken ct = default)
     {
         var sw = Stopwatch.StartNew();
-        var traceId = Guid.NewGuid().ToString("n");
         var warnings = new List<string>();
 
         var ownsTimeline = !SearchTimeline.IsActive;
         var timeline = SearchTimeline.BeginRequest(out var timelineScope);
 
+        var traceId = timeline.TraceId;
+        using var logScope = _logger?.BeginScope("SearchTraceId={SearchTraceId}", traceId);
         var root = TimingScope.Begin("request.kb-search", SpanCategory.Request, "知识库单轨检索请求");
-        root.SetDetail(request.Query);
+        root.AddAttribute("traceId", timeline.TraceId);
+        root.AddAttribute("queryLength", request.Query?.Length.ToString());
 
         KnowledgeBaseSearchResponse response;
         try
         {
+            root.AddAttribute("mode", request.Mode);
             response = await SearchUnifiedCoreAsync(request, traceId, sw, warnings, ct);
+            root.SetOutput(response.Hits.Count);
+            root.AddAttribute("status", response.Completeness);
         }
         catch (Exception ex)
         {
             root.Fail(ex);
             root.Dispose();
-            if (ownsTimeline) timelineScope.Dispose();
+            if (ownsTimeline)
+            {
+                try { ex.Data["SearchTimingChain"] = timeline.Complete(); }
+                finally { timelineScope.Dispose(); }
+            }
             throw;
         }
 
@@ -289,8 +298,11 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
 
             foreach (var specId in distinctSpecs)
             {
+                using var resolve = TimingScope.Begin("embed.resolve", SpanCategory.Phase, "向量规格与服务判断");
+                resolve.AddAttribute("spec", specId);
                 if (!embeddingEnabled)
                 {
+                    resolve.AddAttribute("reason", "embedding_disabled");
                     specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
                     continue;
                 }
@@ -331,14 +343,17 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     // 回退使用全局 _embeddingService（仅当规格与全局兼容或未注入 _adapterResolver）
                     if (_embeddingService == null)
                     {
+                        resolve.AddAttribute("reason", "embedding_disabled");
                         specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
                     }
                     else if (_circuitBreaker.IsOpen)
                     {
+                        resolve.AddAttribute("reason", "circuit_open");
                         specQueryErrors[specId] = "向量模型断路器开启，已降级为词法检索";
                     }
                     else if (spec != null && globalDim > 0 && spec.Dimension > 0 && spec.Dimension != globalDim)
                     {
+                        resolve.AddAttribute("reason", "dimension_mismatch");
                         specQueryErrors[specId] = $"查询向量维度({globalDim})与知识库规格 {specId} ({spec.Dimension}) 不匹配";
                     }
                     else
@@ -346,6 +361,13 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         using var embedSpan = TimingScope.Begin("embed.infer", SpanCategory.ModelLoad, "查询向量推理");
                         var vec = await _embeddingService.EncodeAsync(request.Query, EmbeddingMode.Query, ct);
                         embedSpan.SetOutput(vec.Length);
+                        if (_embeddingService.IsSimulationMode)
+                        {
+                            embedSpan.AddAttribute("reason", "embedding_simulated");
+                            warnings.Add($"{specId}: embedding_simulated");
+                            isDegraded = true;
+                            degradationReason ??= "当前查询向量由模拟服务生成，不能作为有效语义召回依据";
+                        }
                         _circuitBreaker.RecordSuccess();
                         specQueryVectors[specId] = vec;
                         queryVector ??= vec;
@@ -353,6 +375,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    resolve.Fail(ex);
+                    resolve.AddAttribute("reason", "embedding_failed");
                     _circuitBreaker.RecordFailure();
                     _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败 (spec={SpecId}): {Msg}", specId, ex.Message);
                     specQueryErrors[specId] = $"向量模型异常 ({specId}): {ex.Message}";
@@ -418,8 +442,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     }
                 }
 
+                var missingVector = (mode is "hybrid" or "semantic") && !request.UseLexicalTokenizer
+                    && !plannedChannels.Contains("vector");
+                recallSpan.AddAttribute("planned", string.Join(",", plannedChannels));
                 if (isKbPureLexical && mode == "semantic" && !request.AllowDegrade)
                 {
+                    recallSpan.AddAttribute("reason", "mode_unavailable");
                     recallSpan.SetDetail("纯词法库不支持语义检索");
                     return (KbId: kbId, Success: false, Snapshot: (RecallSnapshot?)null, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)Array.Empty<string>(), ReasonCode: "mode_unavailable");
                 }
@@ -491,7 +519,11 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     recallSpan.SetOutput(snapshot.Items.Count);
                     if (snapshot.Degraded) recallSpan.SetDetail(snapshot.DegradationReason ?? "降级");
                     var reasonCode = snapshot.VectorCoverageIncomplete ? "vector_coverage_incomplete"
-                        : snapshot.Degraded ? "index_degraded" : null;
+                        : snapshot.Degraded ? "index_degraded"
+                        : missingVector ? (isKbPureLexical ? "lexical_only" : "query_vector_unavailable")
+                        : null;
+                    recallSpan.AddAttribute("channels", string.Join(",", completedChannels));
+                    recallSpan.AddAttribute("reason", reasonCode);
                     return (KbId: kbId, Success: true, Snapshot: (RecallSnapshot?)snapshot, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)completedChannels, ReasonCode: reasonCode);
                 }
             }
@@ -507,7 +539,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             catch (Exception ex)
             {
                 var reasonCode = ex is IncompleteVectorCoverageException ? "vector_coverage_incomplete" : "recall_failed";
-                recallSpan.SetDetail(reasonCode);
+                recallSpan.Fail(ex);
+                recallSpan.AddAttribute("reason", reasonCode);
                 _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 知识库 {KbId} 召回异常", kbId);
                 return (KbId: kbId, Success: false, Snapshot: (RecallSnapshot?)null, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)Array.Empty<string>(), ReasonCode: reasonCode);
             }
@@ -530,6 +563,13 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
 
         foreach (var r in results)
         {
+            if (r.ReasonCode is "query_vector_unavailable" or "lexical_only")
+            {
+                isDegraded = true;
+                degradationReason ??= r.ReasonCode == "lexical_only" ? "目标库仅支持词法检索" : "查询向量不可用";
+            }
+            if (r.ReasonCode != null)
+                warnings.Add($"{r.KbId}: {r.ReasonCode}");
             if (r.Success && r.Snapshot != null)
             {
                 snapshots.Add(r.Snapshot);
@@ -565,42 +605,48 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             fusionSpan.Dispose();
         }
 
-        var hits = fusedItems.Select(item =>
+        List<KnowledgeEvidenceHit> hits;
+        using (var assemblySpan = TimingScope.Begin("kb.assembly", SpanCategory.Assembly, "结果装配与引用摘要"))
         {
-            var kbId = item.KnowledgeBaseId ?? effectiveKbIds.FirstOrDefault() ?? "";
-            var digest = CitationRef.ComputeDigest(item.ChunkId, item.Text, item.StartLine, item.EndLine);
-            var citation = new CitationRef(
-                KnowledgeBaseId: kbId,
-                DocumentId: item.DocumentId,
-                ChunkId: item.ChunkId,
-                DocumentVersion: item.DocumentVersion,
-                Digest: digest
-            );
-            var channels = new List<string>();
-            if (item.Channels.HasFlag(RecallChannel.Lexical)) channels.Add("lexical");
-            if (item.Channels.HasFlag(RecallChannel.Vector)) channels.Add("vector");
-            if (channels.Count == 0) channels.Add("lexical");
+            assemblySpan.SetInput(fusedItems.Count);
+            hits = fusedItems.Select(item =>
+            {
+                var kbId = item.KnowledgeBaseId ?? effectiveKbIds.FirstOrDefault() ?? "";
+                var digest = CitationRef.ComputeDigest(item.ChunkId, item.Text, item.StartLine, item.EndLine);
+                var citation = new CitationRef(
+                    KnowledgeBaseId: kbId,
+                    DocumentId: item.DocumentId,
+                    ChunkId: item.ChunkId,
+                    DocumentVersion: item.DocumentVersion,
+                    Digest: digest
+                );
+                var channels = new List<string>();
+                if (item.Channels.HasFlag(RecallChannel.Lexical)) channels.Add("lexical");
+                if (item.Channels.HasFlag(RecallChannel.Vector)) channels.Add("vector");
+                if (channels.Count == 0) channels.Add("lexical");
 
-            var title = !string.IsNullOrWhiteSpace(item.SourceKey)
-                ? Path.GetFileName(item.SourceKey)
-                : item.ChunkId;
+                var title = !string.IsNullOrWhiteSpace(item.SourceKey)
+                    ? Path.GetFileName(item.SourceKey)
+                    : item.ChunkId;
 
-            return new KnowledgeEvidenceHit(
-                CitationRef: citation,
-                Title: title,
-                SourceKey: item.SourceKey,
-                StartLine: item.StartLine,
-                EndLine: item.EndLine,
-                Excerpt: item.Text,
-                Score: item.Score,
-                Channels: channels,
-                KnowledgeBaseId: kbId,
-                ScoreKind: item.ScoreKind,
-                IsFloor: item.IsFloor,
-                Coverage: item.Coverage,
-                HeadingPath: item.HeadingPath
-            );
-        }).ToList();
+                return new KnowledgeEvidenceHit(
+                    CitationRef: citation,
+                    Title: title,
+                    SourceKey: item.SourceKey,
+                    StartLine: item.StartLine,
+                    EndLine: item.EndLine,
+                    Excerpt: item.Text,
+                    Score: item.Score,
+                    Channels: channels,
+                    KnowledgeBaseId: kbId,
+                    ScoreKind: item.ScoreKind,
+                    IsFloor: item.IsFloor,
+                    Coverage: item.Coverage,
+                    HeadingPath: item.HeadingPath
+                ) { ScoreTrace = item.ScoreTrace };
+            }).ToList();
+            assemblySpan.SetOutput(hits.Count);
+        }
 
         var (noMatch, noMatchReason) = QueryMatchSignals.Evaluate(request.Query, fusedItems, snapshots.Any(s => s.UsedRecallFloor));
 

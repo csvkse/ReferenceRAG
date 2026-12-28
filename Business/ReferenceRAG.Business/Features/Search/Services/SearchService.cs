@@ -201,8 +201,10 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
         var ownsTimeline = !SearchTimeline.IsActive;
         var timeline = SearchTimeline.BeginRequest(out var timelineScope);
 
+        using var traceLog = _logger.BeginScope("SearchTraceId={SearchTraceId}", timeline.TraceId);
         var root = TimingScope.Begin("request.search", SpanCategory.Request, $"检索请求 · {request.Mode}");
-        root.SetDetail(request.Query);
+        root.AddAttribute("traceId", timeline.TraceId);
+        root.AddAttribute("queryLength", request.Query?.Length.ToString());
         root.AddAttribute("mode", request.Mode.ToString());
         root.AddAttribute("topK", request.TopK.ToString());
 
@@ -215,7 +217,11 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
         {
             root.Fail(ex);
             root.Dispose();
-            if (ownsTimeline) timelineScope.Dispose();
+            if (ownsTimeline)
+            {
+                try { ex.Data["SearchTimingChain"] = timeline.Complete(); }
+                finally { timelineScope.Dispose(); }
+            }
             throw;
         }
 
@@ -410,6 +416,8 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
             embedScope.MarkColdStart(); // 首查/模型冷加载时该 Span 显著放大，用于冷启动归因
             embedScope.SetOutput(queryVector.Length);
             embedScope.SetDetail($"dim={queryVector.Length}, timeout={timeoutMs}ms");
+            if (_embeddingService?.IsSimulationMode == true)
+                embedScope.AddAttribute("reason", "embedding_simulated");
             ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.QueryVectorCacheProxy.Default.SetVector(request.Query, null, queryVector);
         }
         catch (Exception ex) when (config.Search.EnableAutomaticFallback && (ex is OperationCanceledException or System.Net.Http.HttpRequestException or TimeoutException or SearchCapabilityException or InvalidOperationException))
@@ -575,8 +583,13 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
             try
             {
                 graphScope.SetInput(beforeGraphCount);
+                var originalIds = topResults.Select(hit => hit.ChunkId).ToHashSet();
                 topResults = await ExpandWithGraphAsync(topResults, queryVector, searchConfig, enabledSources, request.Filters, cancellationToken);
                 graphScope.SetOutput(topResults.Count);
+                var graphHits = topResults.Where(hit => !originalIds.Contains(hit.ChunkId)).ToList();
+                graphScope.AddAttribute("added", graphHits.Count.ToString());
+                foreach (var added in graphHits.Take(20))
+                    graphScope.AddAttribute($"added.{added.ChunkId}", $"{added.Score:G5}");
             }
             finally
             {
@@ -625,6 +638,9 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
                 foreach (var doc in rerankResult.Documents.Take(topN))
                 {
                     var originalResult = topResults[doc.Index];
+                    if (rerankedResults.Count < 20)
+                        rerankScope.AddAttribute($"rank.{rerankedResults.Count + 1}",
+                            $"from={doc.Index + 1}, score={originalResult.Score:G5}, rerank={doc.RelevanceScore:G5}");
                     // 降级批次不覆盖主分数：保留召回分数，避免用伪相关性污染排序与阈值过滤。
                     if (doc.RelevanceScore is { } score && !double.IsNaN(score) && !double.IsInfinity(score))
                     {
@@ -679,6 +695,8 @@ public class SearchService : ISearchService, IRougamo<SearchTraceAttribute>
             }
             catch (Exception ex)
             {
+                rerankScope.Fail(ex);
+                rerankScope.AddAttribute("reason", "rerank_fallback");
                 rerankSw.Stop();
                 _logger.LogWarning(ex, "[SearchService] 重排执行发生异常或模型不兼容，安全降级使用第一阶段召回排序结果，避免检索失败");
                 topResults = topResults.Take(topN).ToList();

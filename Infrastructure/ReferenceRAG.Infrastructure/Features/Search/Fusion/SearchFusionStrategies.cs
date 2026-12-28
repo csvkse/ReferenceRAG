@@ -38,6 +38,8 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
                 var item = snapshot.Items[rank];
                 var weight = item.ScoreKind == ScoreKind.BM25 ? wBm25 : (item.ScoreKind == ScoreKind.Cosine ? wVector : 0.5);
                 var rrfScore = weight / (_k + rank + 1);
+                item = item with { ScoreTrace = (item.ScoreTrace ?? new ScoreTrace()) with
+                    { RrfRank = rank + 1, RrfWeight = weight, RrfContribution = rrfScore } };
 
                 var key = $"{snapshot.KnowledgeBaseId}::{item.ChunkId}";
                 if (merged.TryGetValue(key, out var existing))

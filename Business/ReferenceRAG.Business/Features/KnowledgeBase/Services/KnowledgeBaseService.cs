@@ -1148,16 +1148,44 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         var targetConnectorId = !string.IsNullOrWhiteSpace(connectorId) ? connectorId : "manual";
         var finalSourceKey = !string.IsNullOrWhiteSpace(sourceKey) ? sourceKey : (string.IsNullOrWhiteSpace(title) ? $"doc_{Guid.NewGuid():N}"[..12] + ".md" : title);
 
-        var kb = await _catalog.GetKnowledgeBaseAsync(knowledgeBaseId, ct);
         ChunkingSpec? spec = null;
-        if (kb != null && !string.IsNullOrWhiteSpace(kb.ChunkingSpecId))
+        using (var specSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.resolve-spec", ReferenceRAG.Core.Tracing.SpanCategory.SubPhase, "解析切片规范"))
         {
-            spec = await _catalog.GetChunkingSpecAsync(kb.ChunkingSpecId, ct);
+            var kb = await _catalog.GetKnowledgeBaseAsync(knowledgeBaseId, ct);
+            if (kb != null && !string.IsNullOrWhiteSpace(kb.ChunkingSpecId))
+            {
+                spec = await _catalog.GetChunkingSpecAsync(kb.ChunkingSpecId, ct);
+            }
+            spec ??= await _catalog.GetChunkingSpecAsync("spec_chunk_default", ct);
+            specSpan.SetDetail(spec?.Id ?? "default");
         }
-        spec ??= await _catalog.GetChunkingSpecAsync("spec_chunk_default", ct);
 
         await using var lease = await _storageManager.AcquireLeaseAsync(knowledgeBaseId, StorageAccess.ReadWrite, ct);
-        return await lease.Store.CreateDocumentAsync(targetConnectorId, finalSourceKey, title, content, spec, ct);
+        KnowledgeBaseDocumentRecord doc;
+        using (var writeSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.db-write", ReferenceRAG.Core.Tracing.SpanCategory.Io, "文档切片与入库"))
+        {
+            writeSpan.SetInput(content.Length);
+            doc = await lease.Store.CreateDocumentAsync(targetConnectorId, finalSourceKey, title, content, spec, ct);
+            writeSpan.SetOutput(1);
+        }
+
+        // 小文档（<=32KB）同步直写词法 FTS，消除刚入库首查 Stale 降级；大文档交由后台 LexicalIndexBackfillWorker 异步分批
+        if (content.Length <= 32768)
+        {
+            using var lexSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.lexical-sync", ReferenceRAG.Core.Tracing.SpanCategory.Io, "小文档同步词法索引");
+            try
+            {
+                await lease.Store.EnsureLexicalIndexAsync(ct);
+                lexSpan.SetDetail("sync_ready");
+            }
+            catch (Exception ex)
+            {
+                lexSpan.Fail(ex);
+                _logger?.LogWarning(ex, "[KnowledgeBaseService] 小文档同步词法索引失败，将由后台 Worker 补齐: kb={KbId}, doc={DocId}", knowledgeBaseId, doc.Id);
+            }
+        }
+
+        return doc;
     }
 
     public async Task<RechunkDocumentResult> RechunkDocumentAsync(

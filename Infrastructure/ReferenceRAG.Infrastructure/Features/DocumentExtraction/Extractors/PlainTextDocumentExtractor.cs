@@ -34,11 +34,11 @@ public sealed class PlainTextDocumentExtractor : IDocumentContentExtractor
         DocumentExtractionOptions? options = null,
         CancellationToken ct = default)
     {
-        using var ms = new MemoryStream();
+        using var ms = stream.CanSeek && stream.Length > 0 && stream.Length <= int.MaxValue
+            ? new MemoryStream((int)stream.Length)
+            : new MemoryStream();
         await stream.CopyToAsync(ms, ct);
-        byte[] bytes = ms.ToArray();
-
-        if (bytes.Length == 0)
+        if (ms.Length == 0)
         {
             return new DocumentExtractResult(
                 Status: DocumentParseStatus.EmptyDocument,
@@ -47,8 +47,12 @@ public sealed class PlainTextDocumentExtractor : IDocumentContentExtractor
             );
         }
 
+        ReadOnlySpan<byte> bytes = ms.TryGetBuffer(out var seg)
+            ? seg.AsSpan(0, (int)ms.Length)
+            : ms.ToArray().AsSpan();
+
         // 二进制嗅探门禁校验
-        if (BinaryMagicGuard.IsKnownBinary(bytes.AsSpan(0, Math.Min(bytes.Length, 512))))
+        if (BinaryMagicGuard.IsKnownBinary(bytes.Slice(0, Math.Min(bytes.Length, 512))))
         {
             return new DocumentExtractResult(
                 Status: DocumentParseStatus.UnsupportedBinary,

@@ -7,7 +7,8 @@
     <PackageReference Include="Newtonsoft.Json" />
     <PackageReference Include="PdfPig" />
     <PackageReference Include="RapidOcrNet" ExcludeAssets="build;buildTransitive;contentFiles" />
-    <PackageReference Include="Docnet.Core" />
+    <PackageReference Include="Docnet.Core" Condition="'$(GpuBackend)' != 'remote'" />
+    <PackageReference Include="Docnet.Core" Condition="'$(GpuBackend)' == 'remote'" ExcludeAssets="native" />
     <PackageReference Include="Rougamo.Fody" />
     <PackageReference Include="Markdig" />
     <PackageReference Include="Microsoft.Extensions.Hosting.Abstractions" />
@@ -17,7 +18,8 @@
     <PackageReference Include="BERTTokenizers" />
     <PackageReference Include="System.Drawing.Common" />
     <PackageReference Include="System.Numerics.Tensors" />
-    <PackageReference Include="Tokenizers.HuggingFace" />
+    <PackageReference Include="Tokenizers.HuggingFace" Condition="'$(GpuBackend)' != 'remote'" />
+    <PackageReference Include="Tokenizers.HuggingFace" Condition="'$(GpuBackend)' == 'remote'" ExcludeAssets="native" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
     <PackageReference Include="Microsoft.SemanticKernel.Connectors.SqliteVec" />
     <PackageReference Include="System.Management" />
@@ -50,6 +52,14 @@
   <ItemGroup Condition="'$(GpuBackend)' == 'cpu'">
     <PackageReference Include="Microsoft.ML.OnnxRuntime" />
     <PackageReference Include="LLamaSharp.Backend.Cpu" />
+  </ItemGroup>
+
+  <!-- 4. 远端轻量内嵌版 (Remote/Slim): 面向 Alpine musl 容器内嵌，剥离所有 glibc 原生推理/OCR 动态库 -->
+  <PropertyGroup Condition="'$(GpuBackend)' == 'remote'">
+    <DefineConstants>$(DefineConstants);REFERENCERAG_REMOTE_SLIM</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(GpuBackend)' == 'remote'">
+    <PackageReference Include="Microsoft.ML.OnnxRuntime.Managed" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="$(Pkgjieba_NET)\Resources\**\*.*" Link="Resources\%(RecursiveDir)%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />

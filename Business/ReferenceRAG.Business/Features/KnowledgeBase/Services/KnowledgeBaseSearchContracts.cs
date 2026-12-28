@@ -50,6 +50,9 @@ public sealed record KnowledgeEvidenceHit(
     [JsonPropertyName("chunkId")]
     public string ChunkId => CitationRef.ChunkId;
 
+    [JsonPropertyName("scoreTrace")]
+    public ScoreTrace? ScoreTrace { get; init; }
+
     [JsonPropertyName("documentId")]
     public string DocumentId => CitationRef.DocumentId;
 

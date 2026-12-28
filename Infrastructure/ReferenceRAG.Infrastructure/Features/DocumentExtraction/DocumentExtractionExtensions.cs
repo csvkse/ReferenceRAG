@@ -75,6 +75,7 @@ public static class DocumentExtractionExtensions
         services.AddSingleton<IDocumentContentExtractor, EpubDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, DocxDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, ImageDocumentExtractor>();
+        services.AddSingleton<IDocumentContentExtractor, SourceCodeDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, PlainTextDocumentExtractor>();
         services.AddSingleton<IDocumentContentExtractor, UnsupportedBinaryDocumentExtractor>();
         services.AddSingleton<IDocumentExtractorRouter, DocumentExtractorRouter>();

@@ -103,14 +103,38 @@ public sealed class LexicalIndexBackfillWorker : BackgroundService
                 "[LexicalIndexBackfill] 知识库 {KbId} 词法索引状态 {Status}（{Indexed}/{Chunks}），开始后台补齐",
                 knowledgeBaseId, status.Status, status.IndexedCount, status.ChunkCount);
 
-            var result = await lease.Store.BackfillLexicalIndexAsync(500, null, ct);
-            if (!result.Completed)
+            var builder = ReferenceRAG.Core.Tracing.SearchTimeline.BeginRequest(out var traceScope);
+            try
             {
-                _logger.LogWarning(
-                    "[LexicalIndexBackfill] 知识库 {KbId} 补齐未完成（{Indexed}/{Total}）：{Msg}",
-                    knowledgeBaseId, result.Indexed, result.Total, result.Message);
+                var result = await lease.Store.BackfillLexicalIndexAsync(500, null, ct);
+                if (!result.Completed)
+                {
+                    _logger.LogWarning(
+                        "[LexicalIndexBackfill] 知识库 {KbId} 补齐未完成（{Indexed}/{Total}）：{Msg}",
+                        knowledgeBaseId, result.Indexed, result.Total, result.Message);
+                }
+
+                var chain = builder.Complete();
+                ReferenceRAG.Core.Tracing.Persistence.TracePersistenceWorker.AmbientRecorder?.TryRecord(
+                    new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+                    {
+                        Chain = chain,
+                        PipelineType = "ingestion",
+                        Endpoint = "lexical-backfill-worker",
+                        KnowledgeBaseId = knowledgeBaseId,
+                        ScopeKind = "kb",
+                        SearchMode = "lexical-backfill",
+                        Status = result.Completed ? "ok" : "degraded",
+                        DegradeReason = result.Completed ? null : result.Message,
+                        ResultCount = result.Indexed
+                    });
+
+                return result.Completed;
             }
-            return result.Completed;
+            finally
+            {
+                traceScope.Dispose();
+            }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "defaultPolicy": "remote_first_ask_local",
+  "description": "ReferenceRAG 多节点远端构建优先级配置（参考 LWT scripts/remote-build-nodes.json；严禁写入任何真实 API Key 或 SSH 私钥）。priority 数值越小优先级越高。",
+  "lwtRepoPath": "../WebToolForLinux",
+  "nodes": [
+    {
+      "id": "pfd77-container",
+      "label": "ProdForDev 77 (默认主构建节点 / 容器域)",
+      "priority": 8,
+      "enabled": true,
+      "agentEnvFile": "../WebToolForLinux/env/.env.prodfordev.77.agent",
+      "hostId": "lwt-pfd77-sdk",
+      "projectId": "reference-rag",
+      "mode": "git_patch",
+      "tags": ["primary", "prodfordev", "linux", "amd64", "glibc", "sdk-dotnet", "docker"]
+    },
+    {
+      "id": "pfd71-container",
+      "label": "ProdForDev 71 (备选容器构建节点 / 容器域)",
+      "priority": 18,
+      "enabled": true,
+      "agentEnvFile": "../WebToolForLinux/env/.env.prodfordev.71.agent",
+      "hostId": "lwt-pfd71-sdk",
+      "projectId": "reference-rag",
+      "mode": "direct_tar",
+      "tags": ["secondary", "prodfordev", "linux", "amd64", "glibc", "sdk-dotnet"]
+    },
+    {
+      "id": "pfd71",
+      "label": "ProdForDev 71 (宿主机备选节点)",
+      "priority": 25,
+      "enabled": true,
+      "agentEnvFile": "../WebToolForLinux/env/.env.prodfordev.71.agent",
+      "hostId": "lwt-pfd71-host",
+      "projectId": "reference-rag",
+      "mode": "git_patch",
+      "tags": ["secondary", "prodfordev", "linux", "amd64", "glibc", "docker"]
+    }
+  ]
+}

@@ -4,6 +4,7 @@ using ReferenceRAG.Core.Features.ModelManagement.Telemetry;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
+using ReferenceRAG.Core.Tracing.Persistence;
 using ReferenceRAG.Storage;
 
 namespace ReferenceRAG.Service.Controllers;
@@ -151,6 +152,7 @@ public class AIQueryController : ControllerBase
     private readonly Lazy<IModelTelemetryService?> _telemetryServiceLazy;
     private IModelTelemetryService? _telemetryService => _telemetryServiceLazy.Value;
     private readonly IServiceProvider? _serviceProvider;
+    private readonly ITraceRecorder? _traceRecorder;
 
     public AIQueryController(
         ISearchService searchService,
@@ -162,7 +164,8 @@ public class AIQueryController : ControllerBase
         ConfigManager configManager,
         ILogger<AIQueryController> logger,
         IModelManager? modelManager = null,
-        IModelTelemetryService? telemetryService = null)
+        IModelTelemetryService? telemetryService = null,
+        ITraceRecorder? traceRecorder = null)
     {
         _searchService = searchService;
         _statsService = statsService;
@@ -173,6 +176,7 @@ public class AIQueryController : ControllerBase
         _configManager = configManager;
         _logger = logger;
         _modelManagerLazy = new Lazy<IModelManager?>(() => modelManager);
+        _traceRecorder = traceRecorder;
         _telemetryServiceLazy = new Lazy<IModelTelemetryService?>(() => telemetryService);
     }
 
@@ -238,6 +242,21 @@ public class AIQueryController : ControllerBase
                 mode: request.Mode.ToString()
             );
 
+            if (response.Stats?.TimingChain != null)
+            {
+                var degraded = !string.IsNullOrWhiteSpace(response.Stats.DegradeReason);
+                _traceRecorder?.TryRecord(new TraceEnvelope
+                {
+                    Chain = response.Stats.TimingChain,
+                    Endpoint = "/api/ai/query",
+                    SearchMode = request.Mode.ToString(),
+                    Status = degraded ? "degraded" : "ok",
+                    DegradeReason = response.Stats.DegradeReason,
+                    QueryText = request.Query,
+                    ResultCount = response.Stats.TotalMatches
+                });
+            }
+
             return Ok(response);
         }
         catch (OperationCanceledException) when (HttpContext.RequestAborted.IsCancellationRequested)
@@ -246,12 +265,42 @@ public class AIQueryController : ControllerBase
         }
         catch (SearchCapabilityException ex)
         {
-            return Conflict(new { code = ex.Code, error = ex.Message, sources = ex.Sources });
+            var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+            if (chain != null)
+            {
+                _traceRecorder?.TryRecord(new TraceEnvelope
+                {
+                    Chain = chain,
+                    Endpoint = "/api/ai/query",
+                    SearchMode = request.Mode.ToString(),
+                    Status = "error",
+                    ErrorCode = ex.Code,
+                    ErrorMessage = ex.Message,
+                    QueryText = request.Query
+                });
+            }
+            return Conflict(new { code = ex.Code, error = ex.Message, sources = ex.Sources,
+                traceId = chain?.TraceId, timingChain = chain });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "查询失败: {Query}", request.Query);
-            return StatusCode(500, new { error = "查询处理失败，请稍后重试" });
+            var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+            if (chain != null)
+            {
+                _traceRecorder?.TryRecord(new TraceEnvelope
+                {
+                    Chain = chain,
+                    Endpoint = "/api/ai/query",
+                    SearchMode = request.Mode.ToString(),
+                    Status = "error",
+                    ErrorCode = ex.GetType().Name,
+                    ErrorMessage = ex.Message,
+                    QueryText = request.Query
+                });
+            }
+            return StatusCode(500, new { error = "查询处理失败，请稍后重试",
+                traceId = chain?.TraceId, timingChain = chain });
         }
     }
 
@@ -282,12 +331,16 @@ public class AIQueryController : ControllerBase
         }
         catch (SearchCapabilityException ex)
         {
-            return Conflict(new { code = ex.Code, error = ex.Message, sources = ex.Sources });
+            var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+            return Conflict(new { code = ex.Code, error = ex.Message, sources = ex.Sources,
+                traceId = chain?.TraceId, timingChain = chain });
         }
         catch (Exception ex)
         {
             _logger.LogError(ex, "深入查询失败");
-            return StatusCode(500, new { error = "深入查询处理失败，请稍后重试" });
+            var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+            return StatusCode(500, new { error = "深入查询处理失败，请稍后重试",
+                traceId = chain?.TraceId, timingChain = chain });
         }
     }
 

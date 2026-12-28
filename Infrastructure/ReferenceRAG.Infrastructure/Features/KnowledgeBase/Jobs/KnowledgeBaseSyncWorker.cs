@@ -33,6 +33,7 @@ public sealed class KnowledgeBaseSyncWorker
     private readonly IDocumentExtractorRouter _extractorRouter;
     private readonly int _confirmationCount;
     private readonly double _confirmationRatio;
+    private readonly ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? _traceRecorder;
 
     public KnowledgeBaseSyncWorker(
         ICatalogStore catalog,
@@ -44,7 +45,8 @@ public sealed class KnowledgeBaseSyncWorker
         IMarkdownChunker? chunker = null,
         IDocumentExtractorRouter? extractorRouter = null,
         int confirmationCount = 100,
-        double confirmationRatio = 0.2)
+        double confirmationRatio = 0.2,
+        ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? traceRecorder = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _storageManager = storageManager ?? throw new ArgumentNullException(nameof(storageManager));
@@ -55,6 +57,7 @@ public sealed class KnowledgeBaseSyncWorker
         _chunker = chunker;
         _confirmationCount = Math.Max(1, confirmationCount);
         _confirmationRatio = Math.Clamp(confirmationRatio, 0.01, 1);
+        _traceRecorder = traceRecorder;
         _extractorRouter = extractorRouter ?? DocumentExtractorRouter.CreateDefault(
             loggerFactory?.CreateLogger<DocumentExtractorRouter>(),
             loggerFactory?.CreateLogger<PdfPigDocumentExtractor>(),
@@ -214,10 +217,10 @@ public sealed class KnowledgeBaseSyncWorker
             void RecordFailure(string path, string? diagnostic)
             {
                 errors++;
-                if (plan != null && failureExamples.Count < 3)
+                if (failureExamples.Count < 5)
                 {
-                    var reason = diagnostic ?? "未返回错误详情";
-                    failureExamples.Add($"{path}（{reason[..Math.Min(reason.Length, 160)]}）");
+                    var reason = string.IsNullOrWhiteSpace(diagnostic) ? "未返回错误详情" : diagnostic;
+                    failureExamples.Add($"{path}（{reason[..Math.Min(reason.Length, 200)]}）");
                 }
             }
 
@@ -256,14 +259,26 @@ public sealed class KnowledgeBaseSyncWorker
                     continue;
                 }
 
+                var docProfile = DefaultDocumentProfileClassifier.Default.Classify(change.SourceKey);
+                var traceRecorder = _traceRecorder ?? ReferenceRAG.Core.Tracing.Persistence.TracePersistenceWorker.AmbientRecorder;
+                var ingestBuilder = ReferenceRAG.Core.Tracing.SearchTimeline.BeginRequest(out var ingestTraceScope);
+                string? ingestStatus = null;
+                string? ingestErrorCode = null;
+                string? ingestErrorMsg = null;
+                int ingestChunkCount = 0;
                 try
                 {
                     DocumentExtractResult extractResult;
-                    using var extractTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    extractTimeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
-                    await using (var stream = await connector.OpenReadAsync(change, extractTimeoutCts.Token))
+                    using (var extSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.extract", ReferenceRAG.Core.Tracing.SpanCategory.Io, "文档读取与文本抽取"))
                     {
-                        extractResult = await _extractorRouter.ExtractAsync(stream, change.SourceKey, extractTimeoutCts.Token);
+                        using var extractTimeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        extractTimeoutCts.CancelAfter(TimeSpan.FromSeconds(60));
+                        await using (var stream = await connector.OpenReadAsync(change, extractTimeoutCts.Token))
+                        {
+                            extractResult = await _extractorRouter.ExtractAsync(stream, change.SourceKey, extractTimeoutCts.Token);
+                        }
+                        extSpan.SetOutput(extractResult.ExtractedCharCount);
+                        extSpan.SetDetail(extractResult.Status.ToString());
                     }
 
                     if (extractResult.Status != DocumentParseStatus.Success)
@@ -283,7 +298,7 @@ public sealed class KnowledgeBaseSyncWorker
                         // 若解析器发生非受控异常失败 (ExtractionFailed)，保留现有版本，不可盲目提交空批次清除！
                         if (extractResult.Status == DocumentParseStatus.ExtractionFailed)
                         {
-                            errors++;
+                            RecordFailure(change.SourceKey, $"{extractResult.Status}: {extractResult.DiagnosticMessage}");
                             processed++;
                             await stateMachine.UpdateProgressAsync(processed, ct: ct);
                             continue;
@@ -320,7 +335,14 @@ public sealed class KnowledgeBaseSyncWorker
 
                     string textContent = extractResult.ExtractedText;
                     var hash = ComputeSha256(textContent);
-                    var rawChunks = ChunkTextWithSpec(textContent, chunkSpec, _chunker);
+                    IReadOnlyList<ChunkData> rawChunks;
+                    using (var chunkSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.chunk", ReferenceRAG.Core.Tracing.SpanCategory.Cpu, "文档切片"))
+                    {
+                        chunkSpan.SetInput(textContent.Length);
+                        rawChunks = ChunkTextWithSpec(textContent, chunkSpec, _chunker);
+                        chunkSpan.SetOutput(rawChunks.Count);
+                    }
+                    ingestChunkCount = rawChunks.Count;
                     var chunks = rawChunks;
 
                     // 门禁 G-INGEST-TOKEN-02 & G-CHUNK-CORRUPT-04: 过滤残留的 PDF 语法噪音或高乱码率切片
@@ -357,6 +379,8 @@ public sealed class KnowledgeBaseSyncWorker
                     List<float[]>? vectors = null;
                     if (_enableEmbedding && !isPureLexical && _modelRouter != null && chunks.Count > 0)
                     {
+                        using var embedSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.embed", ReferenceRAG.Core.Tracing.SpanCategory.ModelLoad, "批量向量推理");
+                        embedSpan.SetInput(chunks.Count);
                         try
                         {
                             await using var modelLease = await _modelRouter.AcquireLeaseAsync<IEmbeddingBackendAdapter>(
@@ -366,9 +390,11 @@ public sealed class KnowledgeBaseSyncWorker
                             var texts = chunks.Select(c => c.EmbeddingText ?? c.Text).ToList();
                             var rawVectors = await modelLease.Client.EncodeBatchAsync(texts, null, ct);
                             vectors = rawVectors.ToList();
+                            embedSpan.SetOutput(vectors.Count);
                         }
                         catch (Exception ex)
                         {
+                            embedSpan.Fail(ex);
                             if (plan != null) throw;
                             _logger?.LogDebug("[KnowledgeBaseSyncWorker] 模型向量提取未就绪，降级为纯文本索引: {Msg}", ex.Message);
                         }
@@ -403,7 +429,13 @@ public sealed class KnowledgeBaseSyncWorker
                         Title: extractResult.Title
                     );
 
-                    var commitResult = await lease.Store.CommitDocumentAsync(batch, ct);
+                    CommitResult commitResult;
+                    using (var commitSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.commit", ReferenceRAG.Core.Tracing.SpanCategory.Io, "提交文档与切片"))
+                    {
+                        commitSpan.SetInput(chunks.Count);
+                        commitResult = await lease.Store.CommitDocumentAsync(batch, ct);
+                        commitSpan.SetOutput(commitResult.Success ? chunks.Count : 0);
+                    }
                     if (!commitResult.Success)
                     {
                         _logger?.LogWarning("[KnowledgeBaseSyncWorker] 提交文档失败: {Key}, 错误: {Err}", change.SourceKey, commitResult.ErrorMessage);
@@ -417,21 +449,53 @@ public sealed class KnowledgeBaseSyncWorker
                     else
                     {
                         committedDocs++;
-                        try
+                        if (docProfile != DocumentContentProfile.StructuredData)
                         {
-                            var graph = BuildFileGraph(change.SourceKey, textContent, chunks);
-                            await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, graph.Node, graph.ExtraNodes, graph.Edges, ct);
-                        }
-                        catch (Exception gEx)
-                        {
-                            _logger?.LogWarning(gEx, "[KnowledgeBaseSyncWorker] 单库图谱构建降级: {Key}", change.SourceKey);
+                            using var graphSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.graph", ReferenceRAG.Core.Tracing.SpanCategory.Cpu, "单库图谱写入");
+                            try
+                            {
+                                var graph = BuildFileGraph(change.SourceKey, textContent, chunks);
+                                await lease.Store.GraphStore.UpsertFileGraphAsync(change.SourceKey, graph.Node, graph.ExtraNodes, graph.Edges, ct);
+                                graphSpan.SetOutput(graph.Edges.Count);
+                            }
+                            catch (Exception gEx)
+                            {
+                                graphSpan.Fail(gEx);
+                                _logger?.LogWarning(gEx, "[KnowledgeBaseSyncWorker] 单库图谱构建降级: {Key}", change.SourceKey);
+                            }
                         }
                     }
+                    ingestStatus = "ok";
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
+                    ingestStatus = "error";
+                    ingestErrorCode = ex.GetType().Name;
+                    ingestErrorMsg = ex.Message;
                     _logger?.LogError(ex, "[KnowledgeBaseSyncWorker] 处理文档异常: {Key}", change.SourceKey);
                     RecordFailure(change.SourceKey, ex.Message);
+                }
+                finally
+                {
+                    if (ingestStatus != null)
+                    {
+                        var ingestChain = ingestBuilder.Complete();
+                        traceRecorder?.TryRecord(new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+                        {
+                            Chain = ingestChain,
+                            PipelineType = "ingestion",
+                            Endpoint = "sync-worker",
+                            KnowledgeBaseId = job.KnowledgeBaseId,
+                            ScopeKind = "single_doc",
+                            SearchMode = $"sync:{docProfile}",
+                            Status = ingestStatus,
+                            ErrorCode = ingestErrorCode,
+                            ErrorMessage = ingestErrorMsg,
+                            QueryText = change.SourceKey,
+                            ResultCount = ingestChunkCount
+                        });
+                    }
+                    ingestTraceScope.Dispose();
                 }
 
                 processed++;
@@ -458,7 +522,8 @@ public sealed class KnowledgeBaseSyncWorker
                 OperationPhase.None,
                 finalStatus,
                 errorMessage: errors > 0
-                    ? (plan == null ? $"{errors} 个文档处理失败"
+                    ? (plan == null
+                        ? $"{errors} 个文档处理失败：{string.Join("；", failureExamples)}"
                         : $"{errors} 个文档处理失败，旧索引已保留。{string.Join("、", failureExamples)}")
                     : null,
                 ct: ct);
@@ -531,7 +596,8 @@ public sealed class KnowledgeBaseSyncWorker
     {
         if (string.IsNullOrWhiteSpace(text)) return Array.Empty<ChunkData>();
 
-        if (chunker != null)
+        // 大文档（> 4M 字符，如超长小说）绕过全量 Markdig AST，改用零拷贝流式行扫描切片，根治 LOH OOM
+        if (chunker != null && text.Length <= 4_000_000)
         {
             var opt = new ChunkingOptions
             {
@@ -574,7 +640,6 @@ public sealed class KnowledgeBaseSyncWorker
 
     private static IReadOnlyList<ChunkData> FallbackLineChunk(string text, ChunkingSpec chunkSpec)
     {
-        var rawLines = text.Replace("\r\n", "\n").Split('\n');
         string? currentHeading = null;
         var list = new List<ChunkData>();
         var currentChunkBuilder = new StringBuilder();
@@ -586,19 +651,26 @@ public sealed class KnowledgeBaseSyncWorker
         bool preserveCode = chunkSpec.PreserveCodeBlocks;
         bool insideCodeFence = false;
 
-        for (int lineIdx = 0; lineIdx < rawLines.Length; lineIdx++)
+        int lineIdx = 0;
+        int pos = 0;
+        int len = text.Length;
+        while (pos <= len)
         {
-            var line = rawLines[lineIdx];
+            int nextNl = pos < len ? text.IndexOf('\n', pos) : -1;
+            int lineEnd = nextNl >= 0 ? nextNl : len;
+            int trimmedEnd = lineEnd > pos && text[lineEnd - 1] == '\r' ? lineEnd - 1 : lineEnd;
+            var lineSpan = text.AsSpan(pos, trimmedEnd - pos);
             int lineNum = lineIdx + 1;
 
-            if (preserveCode && line.TrimStart().StartsWith("```", StringComparison.Ordinal))
+            var trimmedStart = lineSpan.TrimStart();
+            if (preserveCode && trimmedStart.StartsWith("```", StringComparison.Ordinal))
             {
                 insideCodeFence = !insideCodeFence;
             }
 
-            if (!insideCodeFence && line.TrimStart().StartsWith('#'))
+            if (!insideCodeFence && trimmedStart.StartsWith('#'))
             {
-                currentHeading = line.TrimStart('#', ' ').Trim();
+                currentHeading = trimmedStart.TrimStart("# ").Trim().ToString();
             }
 
             if (currentChunkBuilder.Length == 0)
@@ -606,10 +678,14 @@ public sealed class KnowledgeBaseSyncWorker
                 chunkStartLine = lineNum;
             }
 
-            currentChunkBuilder.AppendLine(line);
+            if (currentChunkBuilder.Length > 0)
+            {
+                currentChunkBuilder.Append('\n');
+            }
+            currentChunkBuilder.Append(lineSpan);
 
             bool isSplitBoundary = !insideCodeFence && (
-                (string.IsNullOrWhiteSpace(line) && currentChunkBuilder.Length >= minChars) ||
+                (lineSpan.IsWhiteSpace() && currentChunkBuilder.Length >= minChars) ||
                 currentChunkBuilder.Length >= maxChars
             );
 
@@ -631,6 +707,10 @@ public sealed class KnowledgeBaseSyncWorker
                 }
                 currentChunkBuilder.Clear();
             }
+
+            lineIdx++;
+            if (nextNl < 0) break;
+            pos = nextNl + 1;
         }
 
         if (currentChunkBuilder.Length > 0)
@@ -645,7 +725,7 @@ public sealed class KnowledgeBaseSyncWorker
                     TokenCount: Math.Max(1, remaining.Length / 4),
                     EmbeddingText: remaining,
                     StartLine: chunkStartLine,
-                    EndLine: rawLines.Length,
+                    EndLine: Math.Max(chunkStartLine, lineIdx),
                     HeadingPath: currentHeading
                 ));
             }

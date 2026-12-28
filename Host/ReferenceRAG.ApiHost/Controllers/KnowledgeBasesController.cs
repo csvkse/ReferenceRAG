@@ -27,6 +27,7 @@ public class KnowledgeBasesController : ControllerBase
     private readonly ConfigManager? _configManager;
     private readonly IFileMonitorService? _fileMonitor;
     private readonly IKnowledgeBaseStorageManager? _storageManager;
+    private readonly ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? _traceRecorder;
 
     public KnowledgeBasesController(
         IKnowledgeBaseService kbService,
@@ -35,7 +36,8 @@ public class KnowledgeBasesController : ControllerBase
         IReconciliationState? reconciliationState = null,
         ConfigManager? configManager = null,
         IFileMonitorService? fileMonitor = null,
-        IKnowledgeBaseStorageManager? storageManager = null)
+        IKnowledgeBaseStorageManager? storageManager = null,
+        ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? traceRecorder = null)
     {
         _kbService = kbService ?? throw new ArgumentNullException(nameof(kbService));
         _logger = logger;
@@ -43,6 +45,7 @@ public class KnowledgeBasesController : ControllerBase
         _reconciliationState = reconciliationState;
         _configManager = configManager;
         _fileMonitor = fileMonitor;
+        _traceRecorder = traceRecorder;
         _storageManager = storageManager;
     }
 
@@ -825,15 +828,63 @@ public class KnowledgeBasesController : ControllerBase
             return BadRequest(new { message = "文档内容 Content 不能为空" });
         }
 
-        var doc = await _kbService.CreateDocumentAsync(
-            id,
-            request.ConnectorId,
-            request.Title,
-            request.Content,
-            request.SourceKey,
-            ct);
+        var builder = ReferenceRAG.Core.Tracing.SearchTimeline.BeginRequest(out var traceScope);
+        try
+        {
+            KnowledgeBaseDocumentRecord doc;
+            using (var ingestSpan = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.document", ReferenceRAG.Core.Tracing.SpanCategory.Phase, "文档入库与切片"))
+            {
+                ingestSpan.SetInput(request.Content.Length);
+                doc = await _kbService.CreateDocumentAsync(
+                    id,
+                    request.ConnectorId,
+                    request.Title,
+                    request.Content,
+                    request.SourceKey,
+                    ct);
+                ingestSpan.SetOutput(1);
+                ingestSpan.SetDetail(request.Title ?? request.SourceKey);
+            }
 
-        return Created($"/api/knowledge-bases/{id}/documents/{doc.Id}", doc);
+            var chain = builder.Complete();
+            _traceRecorder?.TryRecord(new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+            {
+                Chain = chain,
+                PipelineType = "ingestion",
+                Endpoint = $"/api/knowledge-bases/{id}/documents",
+                KnowledgeBaseId = id,
+                DocumentId = doc.Id,
+                ScopeKind = "single_doc",
+                SearchMode = "ingest",
+                Status = "ok",
+                QueryText = request.Title ?? request.SourceKey,
+                ResultCount = 1
+            });
+
+            return Created($"/api/knowledge-bases/{id}/documents/{doc.Id}", doc);
+        }
+        catch (Exception ex)
+        {
+            var chain = builder.Complete();
+            _traceRecorder?.TryRecord(new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+            {
+                Chain = chain,
+                PipelineType = "ingestion",
+                Endpoint = $"/api/knowledge-bases/{id}/documents",
+                KnowledgeBaseId = id,
+                ScopeKind = "single_doc",
+                SearchMode = "ingest",
+                Status = "error",
+                ErrorCode = ex.GetType().Name,
+                ErrorMessage = ex.Message,
+                QueryText = request.Title ?? request.SourceKey
+            });
+            throw;
+        }
+        finally
+        {
+            traceScope.Dispose();
+        }
     }
 
     // ==================== 切片增删改查 (HITL) ====================
@@ -1262,10 +1313,14 @@ public class JobsController : ControllerBase
 public class KnowledgeBaseSearchController : ControllerBase
 {
     private readonly IKnowledgeBaseSearchService _searchService;
+    private readonly ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? _traceRecorder;
 
-    public KnowledgeBaseSearchController(IKnowledgeBaseSearchService searchService)
+    public KnowledgeBaseSearchController(
+        IKnowledgeBaseSearchService searchService,
+        ReferenceRAG.Core.Tracing.Persistence.ITraceRecorder? traceRecorder = null)
     {
         _searchService = searchService;
+        _traceRecorder = traceRecorder;
     }
 
     [HttpPost]
@@ -1332,20 +1387,81 @@ public class KnowledgeBaseSearchController : ControllerBase
             };
 
             var response = await _searchService.SearchAsync(request, ct);
+            if (response.TimingChain != null)
+            {
+                var spans = response.TimingChain.Spans;
+                var maxHop = spans.Any(s =>
+                    s.Name.Contains("hop2", StringComparison.OrdinalIgnoreCase)
+                    || s.Name.Contains("second-hop", StringComparison.OrdinalIgnoreCase)
+                    || s.Name.Contains("kb.lexical.hop", StringComparison.OrdinalIgnoreCase)) ? 2 : 1;
+                var usedLikeFallback = spans.Any(s => string.Equals(s.Name, "kb.lexical.like-fallback", StringComparison.Ordinal));
+                var degradeReason = usedLikeFallback
+                    ? "lexical_like_fallback"
+                    : (response.Warnings is { Count: > 0 } ? string.Join("; ", response.Warnings.Take(2)) : null);
+                var kbId = request.KnowledgeBaseIds is { Count: 1 } ? request.KnowledgeBaseIds[0] : null;
+                var docId = request.DocumentIds is { Count: 1 } ? request.DocumentIds[0] : null;
+                var scopeKind = request.DocumentIds is { Count: > 0 }
+                    ? (request.DocumentIds.Count == 1 ? "single_doc" : "multi_doc")
+                    : (!string.IsNullOrWhiteSpace(request.PathPrefix)
+                        ? "path_prefix"
+                        : (kbId != null ? "kb" : "all"));
+                _traceRecorder?.TryRecord(new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+                {
+                    Chain = response.TimingChain,
+                    PipelineType = "search",
+                    Endpoint = "/api/knowledge-base-search",
+                    KnowledgeBaseId = kbId,
+                    DocumentId = docId,
+                    ScopeKind = scopeKind,
+                    SearchMode = request.Mode ?? "lexical",
+                    Status = !string.IsNullOrWhiteSpace(degradeReason) ? "degraded" : "ok",
+                    DegradeReason = degradeReason,
+                    QueryText = request.Query,
+                    ResultCount = response.Hits?.Count ?? 0,
+                    MaxHop = maxHop
+                });
+            }
             return Ok(response);
         }
         catch (ArgumentException ex)
         {
-            return BadRequest(new { message = ex.Message });
+            RecordSearchError(request, ex);
+            return BadRequest(SearchError(ex));
         }
         catch (UnauthorizedAccessException ex)
         {
-            return StatusCode(403, new { message = ex.Message });
+            RecordSearchError(request, ex);
+            return StatusCode(403, SearchError(ex));
         }
         catch (InvalidOperationException ex)
         {
-            return StatusCode(503, new { message = ex.Message });
+            RecordSearchError(request, ex);
+            return StatusCode(503, SearchError(ex));
         }
+    }
+
+    private void RecordSearchError(KnowledgeBaseSearchRequest request, Exception ex)
+    {
+        var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+        if (chain == null) return;
+        var kbId = request.KnowledgeBaseIds is { Count: 1 } ? request.KnowledgeBaseIds[0] : null;
+        _traceRecorder?.TryRecord(new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+        {
+            Chain = chain,
+            Endpoint = "/api/knowledge-base-search",
+            KnowledgeBaseId = kbId,
+            SearchMode = request.Mode ?? "lexical",
+            Status = "error",
+            ErrorCode = ex.GetType().Name,
+            ErrorMessage = ex.Message,
+            QueryText = request.Query
+        });
+    }
+
+    private static object SearchError(Exception ex)
+    {
+        var chain = ex.Data["SearchTimingChain"] as ReferenceRAG.Core.Tracing.TimingChain;
+        return new { message = ex.Message, traceId = chain?.TraceId, timingChain = chain };
     }
 
     [HttpGet("status")]

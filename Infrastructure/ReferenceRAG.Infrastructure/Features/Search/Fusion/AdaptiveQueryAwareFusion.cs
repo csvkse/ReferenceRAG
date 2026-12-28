@@ -79,7 +79,8 @@ public static class AdaptiveQueryAwareFusion
         {
             double zScore = stdB > 1e-6 ? (b.Score - meanB) / stdB : 0.0;
             double normScore = Math.Max(0.0, zScore + 2.0); // 偏移保证非负
-            fusedMap[b.ChunkId] = (wBm25 * normScore, b);
+            fusedMap[b.ChunkId] = (wBm25 * normScore, b with
+                { ScoreTrace = (b.ScoreTrace ?? new ScoreTrace()) with { LexicalContribution = wBm25 * normScore } });
         }
 
         foreach (var v in vectorItems)
@@ -91,11 +92,18 @@ public static class AdaptiveQueryAwareFusion
             {
                 // 同一 chunk 两路命中：通道取并集，而不是只留先到的那一路。
                 fusedMap[v.ChunkId] = (existing.FusedScore + wVector * normScore,
-                    existing.BaseItem with { Channels = existing.BaseItem.Channels | v.Channels });
+                    existing.BaseItem with {
+                        Channels = existing.BaseItem.Channels | v.Channels,
+                        ScoreTrace = existing.BaseItem.ScoreTrace! with {
+                            Vector = v.Score, VectorRank = v.ScoreTrace?.VectorRank,
+                            VectorContribution = wVector * normScore
+                        }
+                    });
             }
             else
             {
-                fusedMap[v.ChunkId] = (wVector * normScore, v);
+                fusedMap[v.ChunkId] = (wVector * normScore, v with
+                    { ScoreTrace = (v.ScoreTrace ?? new ScoreTrace()) with { VectorContribution = wVector * normScore } });
             }
         }
 

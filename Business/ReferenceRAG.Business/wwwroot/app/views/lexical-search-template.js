@@ -98,6 +98,7 @@ export function knowledgeBaseResponse(data, mode) {
             title: hit.title || hit.sourceKey,
             content: hit.excerpt,
             score: hit.score,
+            scoreTrace: hit.scoreTrace,
             scoreKind: hit.scoreKind,
             source: hit.connectorName || hit.connectorId || hit.source || '',
             citationRef: hit.citationRef,

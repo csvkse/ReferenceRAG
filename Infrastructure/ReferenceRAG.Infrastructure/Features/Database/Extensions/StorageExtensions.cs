@@ -2,6 +2,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
+using ReferenceRAG.Core.Tracing.Persistence;
 using ReferenceRAG.Infrastructure.Features.FileSystem;
 using ReferenceRAG.Infrastructure.Features.Security;
 
@@ -102,6 +103,9 @@ public static class StorageExtensions
             var logger = sp.GetService<ILogger<ManagedFileSearchEngine>>();
             return new ManagedFileSearchEngine(configMgr, catalogStore, logger);
         });
+
+        // SearchTracePersistence: data/system/search_traces.db（独立 WAL 分库 + 非阻塞微批 + 状态机熔断）
+        services.AddSearchTracePersistence();
 
         return services;
     }

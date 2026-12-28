@@ -4,6 +4,7 @@ using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Core.Tracing;
+using ReferenceRAG.Core.Tracing.Persistence;
 using System.Diagnostics;
 using System.Collections.Concurrent;
 
@@ -24,6 +25,8 @@ public class PerformanceController : ControllerBase
     private readonly ConfigManager _configManager;
     private readonly IModelTelemetryService _telemetryService;
     private readonly ILogger<PerformanceController> _logger;
+    private readonly ITraceRecorder? _traceRecorder;
+    private readonly ITraceStorageAdapter? _traceStorage;
 
     public PerformanceController(
         IEmbeddingService embeddingService,
@@ -31,7 +34,9 @@ public class PerformanceController : ControllerBase
         ITokenizer tokenizer,
         ConfigManager configManager,
         IModelTelemetryService telemetryService,
-        ILogger<PerformanceController> logger)
+        ILogger<PerformanceController> logger,
+        ITraceRecorder? traceRecorder = null,
+        ITraceStorageAdapter? traceStorage = null)
     {
         _embeddingService = embeddingService;
         _chunker = chunker;
@@ -39,6 +44,8 @@ public class PerformanceController : ControllerBase
         _configManager = configManager;
         _telemetryService = telemetryService;
         _logger = logger;
+        _traceRecorder = traceRecorder;
+        _traceStorage = traceStorage;
     }
 
     /// <summary>
@@ -313,6 +320,153 @@ public class PerformanceController : ControllerBase
     {
         SearchPhaseCollector.Reset();
         return NoContent();
+    }
+
+    /// <summary>
+    /// 分页查询已持久化的搜索链路追踪摘要
+    /// </summary>
+    [HttpGet("search-traces")]
+    public async Task<ActionResult<TracePageResult>> QueryPersistedTraces(
+        [FromQuery] string? pipelineType = null,
+        [FromQuery] string? kbId = null,
+        [FromQuery] string? documentId = null,
+        [FromQuery] string? scopeKind = null,
+        [FromQuery] string? status = null,
+        [FromQuery] string? verdict = null,
+        [FromQuery] long? minTotalMs = null,
+        [FromQuery] string? queryHash = null,
+        [FromQuery] DateTimeOffset? fromUtc = null,
+        [FromQuery] DateTimeOffset? toUtc = null,
+        [FromQuery] int page = 1,
+        [FromQuery] int pageSize = 20,
+        CancellationToken ct = default)
+    {
+        if (_traceStorage == null)
+            return Ok(new TracePageResult { Page = page, PageSize = pageSize, TotalCount = 0 });
+
+        var result = await _traceStorage.QueryAsync(new TraceQueryFilter
+        {
+            PipelineType = pipelineType,
+            KnowledgeBaseId = kbId,
+            DocumentId = documentId,
+            ScopeKind = scopeKind,
+            Status = status,
+            Verdict = verdict,
+            MinTotalMs = minTotalMs,
+            QueryHash = queryHash,
+            FromUtc = fromUtc,
+            ToUtc = toUtc,
+            Page = page,
+            PageSize = pageSize
+        }, ct);
+
+        return Ok(result);
+    }
+
+    /// <summary>
+    /// 查询单条持久化搜索链路的完整 TimingChain 详情
+    /// </summary>
+    [HttpGet("search-traces/{traceId}")]
+    public async Task<ActionResult<TraceDetailResult>> GetPersistedTraceDetail(
+        string traceId,
+        CancellationToken ct = default)
+    {
+        if (_traceStorage == null) return NotFound(new { error = "Trace persistence is not configured." });
+        var detail = await _traceStorage.GetByTraceIdAsync(traceId, ct);
+        if (detail == null) return NotFound(new { error = "Trace not found.", traceId });
+        return Ok(detail);
+    }
+
+    /// <summary>
+    /// 对比两条持久化搜索链路的阶段耗时差异
+    /// </summary>
+    [HttpGet("search-traces/compare")]
+    public async Task<ActionResult<TraceCompareResult>> ComparePersistedTraces(
+        [FromQuery] string leftTraceId,
+        [FromQuery] string rightTraceId,
+        CancellationToken ct = default)
+    {
+        if (_traceStorage == null) return NotFound(new { error = "Trace persistence is not configured." });
+        var left = await _traceStorage.GetByTraceIdAsync(leftTraceId, ct);
+        var right = await _traceStorage.GetByTraceIdAsync(rightTraceId, ct);
+        if (left == null || right == null)
+            return NotFound(new { error = "One or both traceIds were not found.", leftTraceId, rightTraceId });
+
+        var leftSpans = left.TimingChain.Spans
+            .GroupBy(s => s.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => (Display: g.First().DisplayName, Ms: g.Sum(x => x.SelfMs)), StringComparer.Ordinal);
+        var rightSpans = right.TimingChain.Spans
+            .GroupBy(s => s.Name, StringComparer.Ordinal)
+            .ToDictionary(g => g.Key, g => (Display: g.First().DisplayName, Ms: g.Sum(x => x.SelfMs)), StringComparer.Ordinal);
+
+        var allNames = leftSpans.Keys.Union(rightSpans.Keys, StringComparer.Ordinal).OrderBy(x => x, StringComparer.Ordinal);
+        var diffs = new List<PhaseDiffDto>();
+        foreach (var name in allNames)
+        {
+            leftSpans.TryGetValue(name, out var l);
+            rightSpans.TryGetValue(name, out var r);
+            diffs.Add(new PhaseDiffDto
+            {
+                Name = name,
+                DisplayName = !string.IsNullOrEmpty(r.Display) ? r.Display : l.Display,
+                LeftMs = l.Ms,
+                RightMs = r.Ms,
+                DiffMs = r.Ms - l.Ms
+            });
+        }
+
+        return Ok(new TraceCompareResult
+        {
+            Left = left.Summary,
+            Right = right.Summary,
+            TotalMsDiff = right.Summary.TotalMs - left.Summary.TotalMs,
+            PureRetrievalMsDiff = right.Summary.PureRetrievalMs - left.Summary.PureRetrievalMs,
+            ModelLoadMsDiff = right.Summary.ModelLoadMs - left.Summary.ModelLoadMs,
+            IoMsDiff = right.Summary.IoMs - left.Summary.IoMs,
+            CpuMsDiff = right.Summary.CpuMs - left.Summary.CpuMs,
+            LockWaitMsDiff = right.Summary.LockWaitMs - left.Summary.LockWaitMs,
+            SpanDiffs = diffs
+        });
+    }
+
+    /// <summary>
+    /// 获取追踪持久化子系统的状态机健康快照
+    /// </summary>
+    [HttpGet("search-traces/health")]
+    public ActionResult<TracePersistenceHealth> GetPersistedTracesHealth()
+    {
+        if (_traceRecorder == null)
+            return Ok(new TracePersistenceHealth { Enabled = false, State = "Disabled" });
+        return Ok(_traceRecorder.GetHealthSnapshot());
+    }
+
+    /// <summary>
+    /// 手动清理持久化搜索链路（按时间或全量）
+    /// </summary>
+    [RequireScope("system:write", "Execute")]
+    [HttpDelete("search-traces")]
+    public async Task<ActionResult> PurgePersistedTraces(
+        [FromQuery] DateTimeOffset? beforeUtc = null,
+        [FromQuery] bool all = false,
+        CancellationToken ct = default)
+    {
+        if (_traceStorage == null) return NoContent();
+        int deleted;
+        if (all)
+        {
+            deleted = await _traceStorage.PurgeAllAsync(ct);
+        }
+        else if (beforeUtc.HasValue)
+        {
+            deleted = await _traceStorage.PurgeExpiredAsync(beforeUtc.Value, 10000, ct);
+        }
+        else
+        {
+            return BadRequest(new { error = "请指定 beforeUtc 或 all=true" });
+        }
+
+        await _traceStorage.TryCheckpointAsync(ct);
+        return Ok(new { deleted });
     }
 
     /// <summary>
