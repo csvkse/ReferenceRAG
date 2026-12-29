@@ -58,9 +58,9 @@ public static class ModelManagementExtensions
                 ModelName = cfg.Embedding.ModelName,
                 MaxSequenceLength = cfg.Embedding.MaxSequenceLength,
                 BatchSize = cfg.Embedding.BatchSize,
-                UseCuda = cfg.Embedding.UseCuda,
-                CudaDeviceId = cfg.Embedding.CudaDeviceId,
-                CudaLibraryPath = cfg.Embedding.CudaLibraryPath,
+                UseCuda = cfg.Embedding.Acceleration.IsEnabled,
+                CudaDeviceId = cfg.Embedding.Acceleration.DeviceId,
+                CudaLibraryPath = cfg.Embedding.Acceleration.CustomLibraryPath,
                 IdleTimeoutSeconds = cfg.ModelIdleTimeoutSeconds
             };
             var lazyService = new LazyEmbeddingService(options, memoryManager, () => new EmbeddingService(options, null), windowState, configManager);
@@ -100,9 +100,9 @@ public static class ModelManagementExtensions
             {
                 ModelPath = modelPath,
                 ModelName = rerankConfig.ModelName,
-                UseCuda = rerankConfig.UseCuda,
-                CudaDeviceId = rerankConfig.CudaDeviceId,
-                CudaLibraryPath = cfg.Embedding.CudaLibraryPath,
+                UseCuda = rerankConfig.Acceleration.IsEnabled,
+                CudaDeviceId = rerankConfig.Acceleration.DeviceId,
+                CudaLibraryPath = cfg.Embedding.Acceleration.CustomLibraryPath,
                 IdleTimeoutSeconds = cfg.ModelIdleTimeoutSeconds
             };
             return new LazyRerankService(

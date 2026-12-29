@@ -316,63 +316,6 @@ public class SystemController : ControllerBase
             return null;
         }
     }
-
-    /// <summary>
-    /// 作为控制台应用重启
-    /// </summary>
-    [Obsolete]
-    private ActionResult RestartConsoleApplication()
-    {
-        // 获取当前进程信息
-        var process = Process.GetCurrentProcess();
-        var processPath = Environment.ProcessPath ?? process.MainModule?.FileName;
-        var args = Environment.GetCommandLineArgs().Skip(1).ToArray();
-
-        if (string.IsNullOrEmpty(processPath))
-        {
-            return StatusCode(500, new { error = "无法获取进程路径" });
-        }
-
-        _logger.LogInformation("当前进程: {ProcessPath}, PID: {ProcessId}", processPath, process.Id);
-
-        // 启动新进程
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = processPath,
-            Arguments = string.Join(" ", args.Select(a => a.Contains(' ') ? $"\"{a}\"" : a)),
-            UseShellExecute = true,
-            WorkingDirectory = Environment.CurrentDirectory
-        };
-
-        _logger.LogInformation("启动新进程: {ProcessPath} {Args}", processPath, startInfo.Arguments);
-
-        var newProcess = Process.Start(startInfo);
-
-        if (newProcess == null)
-        {
-            return StatusCode(500, new { error = "启动新进程失败" });
-        }
-
-        _logger.LogInformation("新进程已启动，PID: {NewProcessId}", newProcess.Id);
-
-        // 延迟关闭当前进程，确保响应已发送
-        _ = Task.Run(async () =>
-        {
-            await Task.Delay(1000); // 等待 1 秒确保响应发送
-            _logger.LogInformation("关闭当前进程...");
-            _appLifetime.StopApplication();
-        });
-
-        return Ok(new RestartResponse
-        {
-            Message = "服务正在重启",
-            OldProcessId = process.Id,
-            NewProcessId = newProcess.Id,
-            ProcessPath = processPath,
-            Timestamp = DateTime.UtcNow,
-            RestartMode = "Console"
-        });
-    }
 }
 
 /// <summary>

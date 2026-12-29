@@ -15,10 +15,7 @@ using ReferenceRAG.Core.Services;
 /// </summary>
 public static class ConfigMigrationRunner
 {
-    private static readonly IReadOnlyList<IConfigMigration> _migrations =
-    [
-        new V1ToV2ChatConfigMigration()
-    ];
+    private static readonly IReadOnlyList<IConfigMigration> _migrations = [];
 
     private static readonly JsonSerializerOptions _writeOptions = new()
     {

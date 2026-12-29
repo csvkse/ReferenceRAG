@@ -358,7 +358,7 @@ public class ConfigManager
         var useCuda = Environment.GetEnvironmentVariable("OBSIDIAN_RAG_USE_CUDA");
         if (!string.IsNullOrEmpty(useCuda) && bool.TryParse(useCuda, out var cuda))
         {
-            config.Embedding.UseCuda = cuda;
+            config.Embedding.Acceleration.Backend = cuda ? AccelerationBackend.Cuda : AccelerationBackend.Cpu;
         }
 
         ApplyString("REFERENCERAG_EMBEDDING_MODE", value => config.Embedding.Mode = value);

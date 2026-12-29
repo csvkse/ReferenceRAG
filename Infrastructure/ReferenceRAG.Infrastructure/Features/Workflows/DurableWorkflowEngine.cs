@@ -693,11 +693,7 @@ public static class DurableWorkflowExtensions
     {
         var path = Environment.GetEnvironmentVariable("RR_WORKFLOW_DIRECTORY");
         if (!string.IsNullOrWhiteSpace(path)) return Path.Combine(Path.GetFullPath(path), "workflows.db");
-        var system = Path.Combine(dataPath, "system");
-        if (File.Exists(Path.Combine(system, "workflows.db")) || File.Exists(Path.Combine(system, "schedules.db"))
-            || File.Exists(Path.Combine("data", "system", "schedules.db")))
-            throw new InvalidOperationException("请备份原工作流和计划，指定独立 RR_WORKFLOW_DIRECTORY 后启动");
-        return Path.Combine(system, "workflow-center", "workflows.db");
+        return Path.Combine(dataPath, "system", "workflow-center", "workflows.db");
     }
 
     public static IServiceCollection AddDurableWorkflowEngine(this IServiceCollection services)

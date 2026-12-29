@@ -145,8 +145,8 @@ public class SettingsController : ControllerBase
         try
         {
             var config = _configManager.Load();
-            var customPath = config?.Embedding?.Acceleration?.CustomLibraryPath ?? config?.Embedding?.CudaLibraryPath;
-            var deviceId = config?.Embedding?.Acceleration?.DeviceId ?? config?.Embedding?.CudaDeviceId ?? 0;
+            var customPath = config?.Embedding?.Acceleration?.CustomLibraryPath;
+            var deviceId = config?.Embedding?.Acceleration?.DeviceId ?? 0;
             var result = _probeService.GetStatus(customPath, deviceId, forceRefresh: refresh);
             return Ok(result);
         }
@@ -178,8 +178,8 @@ public class SettingsController : ControllerBase
         try
         {
             var config = _configManager.Load();
-            var customPath = config?.Embedding?.Acceleration?.CustomLibraryPath ?? config?.Embedding?.CudaLibraryPath;
-            var deviceId = config?.Embedding?.Acceleration?.DeviceId ?? config?.Embedding?.CudaDeviceId ?? 0;
+            var customPath = config?.Embedding?.Acceleration?.CustomLibraryPath;
+            var deviceId = config?.Embedding?.Acceleration?.DeviceId ?? 0;
             var result = _probeService.GetCudaAvailability(customPath, deviceId);
             return Ok(result);
         }
@@ -234,7 +234,7 @@ public class SettingsController : ControllerBase
             || !string.Equals(current.Embedding.ApiBaseUrl, config.Embedding.ApiBaseUrl, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(current.Embedding.ApiKey, config.Embedding.ApiKey, StringComparison.Ordinal)
             || !string.Equals(current.Embedding.ModelPath, config.Embedding.ModelPath, StringComparison.OrdinalIgnoreCase)
-            || current.Embedding.UseCuda != config.Embedding.UseCuda
+            || current.Embedding.Acceleration.Backend != config.Embedding.Acceleration.Backend
             || current.Embedding.Acceleration.Backend != config.Embedding.Acceleration.Backend
             || current.Embedding.Acceleration.DeviceId != config.Embedding.Acceleration.DeviceId
             || !string.Equals(current.Embedding.Acceleration.CustomLibraryPath, config.Embedding.Acceleration.CustomLibraryPath, StringComparison.OrdinalIgnoreCase)
@@ -245,7 +245,7 @@ public class SettingsController : ControllerBase
             || !string.Equals(current.Rerank.ApiBaseUrl, config.Rerank.ApiBaseUrl, StringComparison.OrdinalIgnoreCase)
             || !string.Equals(current.Rerank.ApiKey, config.Rerank.ApiKey, StringComparison.Ordinal)
             || !string.Equals(current.Rerank.ModelPath, config.Rerank.ModelPath, StringComparison.OrdinalIgnoreCase)
-            || current.Rerank.UseCuda != config.Rerank.UseCuda
+            || current.Rerank.Acceleration.Backend != config.Rerank.Acceleration.Backend
             || current.Rerank.Acceleration.Backend != config.Rerank.Acceleration.Backend
             || current.Rerank.Acceleration.DeviceId != config.Rerank.Acceleration.DeviceId
             || !string.Equals(current.Rerank.Acceleration.CustomLibraryPath, config.Rerank.Acceleration.CustomLibraryPath, StringComparison.OrdinalIgnoreCase)
@@ -550,13 +550,13 @@ public class SettingsController : ControllerBase
     {
         var resolver = new ModelAssetResolver(_configManager, _modelManager);
 
-        // 1. Chat Model URN 同步
+        // 1. Chat Model URN 同步（仅当未显式指定 OpenAiApi 后端时才按本地 URN 回写，避免静默覆盖用户配置）
         if (config.Chat != null && !string.IsNullOrEmpty(config.Chat.ActiveModelUrn))
         {
             var resolved = resolver.Resolve(config.Chat.ActiveModelUrn, "chat");
             if (resolved != null)
             {
-                if (resolved.IsLocal)
+                if (resolved.IsLocal && !string.Equals(config.Chat.ActiveBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase))
                 {
                     config.Chat.ActiveBackend = "LocalGguf";
                     config.Chat.LocalGguf ??= new LocalGgufChatProfile();
