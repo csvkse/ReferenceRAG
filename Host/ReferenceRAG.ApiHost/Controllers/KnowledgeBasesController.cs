@@ -95,6 +95,99 @@ public class KnowledgeBasesController : ControllerBase
     private static EmbeddingSpec RedactEmbeddingSpec(EmbeddingSpec spec)
         => string.IsNullOrWhiteSpace(spec.IngestionApiKey) ? spec : spec with { IngestionApiKey = RedactedSecret };
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (DateTimeOffset ExpiresAt, ReferenceRAG.Core.Features.KnowledgeBase.Metadata.MetadataTreeResponse Data)> MetadataTreeCache = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// 综合元信息与 5 层评分树查询（支持按知识库/文件源/目录路径/单文件过滤与可选深度子树，内置 15s 短期快照缓存）
+    /// </summary>
+    [HttpGet("metadata-tree")]
+    public async Task<ActionResult<ReferenceRAG.Core.Features.KnowledgeBase.Metadata.MetadataTreeResponse>> GetMetadataTree(
+        [FromQuery] string? kbId = null,
+        [FromQuery] string? connectorId = null,
+        [FromQuery] string? pathPrefix = null,
+        [FromQuery] string? filePath = null,
+        [FromQuery] string? contentProfile = null,
+        [FromQuery] int maxDepth = 2,
+        [FromQuery] int maxNodes = 200,
+        [FromQuery] bool noCache = false,
+        CancellationToken ct = default)
+    {
+        maxDepth = Math.Clamp(maxDepth, 0, 6);
+        maxNodes = Math.Clamp(maxNodes, 10, 1000);
+
+        var cacheKey = $"{kbId}|{connectorId}|{pathPrefix}|{filePath}|{contentProfile}|{maxDepth}|{maxNodes}";
+        if (!noCache && MetadataTreeCache.TryGetValue(cacheKey, out var cached) && cached.ExpiresAt > DateTimeOffset.UtcNow)
+        {
+            return Ok(cached.Data);
+        }
+
+        var allKbs = await _kbService.ListKnowledgeBasesAsync(ct);
+        var targetKbs = string.IsNullOrWhiteSpace(kbId)
+            ? allKbs
+            : allKbs.Where(k => string.Equals(k.Id, kbId, StringComparison.OrdinalIgnoreCase)).ToList();
+
+        var fbCache = ReferenceRAG.Core.Features.Feedback.HitHistoryPersistenceWorker.AmbientCache;
+        var roots = new List<ReferenceRAG.Core.Features.KnowledgeBase.Metadata.MetadataTreeNode>();
+        int totalNodes = 0;
+        bool anyTruncated = false;
+
+        foreach (var kb in targetKbs)
+        {
+            if (totalNodes >= maxNodes) { anyTruncated = true; break; }
+
+            var docs = new List<ReferenceRAG.Core.Features.KnowledgeBase.Metadata.FlatDocMeta>();
+            if (_storageManager != null)
+            {
+                var connectors = await _kbService.GetConnectorsAsync(kb.Id, ct);
+                var targetConns = string.IsNullOrWhiteSpace(connectorId)
+                    ? connectors
+                    : connectors.Where(c => string.Equals(c.Id, connectorId, StringComparison.OrdinalIgnoreCase)).ToList();
+
+                await using var lease = await _storageManager.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly, ct);
+                foreach (var conn in targetConns)
+                {
+                    var snap = await lease.Store.GetConnectorIndexSnapshotAsync(conn.Id, ct);
+                    foreach (var d in snap.Documents)
+                    {
+                        long estBytes = 0;
+                        if (!string.IsNullOrEmpty(d.SourceRevision))
+                        {
+                            var idx = d.SourceRevision.LastIndexOf('_');
+                            if (idx >= 0 && idx + 1 < d.SourceRevision.Length)
+                                long.TryParse(d.SourceRevision.AsSpan(idx + 1), out estBytes);
+                        }
+                        docs.Add(new ReferenceRAG.Core.Features.KnowledgeBase.Metadata.FlatDocMeta(
+                            kb.Id, conn.Id, d.DocumentId, d.SourceKey, 0, estBytes));
+                    }
+                }
+            }
+
+            var remainingBudget = Math.Max(1, maxNodes - totalNodes);
+            var ruleReg = HttpContext.RequestServices.GetService<ReferenceRAG.Core.Features.Rules.IDynamicRuleRegistry>();
+            var markerRules = ruleReg?.GetSnapshot("project.markers", kb.Id);
+            var root = ReferenceRAG.Core.Features.KnowledgeBase.Metadata.MetadataTreeBuilder.BuildKbTree(
+                kb.Id, kb.Name, docs, fbCache, pathPrefix, filePath, contentProfile,
+                maxDepth, remainingBudget, out var used, out var trunc, markerRules);
+            roots.Add(root);
+            totalNodes += used;
+            if (trunc) anyTruncated = true;
+        }
+
+        var response = new ReferenceRAG.Core.Features.KnowledgeBase.Metadata.MetadataTreeResponse
+        {
+            State = anyTruncated ? "BudgetTruncated" : "Completed",
+            MaxDepth = maxDepth,
+            MaxNodes = maxNodes,
+            ReturnedNodes = totalNodes,
+            Truncated = anyTruncated,
+            Roots = roots
+        };
+
+        if (MetadataTreeCache.Count > 128) MetadataTreeCache.Clear();
+        MetadataTreeCache[cacheKey] = (DateTimeOffset.UtcNow.AddSeconds(15), response);
+        return Ok(response);
+    }
+
     [HttpGet("embedding-specs")]
     public async Task<ActionResult<IReadOnlyList<EmbeddingSpec>>> ListEmbeddingSpecs(CancellationToken ct)
     {

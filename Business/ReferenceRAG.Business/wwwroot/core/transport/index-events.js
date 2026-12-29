@@ -1,10 +1,11 @@
 import {ipc,isDesktop} from './index.js';
 import {HubConnectionBuilder} from '@microsoft/signalr';
-export function createIndexConnection() {
+import {HUB_URLS} from '/app/config/env.js';
+export function createIndexConnection(hubUrl) {
   if(!isDesktop) {
     const getKey = () => localStorage.getItem('reference_rag_api_key') || '';
     return new HubConnectionBuilder()
-      .withUrl('/hubs/index', {
+      .withUrl(hubUrl || HUB_URLS.index, {
         withCredentials: true,
         headers: { 'X-API-Key': getKey() },
         accessTokenFactory: getKey

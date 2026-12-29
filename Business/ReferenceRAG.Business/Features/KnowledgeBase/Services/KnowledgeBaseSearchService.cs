@@ -609,7 +609,11 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         using (var assemblySpan = TimingScope.Begin("kb.assembly", SpanCategory.Assembly, "结果装配与引用摘要"))
         {
             assemblySpan.SetInput(fusedItems.Count);
-            hits = fusedItems.Select(item =>
+            var fbCache = ReferenceRAG.Core.Features.Feedback.HitHistoryPersistenceWorker.AmbientCache;
+            var hitLogs = new List<ReferenceRAG.Core.Features.Feedback.SearchHitLog>(Math.Min(fusedItems.Count, 10));
+
+            var scored = new List<(KnowledgeEvidenceHit Hit, double BaseScore, double Mult)>(fusedItems.Count);
+            foreach (var item in fusedItems)
             {
                 var kbId = item.KnowledgeBaseId ?? effectiveKbIds.FirstOrDefault() ?? "";
                 var digest = CitationRef.ComputeDigest(item.ChunkId, item.Text, item.StartLine, item.EndLine);
@@ -629,14 +633,25 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     ? Path.GetFileName(item.SourceKey)
                     : item.ChunkId;
 
-                return new KnowledgeEvidenceHit(
+                ReferenceRAG.Core.Features.Feedback.FeedbackAggregate? kbFb = null;
+                ReferenceRAG.Core.Features.Feedback.FeedbackAggregate? pathFb = null;
+                ReferenceRAG.Core.Features.Feedback.FeedbackAggregate? docFb = null;
+                ReferenceRAG.Core.Features.Feedback.FeedbackAggregate? chunkFb = null;
+                fbCache?.TryGetKbFeedback(kbId, out kbFb);
+                fbCache?.TryGetPathPrefixFeedback(kbId, item.SourceKey, out pathFb);
+                fbCache?.TryGetDocumentFeedback(kbId, item.DocumentId, out docFb);
+                fbCache?.TryGetChunkFeedback(kbId, item.ChunkId, digest, out chunkFb);
+                var fbResult = ReferenceRAG.Core.Features.Feedback.BoundedTanhBoostStrategy.Default.EvaluateHierarchical(
+                    item.Score, kbFb, null, pathFb, docFb, chunkFb);
+
+                var hit = new KnowledgeEvidenceHit(
                     CitationRef: citation,
                     Title: title,
                     SourceKey: item.SourceKey,
                     StartLine: item.StartLine,
                     EndLine: item.EndLine,
                     Excerpt: item.Text,
-                    Score: item.Score,
+                    Score: fbResult.FinalScore,
                     Channels: channels,
                     KnowledgeBaseId: kbId,
                     ScoreKind: item.ScoreKind,
@@ -644,7 +659,40 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     Coverage: item.Coverage,
                     HeadingPath: item.HeadingPath
                 ) { ScoreTrace = item.ScoreTrace };
-            }).ToList();
+
+                scored.Add((hit, item.Score, fbResult.Multiplier));
+            }
+
+            // 若存在反馈调权，按 FinalScore 平滑重排
+            if (scored.Any(x => Math.Abs(x.Mult - 1.0) > 1e-6))
+            {
+                scored.Sort((a, b) => b.Hit.Score.CompareTo(a.Hit.Score));
+            }
+
+            hits = new List<KnowledgeEvidenceHit>(scored.Count);
+            for (int i = 0; i < scored.Count; i++)
+            {
+                var (hit, baseScore, mult) = scored[i];
+                hits.Add(hit);
+                if (i < 10)
+                {
+                    hitLogs.Add(new ReferenceRAG.Core.Features.Feedback.SearchHitLog
+                    {
+                        TraceId = traceId,
+                        KnowledgeBaseId = hit.KnowledgeBaseId,
+                        DocumentId = hit.DocumentId,
+                        SourceKey = hit.SourceKey,
+                        ChunkId = hit.CitationRef.ChunkId,
+                        ChunkDigest = hit.CitationRef.Digest,
+                        Rank = i + 1,
+                        BaseScore = baseScore,
+                        FeedbackMultiplier = mult,
+                        FinalScore = hit.Score
+                    });
+                }
+            }
+
+            ReferenceRAG.Core.Features.Feedback.HitHistoryPersistenceWorker.AmbientRecorder?.TryRecordHits(hitLogs);
             assemblySpan.SetOutput(hits.Count);
         }
 

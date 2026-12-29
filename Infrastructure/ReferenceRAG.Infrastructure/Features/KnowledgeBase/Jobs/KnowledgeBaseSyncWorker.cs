@@ -340,6 +340,20 @@ public sealed class KnowledgeBaseSyncWorker
                     {
                         chunkSpan.SetInput(textContent.Length);
                         rawChunks = ChunkTextWithSpec(textContent, chunkSpec, _chunker);
+                        if (docProfile == DocumentContentProfile.Code && rawChunks.Count > 0)
+                        {
+                            var symbols = ReferenceRAG.Core.Features.Codebase.LightweightCodeSymbolExtractor.Default.ExtractSymbols(change.SourceKey, textContent);
+                            if (symbols.Count > 0)
+                            {
+                                var enriched = new List<ChunkData>(rawChunks.Count);
+                                foreach (var c in rawChunks)
+                                {
+                                    var hp = ReferenceRAG.Core.Features.Codebase.LightweightCodeSymbolExtractor.Default.ResolveHeadingPath(change.SourceKey, c.StartLine, symbols);
+                                    enriched.Add(c with { HeadingPath = hp });
+                                }
+                                rawChunks = enriched;
+                            }
+                        }
                         chunkSpan.SetOutput(rawChunks.Count);
                     }
                     ingestChunkCount = rawChunks.Count;

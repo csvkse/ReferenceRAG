@@ -298,6 +298,33 @@ public sealed class EntityExtractionBackfillWorker : BackgroundService
                     "[EntityExtractionBackfill] 知识库 {KbId} 实体补齐完成: processed={Processed}, skipped={Skipped}, nodes={Nodes}, edges={Edges}",
                     knowledgeBaseId, totalProcessed, totalSkipped, totalNodes, totalEdges);
 
+                var traceBuilder = ReferenceRAG.Core.Tracing.SearchTimeline.BeginRequest(out var traceScope);
+                try
+                {
+                    using (var span = ReferenceRAG.Core.Tracing.TimingScope.Begin("ingest.graph-backfill", ReferenceRAG.Core.Tracing.SpanCategory.Cpu, "后台图谱实体补齐"))
+                    {
+                        span.SetInput(nerItems.Count);
+                        span.SetOutput(totalNodes);
+                        span.SetDetail($"processed={totalProcessed}, skipped={totalSkipped}, edges={totalEdges}");
+                    }
+                    ReferenceRAG.Core.Tracing.Persistence.TracePersistenceWorker.AmbientRecorder?.TryRecord(
+                        new ReferenceRAG.Core.Tracing.Persistence.TraceEnvelope
+                        {
+                            Chain = traceBuilder.Complete(),
+                            PipelineType = "ingestion",
+                            Endpoint = "graph-backfill-worker",
+                            KnowledgeBaseId = knowledgeBaseId,
+                            ScopeKind = "kb",
+                            SearchMode = "graph-backfill",
+                            Status = "ok",
+                            ResultCount = totalNodes
+                        });
+                }
+                finally
+                {
+                    traceScope.Dispose();
+                }
+
                 return true;
             }
             finally

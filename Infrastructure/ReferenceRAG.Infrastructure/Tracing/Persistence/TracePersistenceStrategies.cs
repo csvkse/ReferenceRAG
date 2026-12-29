@@ -24,9 +24,23 @@ public sealed class TailBasedSamplingStrategy : ITraceSamplingStrategy
         if (state is TracePersistenceState.CircuitOpen or TracePersistenceState.Draining or TracePersistenceState.Stopped)
             return new SamplingDecision(false, $"state:{state}");
 
-        // Ingestion jobs are low-frequency and high-value: always capture 100%
+        // Ingestion jobs: always capture errors, degraded, and slow (>=200ms); sample fast normal ingestions at 5% to prevent 30k-file DB bloat
         if (string.Equals(envelope.PipelineType, "ingestion", StringComparison.OrdinalIgnoreCase))
-            return new SamplingDecision(true, "ingestion");
+        {
+            if (string.Equals(envelope.Status, "error", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(envelope.Status, "degraded", StringComparison.OrdinalIgnoreCase)
+                || envelope.Chain.TotalMs >= 200)
+                return new SamplingDecision(true, "ingestion_priority");
+
+            var ingHash = Math.Abs(StringComparer.Ordinal.GetHashCode(envelope.Chain.TraceId ?? string.Empty));
+            return (ingHash % 100) < 5
+                ? new SamplingDecision(true, "ingestion_sampled")
+                : new SamplingDecision(false, "ingestion_sampled_out");
+        }
+
+        // Scoped AI analysis workflows are low-volume high-value runs: always persist 100% for auditability
+        if (string.Equals(envelope.PipelineType, "ai_analysis", StringComparison.OrdinalIgnoreCase))
+            return new SamplingDecision(true, "ai_analysis_always");
 
         var isError = string.Equals(envelope.Status, "error", StringComparison.OrdinalIgnoreCase);
         if (isError && _options.AlwaysCaptureErrors)

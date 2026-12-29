@@ -32,7 +32,7 @@ export const useAuthStore = defineStore('auth', () => {
     // Check if authentication is required by server
     const checkAuthRequired = async () => {
         try {
-            const response = await axios.get('/api/auth/check');
+            const response = await axios.get(`${API_URL}/auth/check`);
             return response.data.authRequired === true;
         }
         catch {

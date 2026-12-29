@@ -4,7 +4,7 @@ import { ref, computed, onMounted, h, defineComponent, watch } from 'vue';
 import { NCard, NTabs, NTabPane, NSpace, NButton, NCode, NTag, NText, NIcon, NInput, NSelect, NSwitch, NSpin, NEmpty, NForm, NFormItem, NGrid, NGridItem, NDescriptions, NDescriptionsItem, NCollapse, NCollapseItem } from 'naive-ui';
 import { PlayOutline } from '@vicons/ionicons5';
 import axios from 'axios';
-import { API_URL } from '/app/config/env.js';
+import { API_URL, APP_BASE_PATH } from '/app/config/env.js';
 const component = /*@__PURE__*/ _defineComponent({
     __name: 'ApiHelp',
     setup(__props, { expose: __expose }) {
@@ -102,7 +102,7 @@ const component = /*@__PURE__*/ _defineComponent({
         const loadSwagger = async () => {
             loading.value = true;
             try {
-                const baseUrl = false ? 'http://localhost:5294' : '';
+                const baseUrl = APP_BASE_PATH;
                 const response = await axios.get(`${baseUrl}/swagger/v1/swagger.json`);
                 swaggerData.value = response.data;
             }

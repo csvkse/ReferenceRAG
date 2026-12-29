@@ -1,6 +1,6 @@
 import { createRouter, createWebHistory, createWebHashHistory } from 'vue-router';
 import {ragFetch as fetch, isDesktop} from '/core/transport/index.js';
-import { API_URL } from '/app/config/env.js';
+import { API_URL, APP_BASE_PATH } from '/app/config/env.js';
 import { useAuthStore } from '/app/stores/auth.js';
 const routes = [
     {
@@ -134,7 +134,7 @@ const routes = [
     }
 ];
 const router = createRouter({
-    history: isDesktop ? createWebHashHistory() : createWebHistory(),
+    history: isDesktop ? createWebHashHistory() : createWebHistory(APP_BASE_PATH ? `${APP_BASE_PATH}/` : '/'),
     routes
 });
 // 缓存服务端是否需要认证的状态

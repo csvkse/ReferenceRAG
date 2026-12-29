@@ -1,5 +1,11 @@
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.Annotations;
+using ReferenceRAG.Core.Features.Feedback;
+using ReferenceRAG.Core.Features.Presets;
+using ReferenceRAG.Core.Features.Rules;
+using ReferenceRAG.Core.Features.Schedules;
+using ReferenceRAG.Core.Features.Workflows;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Core.Tracing.Persistence;
@@ -106,6 +112,24 @@ public static class StorageExtensions
 
         // SearchTracePersistence: data/system/search_traces.db（独立 WAL 分库 + 非阻塞微批 + 状态机熔断）
         services.AddSearchTracePersistence();
+
+        // SearchFeedback & HitHistory: data/system/search_feedback.db（独立 WAL 分库 + 内存 O(1) 评分缓存 + 异步命中日志）
+        services.AddSearchFeedbackAndHitHistory();
+
+        // FineGrainedAnnotations: data/system/annotations.db（独立 L2 细粒度标注与高维关联图谱）
+        services.AddFineGrainedAnnotations();
+
+        // DurableWorkflowEngine: data/system/workflows.db（通用轻量持久化工作流底座）
+        services.AddDurableWorkflowEngine();
+
+        // DurableScheduling & ConnectorScanPolicies: data/system/schedules.db（通用定时任务与可配置知识库增量扫描）
+        services.AddDurableScheduling();
+
+        // DynamicPresets & GraphCuration: data/system/presets.db（动态策略注册表与图谱治理规则）
+        services.AddDynamicPresetsAndCuration();
+
+        // Unified DynamicRuleRegistry: data/system/rules.db（统一动态字典与规则注册中心基础设施，双缓冲零锁快照）
+        services.AddDynamicRuleRegistry();
 
         return services;
     }

@@ -45,7 +45,7 @@ export const useIndexStore = defineStore('index', () => {
     const connect = async () => {
         if (connection.value)
             return;
-        connection.value = createIndexConnection();
+        connection.value = createIndexConnection(HUB_URLS.index);
         // 重连后重新加入监控组
         connection.value.onreconnected(async () => {
             await connection.value?.invoke('JoinIndexGroup');
