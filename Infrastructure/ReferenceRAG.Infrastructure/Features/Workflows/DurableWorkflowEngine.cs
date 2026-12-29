@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,7 +21,7 @@ public enum WorkflowRunStatus
     Paused = 2,
     Completed = 3,
     Failed = 4,
-    Cancelled = 5
+    Cancelled = 5, Pausing, Cancelling, Reconciling, Finalizing, PartialSuccess, BudgetExceeded
 }
 
 public sealed class WorkflowRunRecord
@@ -38,10 +39,13 @@ public sealed class WorkflowRunRecord
     public string? ErrorMessage { get; set; }
     public DateTimeOffset CreatedAtUtc { get; init; }
     public DateTimeOffset UpdatedAtUtc { get; init; }
+    public long Version { get; init; }
 }
 
 public sealed class WorkflowStepRecord
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public Func<string, CancellationToken, Task>? Checkpoint { get; set; }
     public long StepId { get; init; }
     public string RunId { get; init; } = string.Empty;
     public int StepIndex { get; init; }
@@ -68,18 +72,25 @@ public interface IWorkflowHandler
 
 public interface IDurableWorkflowEngine
 {
-    Task<WorkflowRunRecord> StartRunAsync(string workflowType, string payloadJson, long maxTotalTokens = 100_000, CancellationToken ct = default);
+    string DatabasePath { get; }
+    Task InitializeAsync(CancellationToken ct);
+    Task<WorkflowRunRecord> StartRunAsync(string workflowType, string payloadJson, long maxTotalTokens = 100_000, CancellationToken ct = default, string? commandId = null);
     Task<WorkflowRunRecord?> GetRunAsync(string runId, CancellationToken ct = default);
     Task<IReadOnlyList<WorkflowStepRecord>> GetStepsAsync(string runId, CancellationToken ct = default);
-    Task<IReadOnlyList<WorkflowRunRecord>> ListRunsAsync(string? workflowType = null, int limit = 20, CancellationToken ct = default);
-    Task<bool> PauseRunAsync(string runId, CancellationToken ct = default);
-    Task<bool> ResumeRunAsync(string runId, CancellationToken ct = default);
-    Task<bool> CancelRunAsync(string runId, CancellationToken ct = default);
+    Task<IReadOnlyList<WorkflowRunRecord>> ListRunsAsync(string? workflowType = null, int limit = 20, CancellationToken ct = default, int offset = 0);
+    Task<long> CountRunsAsync(string? workflowType = null, CancellationToken ct = default);
+    Task<bool> PauseRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null);
+    Task<bool> ResumeRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null);
+    Task<bool> CancelRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null);
 }
 
 public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWorkflowEngine
 {
     private readonly string _dbPath;
+    public string DatabasePath => _dbPath;
+    private readonly string _owner = Guid.NewGuid().ToString("N");
+    private static long Now => DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+    private const int LeaseMs = 90000;
     private readonly IServiceProvider _sp;
     private readonly ILogger<SqliteDurableWorkflowEngine>? _logger;
     private readonly SemaphoreSlim _dbLock = new(1, 1);
@@ -96,6 +107,8 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         _logger = logger;
     }
 
+    public Task InitializeAsync(CancellationToken ct) => EnsureInitializedAsync(ct);
+
     private async Task EnsureInitializedAsync(CancellationToken ct)
     {
         await _dbLock.WaitAsync(ct);
@@ -111,11 +124,19 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
                 Pooling = false
             }.ConnectionString);
             await _conn.OpenAsync(ct);
+            using var probe = _conn.CreateCommand();
+            probe.CommandText = "PRAGMA user_version";
+            var version = Convert.ToInt32(await probe.ExecuteScalarAsync(ct));
+            probe.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table'";
+            if (version != 1 && (version != 0 || Convert.ToInt32(await probe.ExecuteScalarAsync(ct)) != 0))
+                throw new InvalidDataException("Unknown workflow schema. Use a fresh workflow-center directory.");
 
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = """
                 PRAGMA journal_mode = WAL;
-                PRAGMA synchronous = NORMAL;
+                PRAGMA synchronous = FULL;
+                BEGIN IMMEDIATE;
+                PRAGMA user_version = 1;
                 PRAGMA busy_timeout = 1500;
 
                 CREATE TABLE IF NOT EXISTS workflow_runs (
@@ -131,7 +152,10 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
                     final_output_json   TEXT NULL,
                     error_message       TEXT NULL,
                     created_at_utc      INTEGER NOT NULL,
-                    updated_at_utc      INTEGER NOT NULL
+                    updated_at_utc      INTEGER NOT NULL,
+                    owner TEXT,
+                    lease_until INTEGER,
+                    version INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS workflow_steps (
@@ -151,38 +175,57 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
 
                 CREATE INDEX IF NOT EXISTS idx_wf_runs_status ON workflow_runs(status, updated_at_utc DESC);
                 CREATE INDEX IF NOT EXISTS idx_wf_steps_run   ON workflow_steps(run_id, step_index);
-                CREATE INDEX IF NOT EXISTS idx_wf_steps_hash  ON workflow_steps(content_hash, status);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_unit ON workflow_steps(run_id,step_index);
+                COMMIT;
                 """;
             await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch
+        {
+            _conn?.Dispose();
+            _conn = null;
+            throw;
         }
         finally { _dbLock.Release(); }
     }
 
-    public async Task<WorkflowRunRecord> StartRunAsync(string workflowType, string payloadJson, long maxTotalTokens = 100_000, CancellationToken ct = default)
+    public async Task<WorkflowRunRecord> StartRunAsync(string workflowType, string payloadJson, long maxTotalTokens = 100_000, CancellationToken ct = default, string? commandId = null)
     {
         await EnsureInitializedAsync(ct);
-        var runId = Guid.NewGuid().ToString("N")[..16];
+        var runId = commandId ?? Guid.NewGuid().ToString("N");
         var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
         await _dbLock.WaitAsync(ct);
         try
         {
             using var cmd = _conn!.CreateCommand();
+            using var tx = _conn.BeginTransaction();
+            cmd.Transaction = tx;
+            if (workflowType == "kb_sync" && commandId == null)
+            {
+                cmd.CommandText = "SELECT run_id FROM workflow_runs WHERE status='Queued' AND workflow_type='kb_sync' AND payload_json=$match LIMIT 1";
+                cmd.Parameters.AddWithValue("$match", payloadJson);
+                if (await cmd.ExecuteScalarAsync(ct) is string queued) runId = queued;
+            }
             cmd.CommandText = """
                 INSERT INTO workflow_runs (run_id, workflow_type, status, payload_json, max_total_tokens, created_at_utc, updated_at_utc)
-                VALUES ($id, $type, 'Queued', $payload, $maxTok, $now, $now);
+                VALUES ($id, $type, 'Queued', $payload, $maxTok, $now, $now) ON CONFLICT(run_id) DO NOTHING;
                 """;
             cmd.Parameters.AddWithValue("$id", runId);
             cmd.Parameters.AddWithValue("$type", workflowType);
             cmd.Parameters.AddWithValue("$payload", payloadJson);
-            cmd.Parameters.AddWithValue("$maxTok", Math.Max(1000, maxTotalTokens));
+            cmd.Parameters.AddWithValue("$maxTok", Math.Max(0, maxTotalTokens));
             cmd.Parameters.AddWithValue("$now", now);
             await cmd.ExecuteNonQueryAsync(ct);
+            tx.Commit();
         }
         finally { _dbLock.Release(); }
 
         _wakeSignal.Release();
-        return (await GetRunAsync(runId, ct))!;
+        var created = (await GetRunAsync(runId, ct))!;
+        if (created.WorkflowType != workflowType || created.PayloadJson != payloadJson || created.MaxTotalTokens != maxTotalTokens)
+            throw new ArgumentException("重复命令的参数不同");
+        return created;
     }
 
     public async Task<WorkflowRunRecord?> GetRunAsync(string runId, CancellationToken ct = default)
@@ -195,7 +238,7 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
             cmd.CommandText = """
                 SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps,
                        max_total_tokens, used_tokens, current_step_label, final_output_json,
-                       error_message, created_at_utc, updated_at_utc
+                       error_message, created_at_utc, updated_at_utc, version
                 FROM workflow_runs WHERE run_id = $id LIMIT 1;
                 """;
             cmd.Parameters.AddWithValue("$id", runId);
@@ -226,19 +269,21 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         finally { _dbLock.Release(); }
     }
 
-    public async Task<IReadOnlyList<WorkflowRunRecord>> ListRunsAsync(string? workflowType = null, int limit = 20, CancellationToken ct = default)
+    public async Task<IReadOnlyList<WorkflowRunRecord>> ListRunsAsync(string? workflowType = null, int limit = 20, CancellationToken ct = default, int offset = 0)
     {
         await EnsureInitializedAsync(ct);
         limit = Math.Clamp(limit, 1, 100);
+        offset = Math.Max(0, offset);
         await _dbLock.WaitAsync(ct);
         try
         {
             using var cmd = _conn!.CreateCommand();
             cmd.CommandText = string.IsNullOrWhiteSpace(workflowType)
-                ? "SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps, max_total_tokens, used_tokens, current_step_label, final_output_json, error_message, created_at_utc, updated_at_utc FROM workflow_runs ORDER BY updated_at_utc DESC LIMIT $lim;"
-                : "SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps, max_total_tokens, used_tokens, current_step_label, final_output_json, error_message, created_at_utc, updated_at_utc FROM workflow_runs WHERE workflow_type = $type ORDER BY updated_at_utc DESC LIMIT $lim;";
+                ? "SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps, max_total_tokens, used_tokens, current_step_label, final_output_json, error_message, created_at_utc, updated_at_utc, version FROM workflow_runs ORDER BY updated_at_utc DESC, rowid DESC LIMIT $lim OFFSET $off;"
+                : "SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps, max_total_tokens, used_tokens, current_step_label, final_output_json, error_message, created_at_utc, updated_at_utc, version FROM workflow_runs WHERE workflow_type = $type ORDER BY updated_at_utc DESC, rowid DESC LIMIT $lim OFFSET $off;";
             if (!string.IsNullOrWhiteSpace(workflowType)) cmd.Parameters.AddWithValue("$type", workflowType);
             cmd.Parameters.AddWithValue("$lim", limit);
+            cmd.Parameters.AddWithValue("$off", offset);
             var list = new List<WorkflowRunRecord>();
             using var r = await cmd.ExecuteReaderAsync(ct);
             while (await r.ReadAsync(ct)) list.Add(ReadRun(r));
@@ -247,27 +292,53 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         finally { _dbLock.Release(); }
     }
 
-    public Task<bool> PauseRunAsync(string runId, CancellationToken ct = default) => SetStatusAsync(runId, "Paused", ct);
-    public Task<bool> CancelRunAsync(string runId, CancellationToken ct = default) => SetStatusAsync(runId, "Cancelled", ct);
-
-    public async Task<bool> ResumeRunAsync(string runId, CancellationToken ct = default)
-    {
-        var ok = await SetStatusAsync(runId, "Queued", ct);
-        if (ok) _wakeSignal.Release();
-        return ok;
-    }
-
-    private async Task<bool> SetStatusAsync(string runId, string status, CancellationToken ct)
+    public async Task<long> CountRunsAsync(string? workflowType = null, CancellationToken ct = default)
     {
         await EnsureInitializedAsync(ct);
         await _dbLock.WaitAsync(ct);
         try
         {
             using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE workflow_runs SET status = $st, updated_at_utc = $now WHERE run_id = $id;";
+            cmd.CommandText = string.IsNullOrWhiteSpace(workflowType)
+                ? "SELECT COUNT(*) FROM workflow_runs;"
+                : "SELECT COUNT(*) FROM workflow_runs WHERE workflow_type = $type;";
+            if (!string.IsNullOrWhiteSpace(workflowType)) cmd.Parameters.AddWithValue("$type", workflowType);
+            return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct));
+        }
+        finally { _dbLock.Release(); }
+    }
+
+    public Task<bool> PauseRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null) => SetStatusAsync(runId, "Paused", ct, expectedVersion);
+    public Task<bool> CancelRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null) => SetStatusAsync(runId, "Cancelled", ct, expectedVersion);
+
+    public async Task<bool> ResumeRunAsync(string runId, CancellationToken ct = default, long? expectedVersion = null)
+    {
+        var ok = await SetStatusAsync(runId, "Queued", ct, expectedVersion);
+        if (ok) _wakeSignal.Release();
+        return ok;
+    }
+
+    private async Task<bool> SetStatusAsync(string runId, string status, CancellationToken ct, long? expectedVersion = null)
+    {
+        await EnsureInitializedAsync(ct);
+        await _dbLock.WaitAsync(ct);
+        try
+        {
+            using var cmd = _conn!.CreateCommand();
+            cmd.CommandText = """
+                UPDATE workflow_runs SET status = CASE
+                  WHEN $st='Paused' AND status='Running' THEN 'Pausing'
+                  WHEN $st='Cancelled' AND status IN ('Running','Pausing') THEN 'Cancelling'
+                  ELSE $st END, version=version+1, updated_at_utc=$now
+                WHERE run_id=$id AND ($expectedVersion IS NULL OR version=$expectedVersion) AND (
+                    ($st='Paused' AND status IN ('Queued','Running')) OR
+                    ($st='Queued' AND status='Paused') OR
+                    ($st='Cancelled' AND status IN ('Queued','Running','Paused','Pausing')));
+                """;
             cmd.Parameters.AddWithValue("$st", status);
             cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
             cmd.Parameters.AddWithValue("$id", runId);
+            cmd.Parameters.AddWithValue("$expectedVersion", (object?)expectedVersion ?? DBNull.Value);
             return await cmd.ExecuteNonQueryAsync(ct) > 0;
         }
         finally { _dbLock.Release(); }
@@ -276,16 +347,6 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await EnsureInitializedAsync(stoppingToken);
-        // Auto-recover any Running runs interrupted by process restart -> Queued
-        await _dbLock.WaitAsync(stoppingToken);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE workflow_runs SET status = 'Queued' WHERE status = 'Running';";
-            await cmd.ExecuteNonQueryAsync(stoppingToken);
-        }
-        finally { _dbLock.Release(); }
-
         while (!stoppingToken.IsCancellationRequested)
         {
             try
@@ -297,7 +358,21 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
                     continue;
                 }
 
-                await ProcessRunAsync(nextRun, stoppingToken);
+                using var scope = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                var heartbeat = RenewAsync(nextRun.RunId, scope);
+                try { await ProcessRunAsync(nextRun, scope.Token); }
+                catch (OperationCanceledException) when (scope.IsCancellationRequested) { }
+                catch (Exception error)
+                {
+                    _logger?.LogWarning(error, "工作流 {RunId} 执行中断", nextRun.RunId);
+                    await CompleteRunAsync(nextRun.RunId, "Reconciling", null, "执行中断，请核对外部效果", stoppingToken);
+                }
+                finally
+                {
+                    scope.Cancel();
+                    try { await heartbeat; } catch (OperationCanceledException) { }
+                    await SettleIntentAsync(nextRun.RunId, stoppingToken);
+                }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
             catch (Exception ex)
@@ -308,17 +383,70 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         }
     }
 
-    private async Task<WorkflowRunRecord?> PickNextQueuedRunAsync(CancellationToken ct)
+    private async Task RenewAsync(string id, CancellationTokenSource scope)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(20));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(scope.Token))
+            {
+                await _dbLock.WaitAsync(scope.Token);
+                try
+                {
+                    using var cmd = _conn!.CreateCommand();
+                    cmd.CommandText = "UPDATE workflow_runs SET lease_until=$next WHERE run_id=$id AND owner=$owner AND lease_until>$now";
+                    cmd.Parameters.AddWithValue("$id", id);
+                    cmd.Parameters.AddWithValue("$owner", _owner);
+                    cmd.Parameters.AddWithValue("$now", Now);
+                    cmd.Parameters.AddWithValue("$next", Now + LeaseMs);
+                    if (await cmd.ExecuteNonQueryAsync(scope.Token) == 0) break;
+                }
+                finally { _dbLock.Release(); }
+            }
+        }
+        finally { scope.Cancel(); }
+    }
+
+    private async Task SettleIntentAsync(string id, CancellationToken ct)
     {
         await _dbLock.WaitAsync(ct);
         try
         {
             using var cmd = _conn!.CreateCommand();
             cmd.CommandText = """
-                SELECT run_id, workflow_type, status, payload_json, total_steps, completed_steps,
-                       max_total_tokens, used_tokens, current_step_label, final_output_json,
-                       error_message, created_at_utc, updated_at_utc
-                FROM workflow_runs WHERE status = 'Queued' ORDER BY created_at_utc ASC LIMIT 1;
+                UPDATE workflow_runs SET status=CASE status WHEN 'Pausing' THEN 'Paused' ELSE 'Cancelled' END,
+                    version=version+1,owner=NULL,lease_until=NULL,updated_at_utc=$now
+                WHERE run_id=$id AND owner=$owner AND lease_until>$now AND status IN ('Pausing','Cancelling')
+                """;
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$owner", _owner);
+            cmd.Parameters.AddWithValue("$now", Now);
+            await cmd.ExecuteNonQueryAsync(ct);
+        }
+        finally { _dbLock.Release(); }
+    }
+
+    private async Task<WorkflowRunRecord?> PickNextQueuedRunAsync(CancellationToken ct)
+    {
+        await _dbLock.WaitAsync(ct);
+        try
+        {
+            using var cmd = _conn!.CreateCommand();
+            cmd.Parameters.AddWithValue("$now", Now);
+            cmd.CommandText = """
+                UPDATE workflow_runs SET status='Reconciling',owner=NULL,lease_until=NULL,version=version+1,
+                    updated_at_utc=$now,error_message='租约已过期，需核对外部效果'
+                WHERE lease_until <= $now AND status IN ('Running','Finalizing','Pausing','Cancelling')
+                """;
+            await cmd.ExecuteNonQueryAsync(ct);
+            cmd.Parameters.AddWithValue("$owner", _owner);
+            cmd.Parameters.AddWithValue("$lease", Now + LeaseMs);
+            cmd.CommandText = """
+                UPDATE workflow_runs SET status='Running',owner=$owner,lease_until=$lease,version=version+1,updated_at_utc=$now
+                WHERE run_id=(SELECT run_id FROM workflow_runs WHERE status='Queued' ORDER BY created_at_utc, rowid LIMIT 1)
+                AND status='Queued'
+                RETURNING run_id,workflow_type,status,payload_json,total_steps,completed_steps,max_total_tokens,
+                          used_tokens,current_step_label,final_output_json,error_message,created_at_utc,updated_at_utc
                 """;
             using var r = await cmd.ExecuteReaderAsync(ct);
             return await r.ReadAsync(ct) ? ReadRun(r) : null;
@@ -344,7 +472,7 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
             return;
         }
 
-        await SetStatusAsync(run.RunId, "Running", ct);
+
 
         var steps = new List<WorkflowStepRecord>(await GetStepsAsync(run.RunId, ct));
         if (steps.Count == 0)
@@ -358,10 +486,11 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         long usedTokens = run.UsedTokens;
         foreach (var s in steps)
         {
-            if (s.Status is "succeeded" or "skipped") { completed++; continue; }
+            if (s.Status == "succeeded") { completed++; continue; }
+            if (s.Status != "pending") continue;
 
             var fresh = await GetRunAsync(run.RunId, ct);
-            if (fresh == null || fresh.Status is "Paused" or "Cancelled") return;
+            if (fresh == null || fresh.Status != "Running") return;
 
             if (usedTokens >= run.MaxTotalTokens)
             {
@@ -371,16 +500,9 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
 
             await UpdateRunProgressAsync(run.RunId, steps.Count, completed, usedTokens, s.UnitLabel, ct);
 
-            // Check content_hash cache across previous succeeded steps (0 token reuse!)
-            var cachedOut = await TryGetCachedOutputAsync(s.ContentHash, ct);
-            if (cachedOut != null)
-            {
-                await UpdateStepAsync(s.StepId, "succeeded", cachedOut, 0, null, ct);
-                completed++;
-                await UpdateRunProgressAsync(run.RunId, steps.Count, completed, usedTokens, s.UnitLabel, ct);
-                continue;
-            }
-
+            // External effects must never be substituted by another run's output.
+            run.UsedTokens = usedTokens;
+            s.Checkpoint = (output, token) => UpdateStepAsync(s.StepId, "pending", output, 0, null, token);
             var res = await handler.ExecuteStepAsync(run, s, ct);
             usedTokens += res.TokensUsed;
             if (res.Success)
@@ -396,8 +518,40 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         }
 
         var allSteps = await GetStepsAsync(run.RunId, ct);
+        if (allSteps.Any(step => step.Status == "skipped" || step.ErrorMessage == "max_total_tokens_reached") || usedTokens > run.MaxTotalTokens)
+        {
+            await CompleteRunAsync(run.RunId, "BudgetExceeded", null, "预算不足", ct);
+            return;
+        }
+        if (completed != allSteps.Count || completed == 0)
+        {
+            await CompleteRunAsync(run.RunId, completed > 0 ? "PartialSuccess" : "Failed", null,
+                $"成功 {completed}/{allSteps.Count}，未执行成果写回", ct);
+            return;
+        }
+        if (!await BeginFinalizationAsync(run.RunId, ct)) return;
+        run.UsedTokens = usedTokens;
+        run.CompletedSteps = completed;
+        run.TotalSteps = allSteps.Count;
         var finalOut = await handler.FinalizeRunAsync(run, allSteps, ct);
-        await CompleteRunAsync(run.RunId, "Completed", finalOut, null, ct);
+        if (run.UsedTokens != usedTokens)
+            await UpdateRunProgressAsync(run.RunId, steps.Count, completed, run.UsedTokens, null, ct);
+        await CompleteRunAsync(run.RunId, run.UsedTokens > run.MaxTotalTokens ? "BudgetExceeded" : "Completed", finalOut, null, ct);
+    }
+
+    private async Task<bool> BeginFinalizationAsync(string id, CancellationToken ct)
+    {
+        await _dbLock.WaitAsync(ct);
+        try
+        {
+            using var cmd = _conn!.CreateCommand();
+            cmd.CommandText = "UPDATE workflow_runs SET status='Finalizing',version=version+1 WHERE run_id=$id AND owner=$owner AND lease_until>$now AND status='Running'";
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$owner", _owner);
+            cmd.Parameters.AddWithValue("$now", Now);
+            return await cmd.ExecuteNonQueryAsync(ct) == 1;
+        }
+        finally { _dbLock.Release(); }
     }
 
     private async Task SavePlannedStepsAsync(string runId, IReadOnlyList<WorkflowStepRecord> planned, CancellationToken ct)
@@ -442,28 +596,15 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         finally { _dbLock.Release(); }
     }
 
-    private async Task<string?> TryGetCachedOutputAsync(string contentHash, CancellationToken ct)
-    {
-        if (string.IsNullOrWhiteSpace(contentHash)) return null;
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "SELECT output_json FROM workflow_steps WHERE content_hash = $h AND status = 'succeeded' AND output_json IS NOT NULL LIMIT 1;";
-            cmd.Parameters.AddWithValue("$h", contentHash);
-            var obj = await cmd.ExecuteScalarAsync(ct);
-            return obj as string;
-        }
-        finally { _dbLock.Release(); }
-    }
-
     private async Task UpdateStepAsync(long stepId, string status, string? outputJson, long tokens, string? err, CancellationToken ct)
     {
         await _dbLock.WaitAsync(ct);
         try
         {
             using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE workflow_steps SET status = $st, output_json = $out, tokens_used = $tok, error_message = $err WHERE step_id = $id;";
+            cmd.CommandText = "UPDATE workflow_steps SET status = $st, output_json = $out, tokens_used = $tok, error_message = $err WHERE step_id = $id AND status='pending' AND run_id IN (SELECT run_id FROM workflow_runs WHERE owner=$owner AND lease_until>$now);";
+            cmd.Parameters.AddWithValue("$owner", _owner);
+            cmd.Parameters.AddWithValue("$now", Now);
             cmd.Parameters.AddWithValue("$st", status);
             cmd.Parameters.AddWithValue("$out", (object?)outputJson ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$tok", tokens);
@@ -480,7 +621,8 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         try
         {
             using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE workflow_runs SET total_steps = $tot, completed_steps = $comp, used_tokens = $tok, current_step_label = $lbl, updated_at_utc = $now WHERE run_id = $id;";
+            cmd.CommandText = "UPDATE workflow_runs SET total_steps = $tot, completed_steps = $comp, used_tokens = $tok, current_step_label = $lbl, updated_at_utc = $now WHERE run_id = $id AND owner=$owner AND lease_until>$now;";
+            cmd.Parameters.AddWithValue("$owner", _owner);
             cmd.Parameters.AddWithValue("$tot", total);
             cmd.Parameters.AddWithValue("$comp", completed);
             cmd.Parameters.AddWithValue("$tok", usedTokens);
@@ -498,7 +640,8 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         try
         {
             using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE workflow_runs SET status = $st, final_output_json = $out, error_message = $err, updated_at_utc = $now WHERE run_id = $id;";
+            cmd.CommandText = "UPDATE workflow_runs SET status = $st, final_output_json = $out, error_message = $err, updated_at_utc = $now, owner=NULL, lease_until=NULL, version=version+1 WHERE run_id=$id AND owner=$owner AND lease_until>$now AND (status IN ('Running','Finalizing') OR $st='Reconciling');";
+            cmd.Parameters.AddWithValue("$owner", _owner);
             cmd.Parameters.AddWithValue("$st", status);
             cmd.Parameters.AddWithValue("$out", (object?)finalOutput ?? DBNull.Value);
             cmd.Parameters.AddWithValue("$err", (object?)err ?? DBNull.Value);
@@ -523,7 +666,8 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
         FinalOutputJson = r.IsDBNull(9) ? null : r.GetString(9),
         ErrorMessage = r.IsDBNull(10) ? null : r.GetString(10),
         CreatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(11)),
-        UpdatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(12))
+        UpdatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(r.GetInt64(12)),
+        Version = r.FieldCount > 13 && !r.IsDBNull(13) ? r.GetInt64(13) : 0
     };
 
     private static WorkflowStepRecord ReadStep(SqliteDataReader r) => new()
@@ -545,6 +689,17 @@ public sealed class SqliteDurableWorkflowEngine : BackgroundService, IDurableWor
 
 public static class DurableWorkflowExtensions
 {
+    private static string WorkflowPath(string dataPath)
+    {
+        var path = Environment.GetEnvironmentVariable("RR_WORKFLOW_DIRECTORY");
+        if (!string.IsNullOrWhiteSpace(path)) return Path.Combine(Path.GetFullPath(path), "workflows.db");
+        var system = Path.Combine(dataPath, "system");
+        if (File.Exists(Path.Combine(system, "workflows.db")) || File.Exists(Path.Combine(system, "schedules.db"))
+            || File.Exists(Path.Combine("data", "system", "schedules.db")))
+            throw new InvalidOperationException("请备份原工作流和计划，指定独立 RR_WORKFLOW_DIRECTORY 后启动");
+        return Path.Combine(system, "workflow-center", "workflows.db");
+    }
+
     public static IServiceCollection AddDurableWorkflowEngine(this IServiceCollection services)
     {
         services.AddSingleton<SqliteDurableWorkflowEngine>(sp =>
@@ -552,7 +707,7 @@ public static class DurableWorkflowExtensions
             var cfg = sp.GetService<ConfigManager>()?.Load();
             var dataPath = string.IsNullOrWhiteSpace(cfg?.DataPath) ? "data" : cfg.DataPath;
             return new SqliteDurableWorkflowEngine(
-                Path.Combine(dataPath, "system", "workflows.db"),
+                WorkflowPath(dataPath),
                 sp,
                 sp.GetService<ILogger<SqliteDurableWorkflowEngine>>());
         });

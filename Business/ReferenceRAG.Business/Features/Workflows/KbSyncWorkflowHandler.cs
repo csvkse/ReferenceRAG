@@ -1,4 +1,5 @@
 using System;
+using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
@@ -85,6 +86,16 @@ public sealed class KbSyncWorkflowHandler : IWorkflowHandler
         var kbSvc = scope.ServiceProvider.GetRequiredService<IKnowledgeBaseService>();
         var job = await kbSvc.TriggerSyncJobAsync(kbId, connectorId, ct);
 
+        if (step.Checkpoint != null)
+            await step.Checkpoint(JsonSerializer.Serialize(new { jobId = job.Id, connectorId, knowledgeBaseId = kbId }), ct);
+        var deadline = DateTimeOffset.UtcNow.AddMinutes(30);
+        while (job.Status is JobStatus.Queued or JobStatus.Running or JobStatus.Cancelling or JobStatus.WaitingForInput)
+        {
+            if (DateTimeOffset.UtcNow >= deadline) throw new TimeoutException("索引作业未返回终态");
+            await Task.Delay(1500, ct);
+            job = await kbSvc.GetJobAsync(job.Id, ct) ?? throw new InvalidOperationException("索引作业已不可查");
+        }
+
         var outJson = JsonSerializer.Serialize(new
         {
             knowledgeBaseId = kbId,
@@ -93,7 +104,7 @@ public sealed class KbSyncWorkflowHandler : IWorkflowHandler
             status = job.Status.ToString()
         }, JsonOpts);
 
-        return new WorkflowStepResult(true, outJson, 0);
+        return new WorkflowStepResult(job.Status == JobStatus.Succeeded, outJson, 0, job.Status == JobStatus.Succeeded ? null : job.Status.ToString());
     }
 
     public Task<string?> FinalizeRunAsync(WorkflowRunRecord run, IReadOnlyList<WorkflowStepRecord> steps, CancellationToken ct)

@@ -169,7 +169,7 @@ public static class SimpleCronParser
 }
 
 /// <summary>
-/// 通用轻量持久化定时调度引擎（独立 data/system/schedules.db WAL + Channel 精准唤醒 + ConcurrencyPolicy + 租约回收 + 退避重试）。
+/// 通用轻量持久化定时调度引擎（与执行器共用 SQLite，事务提交计划、运行与派发记录）。
 /// 调度与执行彻底解耦：到期后委托给 IDurableWorkflowEngine 执行。
 /// </summary>
 public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleEngine
@@ -190,16 +190,14 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
     {
         _workflowEngine = workflowEngine;
         _logger = logger;
-        var sysDir = Path.Combine(Directory.GetCurrentDirectory(), "data", "system");
-        Directory.CreateDirectory(sysDir);
-        _dbPath = Path.Combine(sysDir, "schedules.db");
+        _dbPath = workflowEngine.DatabasePath;
     }
 
     internal string DbPath => _dbPath;
 
     private async Task EnsureInitializedAsync(CancellationToken ct)
     {
-        if (_conn != null) return;
+        await _workflowEngine.InitializeAsync(ct);
         await _dbLock.WaitAsync(ct);
         try
         {
@@ -208,7 +206,7 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
             {
                 DataSource = _dbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
-                Cache = SqliteCacheMode.Shared
+                Pooling = false
             }.ToString();
             _conn = new SqliteConnection(cs);
             await _conn.OpenAsync(ct);
@@ -216,7 +214,7 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
             using var cmd = _conn.CreateCommand();
             cmd.CommandText = """
                 PRAGMA journal_mode=WAL;
-                PRAGMA synchronous=NORMAL;
+                PRAGMA synchronous=FULL;
                 PRAGMA busy_timeout=5000;
 
                 CREATE TABLE IF NOT EXISTS schedules (
@@ -272,6 +270,12 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
                 );
                 """;
             await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch
+        {
+            _conn?.Dispose();
+            _conn = null;
+            throw;
         }
         finally { _dbLock.Release(); }
     }
@@ -539,13 +543,11 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await EnsureInitializedAsync(stoppingToken);
-        await RecoverExpiredLeasesAsync(stoppingToken);
 
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                await RecoverExpiredLeasesAsync(stoppingToken);
                 var dueList = await GetDueSchedulesAsync(stoppingToken);
                 foreach (var rec in dueList)
                 {
@@ -556,7 +558,7 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
                 var delayMs = await ComputeWaitDelayMsAsync(stoppingToken);
                 using var delayCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                 var delayTask = Task.Delay(delayMs, delayCts.Token);
-                var wakeTask = _wakeup.Reader.ReadAsync(stoppingToken).AsTask();
+                var wakeTask = _wakeup.Reader.ReadAsync(delayCts.Token).AsTask();
                 await Task.WhenAny(delayTask, wakeTask);
                 delayCts.Cancel();
             }
@@ -579,133 +581,74 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
             StartedAtUtcMs = nowMs
         };
 
-        // ConcurrencyPolicy check
-        if (!string.IsNullOrWhiteSpace(rec.LastWorkflowRunId) && rec.ConcurrencyPolicy != "allow")
+        var manual = reason == "manual";
+        await _dbLock.WaitAsync(ct);
+        try
         {
-            var prev = await _workflowEngine.GetRunAsync(rec.LastWorkflowRunId, ct);
-            var isActive = prev != null && (prev.Status == "Queued" || prev.Status == "Running");
-            if (isActive)
+            using var tx = _conn!.BeginTransaction();
+            using var cmd = _conn.CreateCommand();
+            cmd.Transaction = tx;
+            cmd.Parameters.AddWithValue("$id", rec.ScheduleId);
+            cmd.CommandText = "SELECT * FROM schedules WHERE schedule_id=$id";
+            using (var row = await cmd.ExecuteReaderAsync(ct))
             {
-                if (rec.ConcurrencyPolicy == "forbid")
+                if (!await row.ReadAsync(ct)) throw new InvalidOperationException("计划已删除");
+                var current = ReadSchedule(row);
+                if (!manual && (!current.Enabled || current.NextRunUtcMs != rec.NextRunUtcMs
+                    || current.NextRunUtcMs is null || current.NextRunUtcMs > nowMs))
                 {
-                    runRec.Outcome = "skipped_overlap";
-                    runRec.FinishedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    await InsertRunRecordAsync(runRec, ct);
-                    if (reason != "manual")
-                        await AdvanceAfterSuccessAsync(rec, rec.LastWorkflowRunId, ct);
+                    runRec.Outcome = "superseded";
                     return runRec;
                 }
-                if (rec.ConcurrencyPolicy == "replace")
-                {
-                    await _workflowEngine.CancelRunAsync(rec.LastWorkflowRunId, ct);
-                }
+                rec = current;
             }
-        }
 
-        try
-        {
-            await MarkRunningWithLeaseAsync(rec.ScheduleId, nowMs + 300_000, ct);
-            var wfRun = await _workflowEngine.StartRunAsync(rec.TargetType, rec.TargetPayloadJson, rec.MaxTotalTokens, ct);
-            runRec.WorkflowRunId = wfRun.RunId;
-            runRec.Outcome = "dispatched";
+            cmd.Parameters.AddWithValue("$now", nowMs);
+            cmd.Parameters.AddWithValue("$payload", rec.TargetPayloadJson);
+            cmd.Parameters.AddWithValue("$type", rec.TargetType);
+            cmd.CommandText = "SELECT status FROM workflow_runs WHERE run_id=$previous";
+            cmd.Parameters.AddWithValue("$previous", (object?)rec.LastWorkflowRunId ?? DBNull.Value);
+            var active = await cmd.ExecuteScalarAsync(ct) as string;
+            var overlap = active is "Running" or "Queued" or "Pausing" or "Paused" or "Cancelling" or "Finalizing" or "Reconciling";
+            var missed = !manual && rec.MisfirePolicy == "skip" && rec.NextRunUtcMs < nowMs - 60000;
+            if (!missed && overlap && rec.ConcurrencyPolicy == "replace" && active is "Queued" or "Paused")
+            {
+                cmd.CommandText = "UPDATE workflow_runs SET status='Cancelled',version=version+1,updated_at_utc=$now WHERE run_id=$previous";
+                await cmd.ExecuteNonQueryAsync(ct);
+                overlap = false;
+            }
+            if (missed)
+                runRec.Outcome = "skipped_misfire";
+            else if (overlap && rec.ConcurrencyPolicy != "allow")
+                runRec.Outcome = "skipped_overlap";
+            else
+            {
+                runRec.WorkflowRunId = Guid.NewGuid().ToString("N");
+                cmd.Parameters.AddWithValue("$new", runRec.WorkflowRunId);
+                cmd.Parameters.AddWithValue("$budget", rec.MaxTotalTokens);
+                cmd.CommandText = "INSERT INTO workflow_runs(run_id,workflow_type,status,payload_json,max_total_tokens,created_at_utc,updated_at_utc) VALUES($new,$type,'Queued',$payload,$budget,$now,$now)";
+                await cmd.ExecuteNonQueryAsync(ct);
+                runRec.Outcome = "dispatched";
+            }
+
+            var once = rec.TriggerType == "oneshot";
+            var next = manual ? rec.NextRunUtcMs : once ? null :
+                ComputeNextRunMs(rec.TriggerType, rec.CronExpr, rec.IntervalSeconds, rec.UtcOffsetMinutes, rec.JitterSeconds);
+            cmd.Parameters.AddWithValue("$next", (object?)next ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$state", manual ? rec.State : once ? "Completed" : "Scheduled");
+            cmd.Parameters.AddWithValue("$run", (object?)runRec.WorkflowRunId ?? DBNull.Value);
+            cmd.Parameters.AddWithValue("$reason", reason);
+            cmd.Parameters.AddWithValue("$outcome", runRec.Outcome);
             runRec.FinishedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            await InsertRunRecordAsync(runRec, ct);
-            await AdvanceAfterSuccessAsync(rec, wfRun.RunId, ct);
-        }
-        catch (Exception ex)
-        {
-            runRec.Outcome = "failed";
-            runRec.ErrorMessage = ex.Message;
-            runRec.FinishedAtUtcMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-            await InsertRunRecordAsync(runRec, ct);
-            await HandleFailureAsync(rec, ct);
-        }
-
-        return runRec;
-    }
-
-    private async Task MarkRunningWithLeaseAsync(string scheduleId, long leaseUntilMs, CancellationToken ct)
-    {
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE schedules SET state = 'Running', lease_until_utc_ms = $lease, updated_at_utc_ms = $now WHERE schedule_id = $id;";
-            cmd.Parameters.AddWithValue("$lease", leaseUntilMs);
-            cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
-            cmd.Parameters.AddWithValue("$id", scheduleId);
+            cmd.Parameters.AddWithValue("$end", runRec.FinishedAtUtcMs);
+            cmd.CommandText = @"UPDATE schedules SET state=$state,next_run_utc_ms=$next,
+                last_workflow_run_id=COALESCE($run,last_workflow_run_id),last_run_utc_ms=$now,updated_at_utc_ms=$now
+                WHERE schedule_id=$id;
+                INSERT INTO schedule_runs(schedule_id,workflow_run_id,trigger_reason,outcome,started_at_utc_ms,finished_at_utc_ms)
+                VALUES($id,$run,$reason,$outcome,$now,$end);";
             await cmd.ExecuteNonQueryAsync(ct);
-        }
-        finally { _dbLock.Release(); }
-    }
-
-    private async Task AdvanceAfterSuccessAsync(ScheduleRecord rec, string? wfRunId, CancellationToken ct)
-    {
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var isOneShot = string.Equals(rec.TriggerType, "oneshot", StringComparison.OrdinalIgnoreCase);
-        var nextState = isOneShot ? "Completed" : (rec.Enabled ? "Scheduled" : "Paused");
-        var nextMs = isOneShot || !rec.Enabled
-            ? null
-            : ComputeNextRunMs(rec.TriggerType, rec.CronExpr, rec.IntervalSeconds, rec.UtcOffsetMinutes, rec.JitterSeconds);
-
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = """
-                UPDATE schedules SET
-                    state = $st, consecutive_failures = 0, last_run_utc_ms = $now,
-                    last_workflow_run_id = $wfid, next_run_utc_ms = $next, lease_until_utc_ms = NULL, updated_at_utc_ms = $now
-                WHERE schedule_id = $id;
-                """;
-            cmd.Parameters.AddWithValue("$st", nextState);
-            cmd.Parameters.AddWithValue("$now", nowMs);
-            cmd.Parameters.AddWithValue("$wfid", (object?)wfRunId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$next", (object?)nextMs ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$id", rec.ScheduleId);
-            await cmd.ExecuteNonQueryAsync(ct);
-        }
-        finally { _dbLock.Release(); }
-    }
-
-    private async Task HandleFailureAsync(ScheduleRecord rec, CancellationToken ct)
-    {
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        var fails = rec.ConsecutiveFailures + 1;
-        var exhausted = fails >= rec.MaxConsecutiveFailures;
-        var backoffSec = fails switch { 1 => 30, 2 => 120, _ => 300 };
-        var nextMs = exhausted ? (long?)null : nowMs + (backoffSec + rec.JitterSeconds) * 1000L;
-
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = """
-                UPDATE schedules SET
-                    state = $st, consecutive_failures = $f, next_run_utc_ms = $next,
-                    lease_until_utc_ms = NULL, updated_at_utc_ms = $now
-                WHERE schedule_id = $id;
-                """;
-            cmd.Parameters.AddWithValue("$st", exhausted ? "Exhausted" : "Retrying");
-            cmd.Parameters.AddWithValue("$f", fails);
-            cmd.Parameters.AddWithValue("$next", (object?)nextMs ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$now", nowMs);
-            cmd.Parameters.AddWithValue("$id", rec.ScheduleId);
-            await cmd.ExecuteNonQueryAsync(ct);
-        }
-        finally { _dbLock.Release(); }
-    }
-
-    private async Task RecoverExpiredLeasesAsync(CancellationToken ct)
-    {
-        var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = "UPDATE schedules SET state = 'Retrying', next_run_utc_ms = $now, lease_until_utc_ms = NULL WHERE state = 'Running' AND lease_until_utc_ms IS NOT NULL AND lease_until_utc_ms < $now;";
-            cmd.Parameters.AddWithValue("$now", nowMs);
-            await cmd.ExecuteNonQueryAsync(ct);
+            tx.Commit();
+            return runRec;
         }
         finally { _dbLock.Release(); }
     }
@@ -739,28 +682,6 @@ public sealed class DurableScheduleEngine : BackgroundService, IDurableScheduleE
             var nextMs = Convert.ToInt64(obj);
             var diff = nextMs - DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
             return (int)Math.Clamp(diff, 500, 30_000);
-        }
-        finally { _dbLock.Release(); }
-    }
-
-    private async Task InsertRunRecordAsync(ScheduleRunRecord run, CancellationToken ct)
-    {
-        await _dbLock.WaitAsync(ct);
-        try
-        {
-            using var cmd = _conn!.CreateCommand();
-            cmd.CommandText = """
-                INSERT INTO schedule_runs (schedule_id, workflow_run_id, trigger_reason, outcome, error_message, started_at_utc_ms, finished_at_utc_ms)
-                VALUES ($sid, $wfid, $rsn, $out, $err, $st, $fin);
-                """;
-            cmd.Parameters.AddWithValue("$sid", run.ScheduleId);
-            cmd.Parameters.AddWithValue("$wfid", (object?)run.WorkflowRunId ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$rsn", run.TriggerReason);
-            cmd.Parameters.AddWithValue("$out", run.Outcome);
-            cmd.Parameters.AddWithValue("$err", (object?)run.ErrorMessage ?? DBNull.Value);
-            cmd.Parameters.AddWithValue("$st", run.StartedAtUtcMs);
-            cmd.Parameters.AddWithValue("$fin", (object?)run.FinishedAtUtcMs ?? DBNull.Value);
-            await cmd.ExecuteNonQueryAsync(ct);
         }
         finally { _dbLock.Release(); }
     }

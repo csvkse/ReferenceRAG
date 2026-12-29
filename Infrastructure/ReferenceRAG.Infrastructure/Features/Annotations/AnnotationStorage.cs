@@ -97,6 +97,7 @@ public interface IAnnotationStorageAdapter : IDisposable
 {
     Task InitializeAsync(CancellationToken ct = default);
     Task<AnnotationRecord> CreateAsync(CreateAnnotationRequest req, CancellationToken ct = default);
+    Task<bool> EditAsync(long id, long expected, string note, int rating, CancellationToken ct);
     Task<bool> ArchiveAsync(long id, CancellationToken ct = default);
     Task<AnnotationPageResult> QueryAsync(string? kbId, string? domain, string? granularity, string? targetId, int? fromLine, int? toLine, string? tag, int page, int pageSize, CancellationToken ct = default);
     Task<AnnotationLinkRecord> CreateLinkAsync(CreateAnnotationLinkRequest req, CancellationToken ct = default);
@@ -161,6 +162,8 @@ public sealed class SqliteAnnotationStorageAdapter : IAnnotationStorageAdapter
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_ann_doc_lines ON annotations(kb_id, target_id, start_line, end_line);
+                CREATE UNIQUE INDEX IF NOT EXISTS idx_ann_workflow ON annotations(reviewer_id)
+                    WHERE reviewer_id GLOB 'workflow:*' AND label='summary';
                 CREATE INDEX IF NOT EXISTS idx_ann_domain    ON annotations(kb_id, anchor_domain, granularity);
 
                 CREATE TABLE IF NOT EXISTS annotation_links (
@@ -206,7 +209,8 @@ public sealed class SqliteAnnotationStorageAdapter : IAnnotationStorageAdapter
                     $qp, $qe, $qs, $hash,
                     $rat, $lbl, $note, $tags, $prom, 'exact',
                     $rev, $now, $now
-                ) RETURNING id;
+                ) ON CONFLICT(reviewer_id) WHERE reviewer_id GLOB 'workflow:*' AND label='summary'
+                DO UPDATE SET reviewer_id=excluded.reviewer_id RETURNING id;
                 """;
             cmd.Parameters.AddWithValue("$kb", req.KnowledgeBaseId);
             cmd.Parameters.AddWithValue("$dom", req.AnchorDomain.Trim().ToLowerInvariant());
@@ -253,6 +257,27 @@ public sealed class SqliteAnnotationStorageAdapter : IAnnotationStorageAdapter
                 CreatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(now),
                 UpdatedAtUtc = DateTimeOffset.FromUnixTimeMilliseconds(now)
             };
+        }
+        finally { _lock.Release(); }
+    }
+
+    public async Task<bool> EditAsync(long id, long expected, string note, int rating, CancellationToken ct)
+    {
+        await InitializeAsync(ct);
+        await _lock.WaitAsync(ct);
+        try
+        {
+            using var cmd = _conn!.CreateCommand();
+            cmd.CommandText = """
+                UPDATE annotations SET note=$note, rating=$rating, updated_at_utc=MAX($now,updated_at_utc+1)
+                WHERE id=$id AND updated_at_utc=$expected AND anchor_state!='archived' AND promote_to_search=0
+                """;
+            cmd.Parameters.AddWithValue("$expected", expected);
+            cmd.Parameters.AddWithValue("$id", id);
+            cmd.Parameters.AddWithValue("$note", note);
+            cmd.Parameters.AddWithValue("$rating", rating);
+            cmd.Parameters.AddWithValue("$now", DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
+            return await cmd.ExecuteNonQueryAsync(ct) == 1;
         }
         finally { _lock.Release(); }
     }

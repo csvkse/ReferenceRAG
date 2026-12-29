@@ -2,6 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
+  <script>
+    if (!document.querySelector('base') && /^https?:$/.test(location.protocol)) {
+      const base = document.createElement('base');
+      base.href = location.origin + (location.pathname.match(/^\/plugins\/[^/]+\//)?.[0] || '/');
+      document.head.append(base);
+    }
+  </script>
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <meta name="theme-color" content="#18a058">
   <meta name="description" content="本地知识库语义检索与管理服务">

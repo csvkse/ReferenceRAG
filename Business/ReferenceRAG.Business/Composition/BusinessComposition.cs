@@ -22,6 +22,7 @@ public static class BusinessComposition
             .AddSearch(options).AddIndexingPipeline();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.ScopedAiAnalysisWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.KbSyncWorkflowHandler>();
+        services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.BookPipelineWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Business.Features.Workflows.IEntityCensusService, ReferenceRAG.Business.Features.Workflows.EntityCensusService>();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.EntityCensusWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Business.Features.Workflows.ICodeCallGraphService, ReferenceRAG.Business.Features.Workflows.CodeCallGraphService>();

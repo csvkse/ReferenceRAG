@@ -1,7 +1,9 @@
+using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
 using ReferenceRAG.Business.Features.KnowledgeBase.Services;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.Security;
+using ReferenceRAG.Core.Features.Workflows;
 using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Service.McpTools;
@@ -22,14 +24,31 @@ public sealed class BookshelvesController : ControllerBase
     private const long MultipartHardCeilingBytes = 512L * 1024 * 1024;
 
     private readonly IBookshelfService _bookshelfService;
+    private readonly IDurableWorkflowEngine _workflowEngine;
     private readonly ILogger<BookshelvesController> _logger;
 
     public BookshelvesController(
         IBookshelfService bookshelfService,
+        IDurableWorkflowEngine workflowEngine,
         ILogger<BookshelvesController> logger)
     {
         _bookshelfService = bookshelfService ?? throw new ArgumentNullException(nameof(bookshelfService));
+        _workflowEngine = workflowEngine ?? throw new ArgumentNullException(nameof(workflowEngine));
         _logger = logger;
+    }
+
+    private static string[] ResolveAutoStages(string? autoProcess) => (autoProcess ?? "").Trim().ToLowerInvariant() switch
+    {
+        "chunk" => ["chunk"],
+        "embed" or "index" => ["chunk", "embed"],
+        "full" or "all" or "graph" => ["chunk", "embed", "graph"],
+        _ => []
+    };
+
+    private Task<WorkflowRunRecord> EnqueueBookPipelineAsync(string shelfId, string bookId, string[] stages, CancellationToken ct, string? strategy = null, string? tier = null)
+    {
+        var payload = JsonSerializer.Serialize(new { shelfId, bookId, stages, strategy, tier }, JsonSerializerOptions.Web);
+        return _workflowEngine.StartRunAsync("book_pipeline", payload, 100_000, ct);
     }
 
     [HttpGet("meta")]
@@ -186,8 +205,13 @@ public sealed class BookshelvesController : ControllerBase
                 rawFileName: file.FileName,
                 contentLength: file.Length,
                 conflictPolicy: conflictPolicy,
-                autoProcess: autoProcess,
+                autoProcess: "none",
                 ct: ct);
+            var autoStages = ResolveAutoStages(autoProcess);
+            if (autoStages.Length > 0 && !string.IsNullOrWhiteSpace(result.Book?.Id))
+            {
+                await EnqueueBookPipelineAsync(id, result.Book.Id, autoStages, ct);
+            }
             return StatusCode(StatusCodes.Status201Created, result);
         }
         catch (BookshelfDisabledException ex)
@@ -259,8 +283,13 @@ public sealed class BookshelvesController : ControllerBase
                     rawFileName: finalName,
                     contentLength: length,
                     conflictPolicy: request.ConflictPolicy ?? "prompt",
-                    autoProcess: request.AutoProcess ?? "none",
+                    autoProcess: "none",
                     ct: ct);
+                var autoStages = ResolveAutoStages(request.AutoProcess);
+                if (autoStages.Length > 0 && !string.IsNullOrWhiteSpace(result.Book?.Id))
+                {
+                    await EnqueueBookPipelineAsync(id, result.Book.Id, autoStages, ct);
+                }
                 return StatusCode(StatusCodes.Status201Created, result);
             }
             finally
@@ -329,10 +358,16 @@ public sealed class BookshelvesController : ControllerBase
         string id,
         string bookId,
         [FromBody] BookChunkOptions? options = null,
+        [FromQuery] bool async = false,
         CancellationToken ct = default)
     {
         try
         {
+            if (async)
+            {
+                var run = await EnqueueBookPipelineAsync(id, bookId, ["chunk"], ct);
+                return Accepted($"/api/workflows/{run.RunId}", run);
+            }
             var result = await _bookshelfService.ChunkBookAsync(id, bookId, options, ct);
             return Ok(result);
         }
@@ -345,10 +380,15 @@ public sealed class BookshelvesController : ControllerBase
 
     [RequireScope("bookshelves:write", "Execute")]
     [HttpPost("{id}/books/{bookId}/embed")]
-    public async Task<ActionResult<BookEmbedResult>> EmbedBook(string id, string bookId, CancellationToken ct)
+    public async Task<ActionResult<BookEmbedResult>> EmbedBook(string id, string bookId, [FromQuery] bool async = false, CancellationToken ct = default)
     {
         try
         {
+            if (async)
+            {
+                var run = await EnqueueBookPipelineAsync(id, bookId, ["embed"], ct);
+                return Accepted($"/api/workflows/{run.RunId}", run);
+            }
             var result = await _bookshelfService.EmbedBookAsync(id, bookId, ct);
             return Ok(result);
         }
@@ -365,10 +405,16 @@ public sealed class BookshelvesController : ControllerBase
         string bookId,
         [FromQuery] string? strategy = null,
         [FromQuery] string? tier = null,
+        [FromQuery] bool async = false,
         CancellationToken ct = default)
     {
         try
         {
+            if (async)
+            {
+                var run = await EnqueueBookPipelineAsync(id, bookId, ["graph"], ct, strategy, tier);
+                return Accepted($"/api/workflows/{run.RunId}", run);
+            }
             var result = await _bookshelfService.BuildBookGraphAsync(id, bookId, strategy, tier, ct);
             return Ok(result);
         }

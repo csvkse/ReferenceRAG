@@ -221,8 +221,9 @@ const component = /*@__PURE__*/ _defineComponent({
             opacity: row.depth === 0 ? 0.95 : 0.72
         });
 
+        const chainView = chain;
         const __returned__ = {
-            chainView: chain, comparisons, baseline, previous, filter, slowOnly, clearHistory,
+            chainView, comparisons, baseline, previous, filter, slowOnly, clearHistory,
             expanded,
             showAll,
             toggleExpanded,

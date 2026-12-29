@@ -52,11 +52,12 @@ public sealed class ConnectorScanPolicyManager : BackgroundService, IConnectorSc
     {
         public required FileSystemWatcher Watcher { get; init; }
         public Timer? DebounceTimer;
+        public long Generation;
         public long FirstEventMs;
         public long LastDispatchMs;
         public void Dispose()
         {
-            DebounceTimer?.Dispose();
+            lock (this) { Generation++; DebounceTimer?.Dispose(); }
             Watcher.EnableRaisingEvents = false;
             Watcher.Dispose();
         }
@@ -70,14 +71,12 @@ public sealed class ConnectorScanPolicyManager : BackgroundService, IConnectorSc
         _scheduleEngine = scheduleEngine;
         _workflowEngine = workflowEngine;
         _logger = logger;
-        var sysDir = Path.Combine(Directory.GetCurrentDirectory(), "data", "system");
-        Directory.CreateDirectory(sysDir);
-        _dbPath = Path.Combine(sysDir, "schedules.db");
+        _dbPath = workflowEngine.DatabasePath;
     }
 
     private async Task EnsureDbAsync(CancellationToken ct)
     {
-        if (_conn != null) return;
+        await _workflowEngine.InitializeAsync(ct);
         await _dbLock.WaitAsync(ct);
         try
         {
@@ -86,7 +85,7 @@ public sealed class ConnectorScanPolicyManager : BackgroundService, IConnectorSc
             {
                 DataSource = _dbPath,
                 Mode = SqliteOpenMode.ReadWriteCreate,
-                Cache = SqliteCacheMode.Shared
+                Pooling = false
             }.ToString();
             _conn = new SqliteConnection(cs);
             await _conn.OpenAsync(ct);
@@ -109,6 +108,12 @@ public sealed class ConnectorScanPolicyManager : BackgroundService, IConnectorSc
                 );
                 """;
             await cmd.ExecuteNonQueryAsync(ct);
+        }
+        catch
+        {
+            _conn?.Dispose();
+            _conn = null;
+            throw;
         }
         finally { _dbLock.Release(); }
     }
@@ -262,28 +267,49 @@ public sealed class ConnectorScanPolicyManager : BackgroundService, IConnectorSc
 
             void OnFsEvent(object _, FileSystemEventArgs e)
             {
-                var nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                if (nowMs - entry.LastDispatchMs < policy.CooldownSeconds * 1000L) return;
-                if (entry.FirstEventMs == 0) entry.FirstEventMs = nowMs;
-
-                var elapsed = nowMs - entry.FirstEventMs;
-                var waitMs = elapsed >= 60_000 ? 100 : policy.DebounceMs;
-                entry.DebounceTimer?.Dispose();
-                entry.DebounceTimer = new Timer(_ =>
+                lock (entry)
                 {
-                    entry.FirstEventMs = 0;
-                    entry.LastDispatchMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-                    var payload = JsonSerializer.Serialize(new { knowledgeBaseId = policy.KbId, connectorIds = new[] { policy.ConnectorId } });
-                    _ = _workflowEngine.StartRunAsync("kb_sync", payload, 100_000, CancellationToken.None);
-                }, null, waitMs, Timeout.Infinite);
+                    if (!_watchers.TryGetValue(key, out var current) || current != entry) return;
+                    var now = Environment.TickCount64;
+                    if (entry.FirstEventMs == 0) entry.FirstEventMs = now;
+                    var due = Math.Min(now + policy.DebounceMs, entry.FirstEventMs + 60000);
+                    if (entry.LastDispatchMs > 0) due = Math.Max(due, entry.LastDispatchMs + policy.CooldownSeconds * 1000L);
+                    var generation = ++entry.Generation;
+                    entry.DebounceTimer?.Dispose();
+                    entry.DebounceTimer = new Timer(state =>
+                    {
+                        lock (entry)
+                        {
+                            if (entry.Generation != generation || !_watchers.TryGetValue(key, out var live) || live != entry) return;
+                            entry.FirstEventMs = 0;
+                            entry.LastDispatchMs = Environment.TickCount64;
+                        }
+                        _ = DispatchAsync();
+                    }, null, Math.Max(1L, due - now), Timeout.Infinite);
+                }
             }
 
+            async Task DispatchAsync()
+            {
+                try
+                {
+                    var payload = JsonSerializer.Serialize(new { knowledgeBaseId = policy.KbId, connectorIds = new[] { policy.ConnectorId } });
+                    await _workflowEngine.StartRunAsync("kb_sync", payload, 100_000, CancellationToken.None);
+                }
+                catch (Exception error)
+                {
+                    _logger.LogWarning(error, "监听派发失败，将在冷却后补扫");
+                    OnFsEvent(fsw, null!);
+                }
+            }
+
+            fsw.Error += (_, _) => OnFsEvent(fsw, null!);
             fsw.Changed += OnFsEvent;
             fsw.Created += OnFsEvent;
             fsw.Deleted += OnFsEvent;
             fsw.Renamed += (s, e) => OnFsEvent(s, e);
-            fsw.EnableRaisingEvents = true;
             _watchers[key] = entry;
+            fsw.EnableRaisingEvents = true;
         }
         catch (Exception ex)
         {

@@ -12,6 +12,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// 统一动态字典与规则注册中心 REST API（支持多层级树、沙箱试跑、原子热更新与历史版本秒级回滚）
 /// </summary>
 [ApiController]
+[WorkflowBoundary]
 [Route("api/rules")]
 [RequireScope("search:read")]
 public sealed class RuleRegistryController : ControllerBase
@@ -32,8 +33,10 @@ public sealed class RuleRegistryController : ControllerBase
         => Ok(await _registry.GetRuleTreeAsync(ns, ct));
 
     [HttpPut("{ns}/{ruleId}")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult<object>> Upsert(string ns, string ruleId, [FromBody] DynamicRuleRecord rule, [FromQuery] string? note = null, CancellationToken ct = default)
     {
+        rule.ExpectedUpdate = rule.UpdatedAtUtcMs;
         rule.Namespace = ns;
         rule.RuleId = ruleId;
         try
@@ -41,6 +44,7 @@ public sealed class RuleRegistryController : ControllerBase
             var saved = await _registry.UpsertAsync(rule, note, ct);
             return Ok(new { snapshotVersion = _registry.SnapshotVersion, rule = saved });
         }
+        catch (System.Data.DBConcurrencyException) { return Conflict(); }
         catch (ArgumentException ex)
         {
             return BadRequest(new { error = ex.Message });
@@ -56,6 +60,7 @@ public sealed class RuleRegistryController : ControllerBase
         => Ok(await _registry.ListRevisionsAsync(ns, ruleId, limit, ct));
 
     [HttpPost("{ns}/{ruleId}/rollback")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult<object>> Rollback(string ns, string ruleId, [FromQuery] long revisionId, CancellationToken ct = default)
     {
         var restored = await _registry.RollbackAsync(ns, ruleId, revisionId, ct);
@@ -63,6 +68,7 @@ public sealed class RuleRegistryController : ControllerBase
     }
 
     [HttpDelete("{ns}/{ruleId}")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult> Delete(string ns, string ruleId, CancellationToken ct = default)
         => await _registry.DeleteAsync(ns, ruleId, ct) ? Ok(new { ns, ruleId, snapshotVersion = _registry.SnapshotVersion, deleted = true }) : NotFound();
 
@@ -76,6 +82,7 @@ public sealed class RuleRegistryController : ControllerBase
         });
 
     [HttpPost("import")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult<object>> Import([FromBody] List<DynamicRuleRecord> rules, CancellationToken ct = default)
     {
         int imported = 0;

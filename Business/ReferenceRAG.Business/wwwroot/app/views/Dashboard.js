@@ -1,3 +1,6 @@
+import { useCenter } from '../services/center.js';
+import { useAuthStore } from '../stores/auth.js';
+import { visiblePages } from '../navigation/registry.js';
 import { defineComponent as _defineComponent } from 'vue';
 import { ref, computed, onMounted, onUnmounted, onActivated, h } from 'vue';
 import { useRouter } from 'vue-router';
@@ -15,6 +18,12 @@ const component = /*@__PURE__*/ _defineComponent({
     setup(__props, { expose: __expose }) {
         __expose();
         const router = useRouter();
+        const auth = useAuthStore();
+        const summary = ref(null);
+        const center = useCenter(() => auth.profile?.read && center.read('summary', '/workflows/summary', data => {
+            summary.value = typeof data.running === 'number' ? data : null;
+        }), () => { summary.value = null; });
+        const shortcuts = computed(() => visiblePages(auth.authorized, auth.profile).filter(page => page.quick));
         const message = useMessage();
         const indexStore = useIndexStore();
         const { isMobile } = useBreakpoints();
@@ -151,11 +160,14 @@ const component = /*@__PURE__*/ _defineComponent({
             unbindDashboardStats?.();
         });
 
+        let initialActivation = true;
         onActivated(async () => {
+            if (initialActivation) { initialActivation = false; return; }
             await Promise.all([loadStats(), loadKnowledgeBases(true)]);
         });
 
         const __returned__ = {
+            shortcuts, summary,
             isMobile, router, message, indexStore, stats, knowledgeBases, connectorsMap, loadingKbs, kbSpecMap,
             kbModelLabel, totalConnectors, totalKbFiles, kbColumns, loadStats, loadKnowledgeBases,
             get NButton() { return NButton; },
@@ -228,25 +240,17 @@ component.template = `
       </n-gi>
     </n-grid>
 
+    <n-card v-if="summary" title="工作流概览" size="small">
+      <n-space align="center">
+        <n-button text type="primary" @click="router.push({name:'Runs'})">运行中 {{ summary.running }} · 排队 {{ summary.queued }}</n-button>
+        <n-tag v-if="summary.attention" type="warning">需关注 {{ summary.attention }}</n-tag>
+        <n-text>累计 {{ summary.tokens }} Token</n-text>
+      </n-space>
+    </n-card>
     <!-- Quick Actions -->
     <n-card title="快速操作">
       <n-space>
-        <n-button type="primary" @click="router.push('/knowledge-bases')">
-          <template #icon><n-icon :component="LayersOutline" /></template>
-          管理知识库
-        </n-button>
-        <n-button @click="router.push('/search')">
-          <template #icon><n-icon :component="SearchOutline" /></template>
-          多库检索 (RRF)
-        </n-button>
-        <n-button @click="router.push('/chat')">
-          <template #icon><n-icon :component="ChatbubblesOutline" /></template>
-          AI 对话
-        </n-button>
-        <n-button secondary @click="router.push('/sources')">
-          <template #icon><n-icon :component="FolderOutline" /></template>
-          底层数据源
-        </n-button>
+        <n-button v-for="page in shortcuts" :key="page.id" secondary @click="router.push({name:page.id})">{{ page.title }}</n-button>
       </n-space>
     </n-card>
 

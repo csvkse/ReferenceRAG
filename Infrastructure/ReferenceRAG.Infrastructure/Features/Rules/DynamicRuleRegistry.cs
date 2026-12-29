@@ -14,6 +14,8 @@ namespace ReferenceRAG.Core.Features.Rules;
 
 public sealed class DynamicRuleRecord
 {
+    [System.Text.Json.Serialization.JsonIgnore]
+    public long? ExpectedUpdate { get; set; }
     public string Namespace { get; set; } = string.Empty; // structure.boundary, nlp.stopwords, domain.lexicon, ingest.ignore, search.synonym, ...
     public string RuleId { get; set; } = string.Empty;
     public string ScopeKbId { get; set; } = "*";
@@ -294,6 +296,17 @@ public sealed class SqliteDynamicRuleRegistry : IDynamicRuleRegistry
         try
         {
             using var tx = _conn!.BeginTransaction();
+            if (rule.ExpectedUpdate is long expected)
+            {
+                using var check = _conn.CreateCommand();
+                check.Transaction = tx;
+                check.CommandText = "SELECT updated_at_utc_ms FROM dynamic_rules WHERE namespace=$ns AND rule_id=$id";
+                check.Parameters.AddWithValue("$ns", rule.Namespace);
+                check.Parameters.AddWithValue("$id", rule.RuleId);
+                if (Convert.ToInt64(await check.ExecuteScalarAsync(ct)) != expected)
+                    throw new System.Data.DBConcurrencyException("规则已变化");
+                rule.UpdatedAtUtcMs = Math.Max(expected + 1, rule.UpdatedAtUtcMs);
+            }
             using var cmd = _conn.CreateCommand();
             cmd.Transaction = tx;
             cmd.CommandText = """

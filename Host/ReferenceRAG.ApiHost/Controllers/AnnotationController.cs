@@ -11,6 +11,7 @@ namespace ReferenceRAG.Service.Controllers;
 /// L2 细粒度标注（章节/段/句/行/词/字/切片/图谱/BM25）与高维关联图谱 API
 /// </summary>
 [ApiController]
+[WorkflowBoundary]
 [Route("api/annotations")]
 [RequireScope("search:read")]
 public sealed class AnnotationController : ControllerBase
@@ -30,11 +31,14 @@ public sealed class AnnotationController : ControllerBase
     }
 
     [HttpPost]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult<AnnotationRecord>> Create([FromBody] CreateAnnotationRequest request, CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.KnowledgeBaseId) || string.IsNullOrWhiteSpace(request.TargetId))
             return BadRequest(new { error = "knowledgeBaseId 和 targetId 不能为空" });
 
+        if (request.ReviewerId?.StartsWith("workflow:", System.StringComparison.OrdinalIgnoreCase) == true)
+            return BadRequest();
         var created = await _storage.CreateAsync(request, ct);
 
         // 单向投影桥：若显式勾选 promoteToSearch 且目标为 file_text/chunk，则同步汇总至 L1 搜索反馈缓存
@@ -73,11 +77,24 @@ public sealed class AnnotationController : ControllerBase
         CancellationToken ct = default)
         => Ok(await _storage.QueryAsync(kbId, domain, granularity, targetId, fromLine, toLine, tag, page, pageSize, ct));
 
+    public sealed record EditNote(string Note, int Rating, long Expected);
+
+    [HttpPut("{id:long}")]
+    [RequireScope("index:write", "Execute")]
+    public async Task<ActionResult> Edit(long id, EditNote input, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(input.Note) || input.Rating is < -2 or > 2) return BadRequest();
+        return await _storage.EditAsync(id, input.Expected, input.Note, input.Rating, ct)
+            ? NoContent() : Conflict(new { error = "笔记已变化或关联了检索反馈" });
+    }
+
     [HttpDelete("{id:long}")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult> Archive(long id, CancellationToken ct)
         => await _storage.ArchiveAsync(id, ct) ? NoContent() : NotFound(new { error = "Annotation not found.", id });
 
     [HttpPost("links")]
+    [RequireScope("index:write", "Execute")]
     public async Task<ActionResult<AnnotationLinkRecord>> CreateLink([FromBody] CreateAnnotationLinkRequest request, CancellationToken ct)
     {
         if (request.SourceAnnotationId <= 0 || request.TargetAnnotationId <= 0 || string.IsNullOrWhiteSpace(request.RelationType))

@@ -8,8 +8,9 @@ const match = html.match(/<script type="importmap">\s*([\s\S]*?)<\/script>/);
 const imports = match ? JSON.parse(match[1]).imports : {};
 
 export function resolve(specifier, context, nextResolve) {
-  const mapped = imports[specifier];
-  if (mapped && mapped.startsWith('/')) {
+  const prefix = Object.keys(imports).find(key => key.endsWith('/') && specifier.startsWith(key));
+  const mapped = imports[specifier] ?? (prefix && imports[prefix] + specifier.slice(prefix.length));
+  if (mapped && (mapped.startsWith('./') || mapped.startsWith('/'))) {
     const file = path.join(wwwRoot, mapped.split('?')[0]);
     return { url: pathToFileURL(file).href, shortCircuit: true };
   }

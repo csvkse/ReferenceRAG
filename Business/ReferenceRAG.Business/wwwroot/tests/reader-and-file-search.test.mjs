@@ -256,20 +256,17 @@ test('Reader.js resolves dark mode contrast, text wrap, and downward scroll defe
         'n-spin content layer must have a definite height to keep the percentage height chain intact');
 });
 
-test('router/index.js contains routes for FileSearch and Reader', () => {
-    const routerSource = fs.readFileSync(path.resolve(__dirname, '../app/router/index.js'), 'utf8');
-    assert.ok(routerSource.includes("name: 'FileSearch'"), 'FileSearch route should exist');
-    assert.ok(routerSource.includes("path: 'file-search'"), 'file-search path should exist');
-    assert.ok(routerSource.includes("name: 'Reader'"), 'Reader route should exist');
-    assert.ok(routerSource.includes("path: 'reader'"), 'reader path should exist');
-});
-
-test('MainLayout.js includes files-and-reading menu group with Sources, FileSearch, and Reader', () => {
-    const layoutSource = fs.readFileSync(path.resolve(__dirname, '../app/layouts/MainLayout.js'), 'utf8');
-    assert.ok(layoutSource.includes("key: 'files-and-reading'"), 'files-and-reading menu key should exist');
-    assert.ok(layoutSource.includes("key: 'Sources'"), 'Sources menu item should exist');
-    assert.ok(layoutSource.includes("key: 'FileSearch'"), 'FileSearch menu item should exist');
-    assert.ok(layoutSource.includes("key: 'Reader'"), 'Reader menu item should exist');
+test('file navigation keeps stable routes across task groups', async () => {
+    const { routes } = await import('../app/navigation/registry.js');
+    for (const [name, path, group] of [
+        ['Sources', 'sources', '知识管理'],
+        ['FileSearch', 'file-search', '搜索与问答'],
+        ['Reader', 'reader', '阅读与笔记']
+    ]) {
+        const route = routes.find(item => item.name === name);
+        assert.equal(route.path, path);
+        assert.equal(route.meta.group, group);
+    }
 });
 
 test('FileSearch, Sources and SourceFileManagerDrawer implement deep cross-navigation', () => {

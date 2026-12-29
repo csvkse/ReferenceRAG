@@ -137,71 +137,47 @@ public sealed class ScopedAiAnalysisWorkflowHandler : IWorkflowHandler
             }
         }, JsonOpts);
 
-        int[] backoffsMs = { 600, 1800, 3600 };
-        string? lastErr = null;
-
-        for (int attempt = 0; attempt <= backoffsMs.Length; attempt++)
+        // A transport failure may follow a billable request. Never replay without a receipt.
+        using var req = new HttpRequestMessage(HttpMethod.Post, url)
         {
-            try
-            {
-                using var req = new HttpRequestMessage(HttpMethod.Post, url)
-                {
-                    Content = new StringContent(bodyJson, Encoding.UTF8, "application/json")
-                };
-                req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.ApiKey);
+            Content = new StringContent(bodyJson, Encoding.UTF8, "application/json")
+        };
+        req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", cfg.ApiKey);
 
-                using var resp = await SharedHttp.SendAsync(req, ct);
-                var respText = await resp.Content.ReadAsStringAsync(ct);
+        using var resp = await SharedHttp.SendAsync(req, ct);
+        var respText = await resp.Content.ReadAsStringAsync(ct);
 
-                if ((resp.StatusCode == HttpStatusCode.TooManyRequests || (int)resp.StatusCode >= 500) && attempt < backoffsMs.Length)
-                {
-                    lastErr = $"HTTP {(int)resp.StatusCode}";
-                    await Task.Delay(backoffsMs[attempt], ct);
-                    continue;
-                }
+        if ((int)resp.StatusCode >= 500)
+            throw new HttpRequestException("模型响应未知，需核对调用");
+        if (!resp.IsSuccessStatusCode)
+            return (false, string.Empty, 0, $"HTTP {(int)resp.StatusCode}");
 
-                if (!resp.IsSuccessStatusCode)
-                    return (false, string.Empty, 0, $"HTTP {(int)resp.StatusCode}: {(respText.Length > 200 ? respText[..200] : respText)}");
-
-                using var doc = JsonDocument.Parse(respText);
-                var root = doc.RootElement;
-                var content = string.Empty;
-                if (root.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
-                {
-                    var first = choices[0];
-                    if (first.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var c))
-                        content = c.GetString() ?? string.Empty;
-                }
-
-                long tokens = 0;
-                if (root.TryGetProperty("usage", out var usage))
-                {
-                    if (usage.TryGetProperty("total_tokens", out var tt) && tt.TryGetInt64(out var tVal))
-                        tokens = tVal;
-                    else
-                    {
-                        long pt = usage.TryGetProperty("prompt_tokens", out var p) && p.TryGetInt64(out var pv) ? pv : 0;
-                        long ctTok = usage.TryGetProperty("completion_tokens", out var cp) && cp.TryGetInt64(out var cv) ? cv : 0;
-                        tokens = pt + ctTok;
-                    }
-                }
-                if (tokens <= 0)
-                    tokens = Math.Max(1, (userPrompt.Length + content.Length) / 3);
-
-                return (true, content.Trim(), tokens, null);
-            }
-            catch (Exception ex) when (attempt < backoffsMs.Length && !ct.IsCancellationRequested)
-            {
-                lastErr = ex.Message;
-                await Task.Delay(backoffsMs[attempt], ct);
-            }
-            catch (Exception ex)
-            {
-                return (false, string.Empty, 0, ex.Message);
-            }
+        using var doc = JsonDocument.Parse(respText);
+        var root = doc.RootElement;
+        var content = string.Empty;
+        if (root.TryGetProperty("choices", out var choices) && choices.GetArrayLength() > 0)
+        {
+            var first = choices[0];
+            if (first.TryGetProperty("message", out var msg) && msg.TryGetProperty("content", out var c))
+                content = c.GetString() ?? string.Empty;
         }
 
-        return (false, string.Empty, 0, lastErr ?? "unknown_llm_error");
+        long tokens = 0;
+        if (root.TryGetProperty("usage", out var usage))
+        {
+            if (usage.TryGetProperty("total_tokens", out var tt) && tt.TryGetInt64(out var tVal))
+                tokens = tVal;
+            else
+            {
+                long pt = usage.TryGetProperty("prompt_tokens", out var p) && p.TryGetInt64(out var pv) ? pv : 0;
+                long ctTok = usage.TryGetProperty("completion_tokens", out var cp) && cp.TryGetInt64(out var cv) ? cv : 0;
+                tokens = pt + ctTok;
+            }
+        }
+        if (tokens <= 0)
+            tokens = Math.Max(1, (userPrompt.Length + content.Length) / 3);
+
+        return (true, content.Trim(), tokens, null);
     }
 
     public async Task<IReadOnlyList<WorkflowStepRecord>> PlanStepsAsync(WorkflowRunRecord run, CancellationToken ct)
@@ -451,7 +427,7 @@ public sealed class ScopedAiAnalysisWorkflowHandler : IWorkflowHandler
 
         var cleaned = excerpt.Replace("\r", " ").Replace("\n", " ").Trim();
         var summary = cleaned.Length > 180 ? cleaned[..180] + "..." : cleaned;
-        long usedTokens = Math.Max(1, cleaned.Length / 3);
+        long usedTokens = 0;
         bool llmUsed = false;
         string? llmError = null;
 
@@ -464,6 +440,9 @@ public sealed class ScopedAiAnalysisWorkflowHandler : IWorkflowHandler
                 ? dynMapPrompt
                 : "你是严谨的文档证据分析助手。请严格基于给定片段，围绕分析目标提炼 1~2 句精炼事实摘要（不超过 120 字），严禁编造片段中不存在的信息。";
             var userPrompt = $"分析目标：{goal}\n出处：{sourceKey} (第 {startLine}-{endLine} 行)\n片段内容：\n{excerpt}";
+            var reserve = Encoding.UTF8.GetByteCount(sysPrompt + userPrompt) + 220L + 64;
+            if (run.MaxTotalTokens - run.UsedTokens < reserve)
+                return new WorkflowStepResult(false, ErrorMessage: "max_total_tokens_reached");
             var res = await CallChatCompletionAsync(llmCfg, llmCfg.MapModel, sysPrompt, userPrompt, 220, ct);
             if (res.Ok && !string.IsNullOrWhiteSpace(res.Content))
             {
@@ -539,12 +518,16 @@ public sealed class ScopedAiAnalysisWorkflowHandler : IWorkflowHandler
                         ? dynReducePrompt
                         : "你是严谨的知识库分析专家。请将按顺序排列的分段证据汇总为一份结构清晰、连贯的中文总结（不超过 400 字），并保留关键行号引用。";
                     var userPrompt = $"分析目标：{payload.Goal}\n按顺序提取的证据列表：\n{string.Join("\n", bulletLines)}";
+                    var reserve = Encoding.UTF8.GetByteCount(sysPrompt + userPrompt) + 600L + 64;
+                    if (run.MaxTotalTokens - run.UsedTokens >= reserve)
+                    {
                     var res = await CallChatCompletionAsync(llmCfg, llmCfg.ReduceModel, sysPrompt, userPrompt, 600, ct);
                     if (res.Ok && !string.IsNullOrWhiteSpace(res.Content))
                     {
                         executiveSummary = res.Content;
                         reduceTokens = res.Tokens;
                         reduceLlmUsed = true;
+                    }
                     }
                 }
                 sp.SetOutput(timeline.Count);
@@ -599,16 +582,22 @@ public sealed class ScopedAiAnalysisWorkflowHandler : IWorkflowHandler
             orderedTimeline = timeline
         };
 
-        if (payload.SaveToAnnotations && !string.IsNullOrWhiteSpace(payload.KnowledgeBaseId) && payload.DocumentIds is { Count: 1 })
+        run.UsedTokens += reduceTokens;
+        if (run.UsedTokens <= run.MaxTotalTokens && payload.SaveToAnnotations && !string.IsNullOrWhiteSpace(payload.KnowledgeBaseId) && payload.DocumentIds is { Count: 1 })
         {
-            var ann = _sp.GetService<IAnnotationStorageAdapter>();
-            if (ann != null)
+            using var noteScope = _sp.CreateScope();
+            var kb = noteScope.ServiceProvider.GetRequiredService<IKnowledgeBaseService>();
+            var target = await kb.GetDocumentByIdAsync(payload.KnowledgeBaseId, payload.DocumentIds[0], ct)
+                ?? throw new InvalidOperationException("笔记目标文档已不存在");
+            var ann = noteScope.ServiceProvider.GetRequiredService<IAnnotationStorageAdapter>();
             {
                 await ann.CreateAsync(new CreateAnnotationRequest
                 {
                     KnowledgeBaseId = payload.KnowledgeBaseId,
                     AnchorDomain = "file_text",
                     Granularity = "chapter",
+                    ReviewerId = "workflow:" + run.RunId,
+                    DocContentHash = target.ContentHash,
                     TargetId = payload.DocumentIds[0],
                     Rating = 1,
                     Label = "summary",
