@@ -4,7 +4,7 @@ import { defineComponent as _defineComponent } from 'vue';
 import { ref, computed, h, inject, onMounted, onUnmounted, watch } from 'vue';
 import { useRouter, useRoute } from 'vue-router';
 import { NIcon } from 'naive-ui';
-import { BookOutline, MoonOutline, SunnyOutline, LogOutOutline, HomeOutline, SearchOutline, FolderOutline, SettingsOutline, SpeedometerOutline, CodeSlashOutline, CubeOutline, PulseOutline, HelpCircleOutline, LayersOutline, ConstructOutline, TerminalOutline, InformationCircleOutline, GitNetworkOutline, ChatbubblesOutline, DocumentTextOutline, KeyOutline, MenuOutline, LibraryOutline, ServerOutline, ListOutline, ReaderOutline, CreateOutline, CompassOutline, AnalyticsOutline, TrophyOutline, PlayCircleOutline, GitBranchOutline, TimeOutline, ScanOutline, ShieldCheckmarkOutline, PricetagsOutline, OptionsOutline, HardwareChipOutline, StatsChartOutline } from '@vicons/ionicons5';
+import { BookOutline, MoonOutline, SunnyOutline, LogOutOutline, HomeOutline, SearchOutline, FolderOutline, SettingsOutline, SpeedometerOutline, CodeSlashOutline, CubeOutline, PulseOutline, HelpCircleOutline, LayersOutline, ConstructOutline, TerminalOutline, InformationCircleOutline, GitNetworkOutline, ChatbubblesOutline, DocumentTextOutline, KeyOutline, MenuOutline, GridOutline, CreateOutline, PlayOutline, GitMergeOutline, RefreshOutline, CheckmarkCircleOutline, OptionsOutline, OpenOutline, SendOutline, CopyOutline } from '@vicons/ionicons5';
 import { useIndexStore } from '/app/stores/index.js';
 import { useAuthStore } from '/app/stores/auth.js';
 import { useBreakpoints } from '/core/responsive.js';
@@ -53,28 +53,28 @@ const component = /*@__PURE__*/ _defineComponent({
         const accessible = computed(() => pages.value.some(p => p.id === currentKey.value));
         const itemIcons = {
             Dashboard: HomeOutline,
-            KnowledgeBases: LibraryOutline,
-            Sources: ServerOutline,
-            BM25Index: ListOutline,
+            KnowledgeBases: FolderOutline,
+            Sources: LayersOutline,
+            BM25Index: GridOutline,
             Search: SearchOutline,
             FileSearch: CodeSlashOutline,
             Chat: ChatbubblesOutline,
             Bookshelves: BookOutline,
-            Reader: ReaderOutline,
+            Reader: DocumentTextOutline,
             Notes: CreateOutline,
-            Explore: CompassOutline,
-            ScopedAnalysis: AnalyticsOutline,
+            Explore: OpenOutline,
+            ScopedAnalysis: SendOutline,
             Graph: GitNetworkOutline,
-            Results: TrophyOutline,
-            Runs: PlayCircleOutline,
-            Definitions: GitBranchOutline,
-            Schedules: TimeOutline,
-            Policies: ScanOutline,
-            Rules: ShieldCheckmarkOutline,
-            NerCuration: PricetagsOutline,
+            Results: CheckmarkCircleOutline,
+            Runs: PlayOutline,
+            Definitions: GitMergeOutline,
+            Schedules: RefreshOutline,
+            Policies: CopyOutline,
+            Rules: ConstructOutline,
+            NerCuration: GridOutline,
             Presets: OptionsOutline,
             Models: CubeOutline,
-            System: HardwareChipOutline,
+            System: PulseOutline,
             Performance: SpeedometerOutline,
             Logs: TerminalOutline,
             ApiKeys: KeyOutline,
