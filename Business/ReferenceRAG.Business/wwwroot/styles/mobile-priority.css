@@ -1,0 +1,65 @@
+.rr-reference-table {
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: auto;
+}
+
+@media (max-width: 767px) {
+  .rr-reference-table > table {
+    min-width: 32rem;
+  }
+
+  .settings-page .n-form-item-blank > *,
+  .settings-page .n-space > *,
+  .models-page .n-space > *,
+  .performance-page .n-space > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .settings-page .n-radio-group {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .settings-page .n-radio-button,
+  .settings-page .n-button,
+  .settings-page .n-button__content,
+  .settings-page .n-tag,
+  .performance-page .n-statistic {
+    max-width: 100%;
+    height: auto;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    line-height: 1.5;
+  }
+
+  .settings-page .n-form-item-blank {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+}
+
+/* Account for side navigation and nested form padding on larger screens too. */
+.settings-page .n-radio-group:has(> .n-radio-button) {
+  display: flex;
+  flex-wrap: wrap;
+  max-width: 100%;
+  row-gap: 6px;
+}
+
+.settings-page .n-radio-group > .n-radio-button {
+  max-width: 100%;
+  height: auto;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.settings-page .n-radio-group.n-radio-group--button-group {
+  height: auto;
+}
+@media (max-width: 767px) {
+  .settings-page .n-radio-group.n-radio-group--button-group {
+    flex-wrap: nowrap;
+  }
+}

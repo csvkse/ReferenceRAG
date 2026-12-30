@@ -338,7 +338,7 @@ component.template = `
                 ReferenceRAG 桌面端采用<strong>多目标硬件加速分发架构</strong>。不同分包预置了对应的显卡计算库，下载适合您显卡型号的安装包解压即可直接开启硬件加速：
               </n-alert>
 
-              <n-table :bordered="true" :single-line="false" size="small">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="true" :single-line="false" size="small">
                 <thead>
                   <tr>
                     <th style="min-width: 180px">安装包名称</th>
@@ -392,7 +392,7 @@ component.template = `
                     <td><n-tag size="small">🛡️ 纯净兼容</n-tag> 无独显机器、云虚拟机或低功耗运行</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
             </n-space>
           </n-card>
 
@@ -441,7 +441,7 @@ component.template = `
               <n-grid-item>
                 <n-card size="small" embedded title="ONNX Runtime 引擎">
                   <n-space vertical :size="6">
-                    <n-tag type="primary" size="small">密集嵌入 (Embedding) & 交叉重排 (Rerank)</n-tag>
+                    <n-tag class="rr-description-tag" type="primary" size="small">密集嵌入 (Embedding) & 交叉重排 (Rerank)</n-tag>
                     <n-text depth="2">承载 BGE-M3、BGE-large-zh、BGE-Reranker-large 等密集模型。自动匹配 DirectML / CUDA 12 / CPU，支持动态 batch 与高速并发推理。</n-text>
                   </n-space>
                 </n-card>
@@ -596,7 +596,7 @@ component.template = `
               <n-divider />
 
               <n-text strong>可用 MCP 工具</n-text>
-              <n-table :bordered="false" :single-line="false">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                 <thead>
                   <tr>
                     <th>工具名称</th>
@@ -686,12 +686,12 @@ component.template = `
                     <td>-</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
 
               <n-divider />
 
               <n-text strong>响应语义与失败约定</n-text>
-              <n-table :bordered="false" :single-line="false">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                 <thead>
                   <tr><th>字段 / 约定</th><th>含义</th></tr>
                 </thead>
@@ -721,7 +721,7 @@ component.template = `
                     <td><code>invalid_argument</code>（含未知参数、缺必填、0/负数）、<code>too_large</code>、<code>path_denied</code>、<code>source_not_found</code>、<code>chunk_not_found</code>、<code>unknown_tool</code> 等，可按码分支</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
 
               <n-divider />
 
@@ -791,7 +791,7 @@ component.template = `
             <n-space vertical>
               <n-text>ReferenceRAG Skill 支持以下触发方式:</n-text>
 
-              <n-table :bordered="false" :single-line="false">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                 <thead>
                   <tr>
                     <th>触发类型</th>
@@ -812,7 +812,7 @@ component.template = `
                     <td>笔记里有没有、帮我搜一下笔记、在知识库中查找</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
             </n-space>
           </n-card>
 
@@ -842,7 +842,7 @@ component.template = `
             <n-collapse>
               <n-collapse-item title="查询模式选择" name="query-mode">
                 <n-space vertical :size="12">
-                  <n-table :bordered="false" :single-line="false">
+                  <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                     <thead>
                       <tr>
                         <th>模式</th>
@@ -875,7 +875,7 @@ component.template = `
                         <td>探索性查询、答案位置不确定</td>
                       </tr>
                     </tbody>
-                  </n-table>
+                  </n-table></div>
                   <n-alert type="info" :show-icon="false">
                     <n-text strong>平衡</n-text> 模式会先用混合召回扩大候选池（TopK × 3），再由 Rerank 模型精排，关键词命中和语义相似度都考虑，综合效果最佳。<br />
                     <n-text strong>深度</n-text> 模式返回更多结果并扩大上下文窗口，适合"尽量多给"的探索场景，但不经过重排。
@@ -905,7 +905,7 @@ component.template = `
           <n-card title="模型选择建议">
             <n-collapse>
               <n-collapse-item title="中文场景" name="chinese">
-                <n-table :bordered="false" :single-line="false">
+                <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                   <thead>
                     <tr>
                       <th>模型</th>
@@ -930,11 +930,11 @@ component.template = `
                       <td>多语言、混合检索</td>
                     </tr>
                   </tbody>
-                </n-table>
+                </n-table></div>
               </n-collapse-item>
 
               <n-collapse-item title="英文场景" name="english">
-                <n-table :bordered="false" :single-line="false">
+                <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                   <thead>
                     <tr>
                       <th>模型</th>
@@ -954,7 +954,7 @@ component.template = `
                       <td>高质量搜索</td>
                     </tr>
                   </tbody>
-                </n-table>
+                </n-table></div>
               </n-collapse-item>
             </n-collapse>
           </n-card>
@@ -985,7 +985,7 @@ component.template = `
               <n-divider />
 
               <n-text strong>日志位置</n-text>
-              <n-table :bordered="false" :single-line="false">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                 <thead>
                   <tr><th>场景</th><th>路径</th></tr>
                 </thead>
@@ -999,7 +999,7 @@ component.template = `
                     <td>appsettings.json 中 <n-text code>Work:Directory</n-text> 指定的目录下 <n-text code>Logs/</n-text></td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
               <n-text depth="3">按天滚动，自动保留最近 7 天。桌面端与 Web 端共用同一套日志配置。</n-text>
 
               <n-divider />
@@ -1021,7 +1021,7 @@ component.template = `
               <n-divider />
 
               <n-text strong>常见报错与日志线索</n-text>
-              <n-table :bordered="false" :single-line="false">
+              <div class="rr-reference-table" tabindex="0"><n-table :bordered="false" :single-line="false">
                 <thead>
                   <tr><th>现象</th><th>日志线索</th><th>处理</th></tr>
                 </thead>
@@ -1052,7 +1052,7 @@ component.template = `
                     <td>确认索引已建立、模型可用</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
 
               <n-divider />
 

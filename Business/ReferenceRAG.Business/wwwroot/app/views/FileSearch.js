@@ -396,7 +396,7 @@ component.template = `
           <n-divider style="margin: 8px 0 12px" />
           <n-space vertical :size="10">
             <n-space align="center" style="flex-wrap: wrap;">
-              <n-input v-model:value="findFilesGlob" placeholder="文件名或通配符，例如 *.md 或 *ocr*" style="width: 320px" @keydown.enter.prevent="handleFindFiles" />
+              <n-input v-model:value="findFilesGlob" placeholder="文件名或通配符，例如 *.md 或 *ocr*" style="width: min(320px, 100%)" @keydown.enter.prevent="handleFindFiles" />
               <n-button size="small" type="info" secondary :loading="findFilesLoading" @click="handleFindFiles">查找匹配路径</n-button>
               <n-text v-if="findFilesList.length" depth="3" style="font-size: 12px">找到 {{ findFilesList.length }} 个文件</n-text>
             </n-space>

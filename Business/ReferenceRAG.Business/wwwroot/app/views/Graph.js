@@ -866,12 +866,12 @@ component.template = `
             <n-select
               v-model:value="selectedKbId"
               :options="kbOptions"
-              style="width: min(320px, 72vw);"
+              style="width: min(320px, 72vw, 100%);"
               size="small"
               placeholder="选择查看或重建图谱的知识库"
             />
           </n-space>
-          <n-tag type="info" size="small" round secondary>
+          <n-tag class="rr-description-tag" type="info" size="small" round secondary>
             物理知识库专属图谱存储 (graph_nodes / graph_edges)
           </n-tag>
         </n-space>
@@ -959,7 +959,7 @@ component.template = `
                 将清空当前图谱并全量重新抽取所有文档的标题、链接与 NER 实体。确认吗？
               </n-popconfirm>
             </template>
-            <n-tag v-else type="default" size="small" :bordered="false">
+            <n-tag v-else class="rr-description-tag" type="default" size="small" :bordered="false">
               全部知识库为聚合只读视图，切换至具体知识库后可执行构图与编辑
             </n-tag>
           </n-space>

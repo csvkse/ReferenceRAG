@@ -1,0 +1,78 @@
+/* Keep sizing local to RR content. Wide tables own their scroll area. */
+.app-content {
+  container: rr-page / inline-size;
+}
+
+.app-content .rr-description-tag.n-tag {
+  max-width: 100%;
+  height: auto;
+  min-height: var(--n-height);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+@container rr-page (max-width: 740px) {
+  .app-content .n-space > *,
+  .app-content :is(.n-input, .n-select, .n-input-number, .n-form-item-blank, .n-slider) {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .app-content .n-card > .n-card-header {
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  .app-content .n-card-header > .n-card-header__main {
+    flex-basis: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .app-content .n-card-header__extra {
+    max-width: 100%;
+    flex-wrap: wrap;
+    margin-left: 0;
+  }
+
+  .app-content .n-form-item.n-form-item--left-labelled {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "label" "blank" "feedback";
+    grid-template-rows: auto auto auto;
+  }
+
+  .app-content .n-form-item--left-labelled > .n-form-item-label {
+    max-width: 100%;
+    justify-content: flex-start;
+    text-align: left;
+    height: auto;
+    padding-bottom: 6px;
+  }
+
+}
+
+@container rr-page (max-width: 1040px) {
+  /* Naive UI's moving capsule assumes a single row. */
+  .app-content .n-tabs-nav .n-tabs-rail {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 124px), 1fr));
+    gap: 4px;
+  }
+
+  .app-content .n-tabs-rail .n-tabs-capsule {
+    display: none;
+  }
+
+  .app-content .n-tabs-rail .n-tabs-tab {
+    min-width: 0;
+    min-height: 44px;
+    white-space: normal;
+    overflow-wrap: anywhere;
+    text-align: center;
+  }
+
+  .app-content .n-tabs-rail .n-tabs-tab--active {
+    background: var(--n-tab-color-segment, var(--n-color));
+    box-shadow: inset 0 0 0 2px currentColor;
+    border-radius: 5px;
+  }
+}

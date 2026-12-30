@@ -1,3 +1,4 @@
+import { useBreakpoints } from '/core/responsive.js';
 import { defineComponent as _defineComponent } from 'vue';
 import { ref, computed, onMounted, onActivated, watch } from 'vue';
 import {
@@ -256,7 +257,9 @@ const component = /*@__PURE__*/ _defineComponent({
             await Promise.all([loadSummary(), loadKnowledgeBases()]);
         });
 
+        const { isMobile } = useBreakpoints();
         const __returned__ = {
+            isMobile,
             message, loading, indexing, clearing, searching, showClearDialog, summary,
             indexProgress, searchResults, searchDuration, searchForm, knowledgeBases,
             selectedKbId, kbSpecMap, kbOptions, loadKnowledgeBases, loadSummary, handleIndexAll, scopeLabel,
@@ -305,14 +308,14 @@ component.template = `
           <n-select
             v-model:value="selectedKbId"
             :options="kbOptions"
-            style="width: 320px;"
+            style="width: min(320px, 100%);"
             size="small"
             placeholder="选择测试或诊断的知识库"
           />
         </n-space>
         <n-space align="center" :size="8">
           <n-tag size="small" round :bordered="false" type="success">{{ scopeLabel }}</n-tag>
-          <n-tag type="info" size="small" round secondary style="max-width: 100%; overflow: hidden; text-overflow: ellipsis">
+          <n-tag type="info" size="small" round secondary class="rr-description-tag">
             SQLite FTS5 + SAG-Wiki 多列加权 (标题 5.0x / 章节 2.5x / 正文 1.0x)
           </n-tag>
         </n-space>
@@ -326,7 +329,7 @@ component.template = `
         <n-tab-pane name="summary" tab="索引概览">
           <n-space vertical :size="16">
             <n-spin :show="loading">
-              <n-descriptions label-placement="left" :column="2" bordered>
+              <n-descriptions label-placement="left" :column="isMobile ? 1 : 2" bordered>
                 <n-descriptions-item label="已索引文档">
                   <n-text strong>{{ summary.totalIndexedDocuments }}</n-text>
                 </n-descriptions-item>
@@ -357,7 +360,7 @@ component.template = `
               </n-descriptions>
 
               <!-- 逐库明细：聚合值可被拆解核对（全量作用域才有意义） -->
-              <n-table v-if="summary.scope === 'all' && summary.knowledgeBases?.length" :bordered="false" :single-line="false" style="margin-top: 12px">
+              <div class="rr-reference-table" tabindex="0" v-if="summary.scope === 'all' && summary.knowledgeBases?.length"><n-table :bordered="false" :single-line="false" style="margin-top: 12px">
                 <thead>
                   <tr>
                     <th>知识库</th>
@@ -374,7 +377,7 @@ component.template = `
                     <td>{{ k.averageDocLength?.toFixed(2) }}</td>
                   </tr>
                 </tbody>
-              </n-table>
+              </n-table></div>
             </n-spin>
           </n-space>
         </n-tab-pane>
@@ -438,7 +441,7 @@ component.template = `
                 <n-input
                   v-model:value="searchForm.query"
                   placeholder="输入中文或英文查询关键词..."
-                  style="width: 400px"
+                  style="width: min(400px, 100%)"
                   @keydown.enter="handleSearch"
                 />
               </n-form-item>

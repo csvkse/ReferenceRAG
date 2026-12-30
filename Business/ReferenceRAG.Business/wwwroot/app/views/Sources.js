@@ -801,8 +801,8 @@ component.template = `
           <n-form-item label="名称">
             <n-input v-model:value="newSource.name" placeholder="输入源名称（可选，默认使用文件夹名）" />
           </n-form-item>
-          <n-form-item label="文件规则">
-            <n-input v-model:value="newSource.filePatterns" placeholder="文件匹配后缀（可选，留空默认 *.md, *.txt；多项以逗号分隔，如 *.md, *.txt, *.c, *.py）" />
+          <n-form-item label="文件规则" feedback="默认 *.md, *.txt。多个规则用逗号分隔，例如 *.c, *.py。">
+            <n-input v-model:value="newSource.filePatterns" placeholder="文件匹配后缀（可选）" />
           </n-form-item>
           <n-space>
             <n-button type="primary" :loading="creating" @click="handleCreateSource">
@@ -853,6 +853,7 @@ component.template = `
       />
       <n-data-table
         v-else
+        :scroll-x="880"
         :columns="columns"
         :data="sources"
         :loading="loading"
