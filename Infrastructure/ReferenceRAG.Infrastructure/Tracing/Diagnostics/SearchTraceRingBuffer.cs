@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
 using System.Threading;
 
 namespace ReferenceRAG.Core.Tracing.Diagnostics;
@@ -33,6 +35,14 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
     private long _writeSeq = -1;
     private long _totalRecorded;
     private long _totalEvicted;
+    private readonly string? _persistPath;
+    private readonly object _persistLock = new();
+    private const long MaxPersistFileBytes = 10 * 1024 * 1024;
+    private static readonly JsonSerializerOptions PersistJsonOptions = new()
+    {
+        PropertyNamingPolicy = null,
+        WriteIndented = false
+    };
 
     public SearchTraceRingBufferOptions Options { get; }
     public int Capacity => _slots.Length;
@@ -45,10 +55,12 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
         var cap = NormalizePowerOfTwo(Math.Clamp(Options.Capacity, 64, 4096));
         _slots = new SearchTraceRecord?[cap];
         _mask = cap - 1;
+        _persistPath = ResolvePersistPath();
+        TryLoadPersistedTraces();
     }
 
     /// <summary>
-    /// 热路径无锁写入：O(1)，无 lock，无字典扩容竞争。
+    /// 热路径无锁写入：O(1)，无 lock，无字典扩容竞争；慢查询/降级/异常记录异步滚动落盘。
     /// </summary>
     public void Record(SearchTraceRecord record)
     {
@@ -62,6 +74,15 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
         if (prev != null)
         {
             Interlocked.Increment(ref _totalEvicted);
+        }
+
+        if (_persistPath != null && (record.TotalMs >= Options.SlowQueryThresholdMs || record.Degraded || record.ErrorType != null))
+        {
+            ThreadPool.QueueUserWorkItem(static state =>
+            {
+                var (self, rec) = ((SearchTraceRingBuffer, SearchTraceRecord))state!;
+                self.TryPersistTrace(rec);
+            }, (this, record));
         }
     }
 
@@ -140,6 +161,9 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
 
         var outcomes = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         var reasonCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var kbLatencies = new Dictionary<string, List<long>>(StringComparer.OrdinalIgnoreCase);
+        var kbDegradedCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        int embedErr = 0, recallErr = 0, fusionErr = 0, rerankErr = 0, assemblyErr = 0;
 
         int totalDegraded = 0;
         int rerankDegradedCount = 0;
@@ -167,8 +191,19 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
             if (r.Degraded)
             {
                 totalDegraded++;
-                var reason = string.IsNullOrWhiteSpace(r.DegradationReason) ? "unknown" : r.DegradationReason;
-                reasonCounts[reason] = reasonCounts.TryGetValue(reason, out var rc) ? rc + 1 : 1;
+                if (r.DegradationCauses is { Count: > 0 })
+                {
+                    foreach (var cause in r.DegradationCauses)
+                    {
+                        var label = $"[{cause.Phase}] {cause.Code}: {cause.Message}";
+                        reasonCounts[label] = reasonCounts.TryGetValue(label, out var rc) ? rc + 1 : 1;
+                    }
+                }
+                else
+                {
+                    var reason = string.IsNullOrWhiteSpace(r.DegradationReason) ? "unknown" : r.DegradationReason;
+                    reasonCounts[reason] = reasonCounts.TryGetValue(reason, out var rc) ? rc + 1 : 1;
+                }
             }
             if (r.RerankDegraded) rerankDegradedCount++;
             if (r.IndexDegraded) indexDegradedCount++;
@@ -194,15 +229,37 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
                 long embedMs = 0, recallMs = 0, fusionMs = 0, rerankMs = 0, assemblyMs = 0;
                 bool hasRerankExec = false;
                 long rerankFallbackMs = 0;
+                bool sawEmbedErr = false, sawRecallErr = false, sawFusionErr = false, sawRerankErr = false, sawAssemblyErr = false;
 
                 foreach (var s in spans)
                 {
-                    if (s.Name.StartsWith("embed.infer", StringComparison.Ordinal)) embedMs += s.DurationMs;
-                    else if (string.Equals(s.Name, "kb.recall", StringComparison.Ordinal)) recallMs = Math.Max(recallMs, s.DurationMs);
-                    else if (s.Name.StartsWith("fusion.", StringComparison.Ordinal)) fusionMs += s.DurationMs;
-                    else if (string.Equals(s.Name, "rerank.execute", StringComparison.Ordinal)) { hasRerankExec = true; rerankMs += s.DurationMs; }
-                    else if (s.Name.StartsWith("rerank.", StringComparison.Ordinal)) rerankFallbackMs += s.DurationMs;
-                    else if (string.Equals(s.Name, "kb.assembly", StringComparison.Ordinal)) assemblyMs += s.DurationMs;
+                    var isSpanErr = s.Attributes != null && (
+                        (s.Attributes.TryGetValue("status", out var st) && (string.Equals(st, "error", StringComparison.OrdinalIgnoreCase) || string.Equals(st, "degraded", StringComparison.OrdinalIgnoreCase)))
+                        || (s.Attributes.TryGetValue("reason", out var rs) && (rs.Contains("failed", StringComparison.OrdinalIgnoreCase) || rs.Contains("error", StringComparison.OrdinalIgnoreCase) || rs.Contains("circuit_open", StringComparison.OrdinalIgnoreCase))));
+
+                    if (s.Name.StartsWith("embed.infer", StringComparison.Ordinal)) { embedMs += s.DurationMs; if (isSpanErr) sawEmbedErr = true; }
+                    else if (string.Equals(s.Name, "kb.recall", StringComparison.Ordinal))
+                    {
+                        recallMs = Math.Max(recallMs, s.DurationMs);
+                        if (isSpanErr) sawRecallErr = true;
+                        if (s.Attributes != null && s.Attributes.TryGetValue("kbId", out var spanKbId) && !string.IsNullOrWhiteSpace(spanKbId))
+                        {
+                            if (!kbLatencies.TryGetValue(spanKbId, out var klist))
+                            {
+                                klist = new List<long>();
+                                kbLatencies[spanKbId] = klist;
+                            }
+                            klist.Add(s.DurationMs);
+                            if (isSpanErr || (s.Attributes.TryGetValue("reason", out var kbr) && !string.IsNullOrWhiteSpace(kbr)))
+                            {
+                                kbDegradedCounts[spanKbId] = kbDegradedCounts.TryGetValue(spanKbId, out var kdc) ? kdc + 1 : 1;
+                            }
+                        }
+                    }
+                    else if (s.Name.StartsWith("fusion.", StringComparison.Ordinal)) { fusionMs += s.DurationMs; if (isSpanErr) sawFusionErr = true; }
+                    else if (string.Equals(s.Name, "rerank.execute", StringComparison.Ordinal)) { hasRerankExec = true; rerankMs += s.DurationMs; if (isSpanErr) sawRerankErr = true; }
+                    else if (s.Name.StartsWith("rerank.", StringComparison.Ordinal)) { rerankFallbackMs += s.DurationMs; if (isSpanErr) sawRerankErr = true; }
+                    else if (string.Equals(s.Name, "kb.assembly", StringComparison.Ordinal)) { assemblyMs += s.DurationMs; if (isSpanErr) sawAssemblyErr = true; }
                 }
 
                 if (embedMs > 0) embedLatencies.Add(embedMs);
@@ -211,6 +268,11 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
                 var effRerankMs = hasRerankExec ? rerankMs : rerankFallbackMs;
                 if (effRerankMs > 0) rerankLatencies.Add(effRerankMs);
                 if (assemblyMs > 0) assemblyLatencies.Add(assemblyMs);
+                if (sawEmbedErr) embedErr++;
+                if (sawRecallErr) recallErr++;
+                if (sawFusionErr) fusionErr++;
+                if (sawRerankErr) rerankErr++;
+                if (sawAssemblyErr) assemblyErr++;
             }
         }
 
@@ -235,6 +297,27 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
             Rerank = Percentile(rerankLatencies, 0.95),
             Assembly = Percentile(assemblyLatencies, 0.95)
         };
+
+        var phaseStats = new Dictionary<string, PhaseDetailStatsDto>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["embed"] = new PhaseDetailStatsDto(embedLatencies.Count, embedErr, Percentile(embedLatencies, 0.50), phaseP95.Embed),
+            ["kb.recall"] = new PhaseDetailStatsDto(recallLatencies.Count, recallErr, Percentile(recallLatencies, 0.50), phaseP95.KbRecall),
+            ["fusion"] = new PhaseDetailStatsDto(fusionLatencies.Count, fusionErr, Percentile(fusionLatencies, 0.50), phaseP95.Fusion),
+            ["rerank"] = new PhaseDetailStatsDto(rerankLatencies.Count, rerankErr, Percentile(rerankLatencies, 0.50), phaseP95.Rerank),
+            ["assembly"] = new PhaseDetailStatsDto(assemblyLatencies.Count, assemblyErr, Percentile(assemblyLatencies, 0.50), phaseP95.Assembly)
+        };
+
+        var kbStats = kbLatencies
+            .Select(kv => new KbTraceStatsDto(
+                kv.Key,
+                kv.Value.Count,
+                kbDegradedCounts.TryGetValue(kv.Key, out var dc) ? dc : 0,
+                Percentile(kv.Value, 0.50),
+                Percentile(kv.Value, 0.95)))
+            .OrderByDescending(k => k.P95Ms)
+            .ThenByDescending(k => k.QueryCount)
+            .Take(20)
+            .ToArray();
 
         var byReason = reasonCounts
             .OrderByDescending(kv => kv.Value)
@@ -270,6 +353,8 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
             SlowThresholdMs = effectiveThreshold,
             LatencyMs = latencyDto,
             PhaseP95Ms = phaseP95,
+            PhaseStats = phaseStats,
+            KbStats = kbStats,
             Outcomes = outcomes,
             Degradation = new DegradationSummaryDto
             {
@@ -313,5 +398,71 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
         values.Sort();
         var idx = (int)Math.Ceiling(p * values.Count) - 1;
         return values[Math.Clamp(idx, 0, values.Count - 1)];
+    }
+
+    private static string? ResolvePersistPath()
+    {
+        try
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "data", "logs");
+            Directory.CreateDirectory(dir);
+            return Path.Combine(dir, "slow-traces.jsonl");
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private void TryLoadPersistedTraces()
+    {
+        if (string.IsNullOrEmpty(_persistPath) || !File.Exists(_persistPath)) return;
+        try
+        {
+            var lines = File.ReadLines(_persistPath).TakeLast(Math.Min(256, _slots.Length)).ToList();
+            foreach (var line in lines)
+            {
+                if (string.IsNullOrWhiteSpace(line)) continue;
+                try
+                {
+                    var rec = JsonSerializer.Deserialize<SearchTraceRecord>(line, PersistJsonOptions);
+                    if (rec == null) continue;
+                    var seq = Interlocked.Increment(ref _writeSeq);
+                    var idx = (int)(seq & _mask);
+                    Interlocked.Exchange(ref _slots[idx], rec);
+                }
+                catch
+                {
+                    // 忽略损坏单行
+                }
+            }
+        }
+        catch
+        {
+            // 启动回放失败不阻塞服务
+        }
+    }
+
+    private void TryPersistTrace(SearchTraceRecord record)
+    {
+        if (string.IsNullOrEmpty(_persistPath)) return;
+        try
+        {
+            var json = JsonSerializer.Serialize(record, PersistJsonOptions);
+            lock (_persistLock)
+            {
+                var fi = new FileInfo(_persistPath);
+                if (fi.Exists && fi.Length > MaxPersistFileBytes)
+                {
+                    var backup = _persistPath + ".prev";
+                    File.Move(_persistPath, backup, overwrite: true);
+                }
+                File.AppendAllText(_persistPath, json + Environment.NewLine);
+            }
+        }
+        catch
+        {
+            // 异步落盘失败静默忽略，不影响检索主链路
+        }
     }
 }

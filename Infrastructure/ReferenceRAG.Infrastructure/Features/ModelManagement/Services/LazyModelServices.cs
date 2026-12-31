@@ -566,9 +566,12 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
                 var cfg = _configManager?.Load();
                 var currentRerank = cfg?.Rerank;
                 var mode = currentRerank?.Mode;
+                var isOpenAi = string.Equals(mode, "openai", StringComparison.OrdinalIgnoreCase)
+                    || string.Equals(currentRerank?.ActiveBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase);
+                var effectiveMode = isOpenAi ? "openai" : mode;
 
                 if (_legacyFactory != null &&
-                    !string.Equals(mode, "openai", StringComparison.OrdinalIgnoreCase) &&
+                    !isOpenAi &&
                     !_modelPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
                 {
                     var legacyService = _legacyFactory();
@@ -595,7 +598,7 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
                     CudaDeviceId = _deviceId
                 };
 
-                var strategy = ModelBackendStrategyFactory.ResolveStrategy(_modelPath, mode);
+                var strategy = ModelBackendStrategyFactory.ResolveStrategy(_modelPath, effectiveMode);
                 return await strategy.CreateRerankAdapterAsync(_modelPath, _modelName, config, _memoryManager, cancellationToken);
             }, cancellationToken);
         }

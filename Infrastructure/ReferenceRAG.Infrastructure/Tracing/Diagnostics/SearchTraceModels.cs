@@ -27,11 +27,29 @@ public sealed record SearchTraceRecord
     public bool RerankExecuted { get; init; }
     public bool RerankDegraded { get; init; }
     public string? DegradationReason { get; init; }
+    public IReadOnlyList<DegradationCauseDto> DegradationCauses { get; init; } = Array.Empty<DegradationCauseDto>();
     public string? ErrorType { get; init; }
     public RecallFilterStats? AggregatedFilterStats { get; init; }
     public required TimingChain TimingChain { get; init; }
     public IReadOnlyList<HitScoreTraceSummary> HitTraces { get; init; } = Array.Empty<HitScoreTraceSummary>();
+    public IReadOnlyList<CandidateTraceSummary> CandidateTraces { get; init; } = Array.Empty<CandidateTraceSummary>();
 }
+
+/// <summary>结构化单条降级原因，避免多因降级时被首因覆盖。</summary>
+public sealed record DegradationCauseDto(
+    string Phase,
+    string Code,
+    string Message,
+    string? KnowledgeBaseId = null,
+    string? SpecId = null);
+
+/// <summary>脱敏的中间候选流转与淘汰轨迹（仅含标识、各阶段名次与淘汰原因）。</summary>
+public sealed record CandidateTraceSummary(
+    string KnowledgeBaseId,
+    string ChunkId,
+    int? PostFusionRank,
+    int? PostRerankRank,
+    string? DroppedBy);
 
 /// <summary>
 /// 单条命中的精简评分轨迹（仅保留标识、分数与 ScoreTrace，严禁携带文档正文 Excerpt）。
@@ -56,6 +74,8 @@ public sealed record SearchTraceSummaryDto
     public long SlowThresholdMs { get; init; }
     public LatencySummaryDto LatencyMs { get; init; } = new();
     public PhaseP95SummaryDto PhaseP95Ms { get; init; } = new();
+    public IReadOnlyDictionary<string, PhaseDetailStatsDto> PhaseStats { get; init; } = new Dictionary<string, PhaseDetailStatsDto>();
+    public IReadOnlyList<KbTraceStatsDto> KbStats { get; init; } = Array.Empty<KbTraceStatsDto>();
     public IReadOnlyDictionary<string, int> Outcomes { get; init; } = new Dictionary<string, int>();
     public DegradationSummaryDto Degradation { get; init; } = new();
     public FilterPruningSummaryDto FilterPruning { get; init; } = new();
@@ -79,6 +99,15 @@ public sealed record PhaseP95SummaryDto
     public long Rerank { get; init; }
     public long Assembly { get; init; }
 }
+
+public sealed record PhaseDetailStatsDto(int Count, int ErrorCount, long P50, long P95);
+
+public sealed record KbTraceStatsDto(
+    string KnowledgeBaseId,
+    int QueryCount,
+    int DegradedCount,
+    long P50Ms,
+    long P95Ms);
 
 public sealed record DegradationSummaryDto
 {

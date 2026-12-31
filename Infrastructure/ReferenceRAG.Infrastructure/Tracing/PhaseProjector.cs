@@ -54,14 +54,21 @@ public static class PhaseProjector
         };
     }
 
-    /// <summary>把耗时链中的阶段汇总为前端可直接渲染的标签序列（按耗时降序）。</summary>
+    /// <summary>把耗时链中的阶段汇总为前端可直接渲染的标签序列（按耗时降序，避免嵌套父子阶段重复计数）。</summary>
     public static IReadOnlyList<(string Label, long Ms)> ProjectLabels(TimingChain chain)
     {
         var list = new List<(string, long)>();
-        var phases = chain.Spans
+        var candidates = chain.Spans
             .Where(s => s.Category is SpanCategory.Phase or SpanCategory.ModelLoad or SpanCategory.LockWait)
+            .ToList();
+        var parentIds = candidates
+            .Where(s => !string.IsNullOrEmpty(s.ParentId))
+            .Select(s => s.ParentId!)
+            .ToHashSet(StringComparer.Ordinal);
+
+        var phases = candidates
             .GroupBy(s => s.DisplayName)
-            .Select(g => (g.Key, g.Sum(x => x.DurationMs)))
+            .Select(g => (g.Key, g.Sum(x => parentIds.Contains(x.Id) ? x.SelfMs : x.DurationMs)))
             .Where(x => x.Item2 > 0)
             .OrderByDescending(x => x.Item2)
             .Take(8);

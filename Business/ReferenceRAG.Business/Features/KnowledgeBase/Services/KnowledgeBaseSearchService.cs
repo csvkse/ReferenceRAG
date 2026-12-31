@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
@@ -29,6 +30,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
     private readonly IRerankService? _rerankService;
     private readonly ISearchTraceRingBuffer? _traceRingBuffer;
     private readonly ResilienceCircuitBreaker _circuitBreaker;
+    private static readonly ConcurrentDictionary<string, (DateTimeOffset OpenUntilUtc, string Reason)> _specCircuitBreakers = new(StringComparer.OrdinalIgnoreCase);
 
     public KnowledgeBaseSearchService(
         ICatalogStore catalog,
@@ -120,6 +122,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         public RecallFilterStats? AggregatedFilterStats { get; set; }
         public bool RerankExecuted { get; set; }
         public bool RerankDegraded { get; set; }
+        public List<DegradationCauseDto> DegradationCauses { get; } = new();
+        public List<CandidateTraceSummary> CandidateTraces { get; } = new();
     }
 
     private void TryRecordToRingBuffer(
@@ -181,10 +185,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 RerankExecuted = capture.RerankExecuted,
                 RerankDegraded = capture.RerankDegraded,
                 DegradationReason = response?.DegradationReason,
+                DegradationCauses = capture.DegradationCauses.ToArray(),
                 ErrorType = error?.GetType().Name,
                 AggregatedFilterStats = capture.AggregatedFilterStats,
                 TimingChain = sanitizedChain,
-                HitTraces = hitTraces
+                HitTraces = hitTraces,
+                CandidateTraces = capture.CandidateTraces.ToArray()
             };
 
             _traceRingBuffer.Record(record);
@@ -436,15 +442,24 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             var globalModelName = _configManager?.Load()?.Embedding?.ModelName;
             var globalDim = _embeddingService?.Dimension ?? 0;
 
-            foreach (var specId in distinctSpecs)
+            var specTasks = distinctSpecs.Select(async specId =>
             {
                 using var resolve = TimingScope.Begin("embed.resolve", SpanCategory.Phase, "向量规格与服务判断");
                 resolve.AddAttribute("spec", specId);
                 if (!embeddingEnabled)
                 {
                     resolve.AddAttribute("reason", "embedding_disabled");
-                    specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
-                    continue;
+                    return (SpecId: specId, Vector: (float[]?)null, Error: (string?)"Embedding 服务未启用，已降级为词法检索", Warning: (string?)null, Simulated: false);
+                }
+
+                if (_specCircuitBreakers.TryGetValue(specId, out var cb))
+                {
+                    if (DateTimeOffset.UtcNow < cb.OpenUntilUtc)
+                    {
+                        resolve.AddAttribute("reason", "spec_circuit_open");
+                        return (SpecId: specId, Vector: (float[]?)null, Error: (string?)$"向量模型断路器冷却中 ({specId}): {cb.Reason}", Warning: (string?)null, Simulated: false);
+                    }
+                    _specCircuitBreakers.TryRemove(specId, out _);
                 }
 
                 try
@@ -474,9 +489,9 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         var batch = await adapter.EncodeBatchAsync(new[] { request.Query }, spec.QueryPrefix, ct);
                         if (batch is { Length: > 0 } && batch[0] is { Length: > 0 })
                         {
-                            specQueryVectors[specId] = batch[0];
+                            _specCircuitBreakers.TryRemove(specId, out _);
                             embedSpan.SetOutput(batch[0].Length);
-                            continue;
+                            return (SpecId: specId, Vector: (float[]?)batch[0], Error: (string?)null, Warning: (string?)null, Simulated: false);
                         }
                     }
 
@@ -484,33 +499,33 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     if (_embeddingService == null)
                     {
                         resolve.AddAttribute("reason", "embedding_disabled");
-                        specQueryErrors[specId] = "Embedding 服务未启用，已降级为词法检索";
+                        return (SpecId: specId, Vector: (float[]?)null, Error: (string?)"Embedding 服务未启用，已降级为词法检索", Warning: (string?)null, Simulated: false);
                     }
                     else if (_circuitBreaker.IsOpen)
                     {
                         resolve.AddAttribute("reason", "circuit_open");
-                        specQueryErrors[specId] = "向量模型断路器开启，已降级为词法检索";
+                        return (SpecId: specId, Vector: (float[]?)null, Error: (string?)"向量模型断路器开启，已降级为词法检索", Warning: (string?)null, Simulated: false);
                     }
                     else if (spec != null && globalDim > 0 && spec.Dimension > 0 && spec.Dimension != globalDim)
                     {
                         resolve.AddAttribute("reason", "dimension_mismatch");
-                        specQueryErrors[specId] = $"查询向量维度({globalDim})与知识库规格 {specId} ({spec.Dimension}) 不匹配";
+                        return (SpecId: specId, Vector: (float[]?)null, Error: (string?)$"查询向量维度({globalDim})与知识库规格 {specId} ({spec.Dimension}) 不匹配", Warning: (string?)null, Simulated: false);
                     }
                     else
                     {
                         using var embedSpan = TimingScope.Begin("embed.infer", SpanCategory.ModelLoad, "查询向量推理");
                         var vec = await _embeddingService.EncodeAsync(request.Query, EmbeddingMode.Query, ct);
                         embedSpan.SetOutput(vec.Length);
-                        if (_embeddingService.IsSimulationMode)
+                        bool simulated = _embeddingService.IsSimulationMode;
+                        string? warn = null;
+                        if (simulated)
                         {
                             embedSpan.AddAttribute("reason", "embedding_simulated");
-                            warnings.Add($"{specId}: embedding_simulated");
-                            isDegraded = true;
-                            degradationReason ??= "当前查询向量由模拟服务生成，不能作为有效语义召回依据";
+                            warn = $"{specId}: embedding_simulated";
                         }
                         _circuitBreaker.RecordSuccess();
-                        specQueryVectors[specId] = vec;
-                        queryVector ??= vec;
+                        _specCircuitBreakers.TryRemove(specId, out _);
+                        return (SpecId: specId, Vector: (float[]?)vec, Error: (string?)null, Warning: warn, Simulated: simulated);
                     }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
@@ -518,8 +533,37 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     resolve.Fail(ex);
                     resolve.AddAttribute("reason", "embedding_failed");
                     _circuitBreaker.RecordFailure();
-                    _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败 (spec={SpecId}): {Msg}", specId, ex.Message);
-                    specQueryErrors[specId] = $"向量模型异常 ({specId}): {ex.Message}";
+                    var isAuthError = ex.Message.Contains("401", StringComparison.OrdinalIgnoreCase)
+                        || ex.Message.Contains("403", StringComparison.OrdinalIgnoreCase)
+                        || ex.Message.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase);
+                    var cooldown = isAuthError ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(30);
+                    _specCircuitBreakers[specId] = (DateTimeOffset.UtcNow.Add(cooldown), ex.Message);
+                    _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 查询向量编码失败 (spec={SpecId}, cooldown={CooldownSec}s): {Msg}", specId, (int)cooldown.TotalSeconds, ex.Message);
+                    return (SpecId: specId, Vector: (float[]?)null, Error: (string?)$"向量模型异常 ({specId}): {ex.Message}", Warning: (string?)null, Simulated: false);
+                }
+            }).ToList();
+
+            var specResults = await Task.WhenAll(specTasks);
+            foreach (var r in specResults)
+            {
+                if (r.Vector is { Length: > 0 })
+                {
+                    specQueryVectors[r.SpecId] = r.Vector;
+                    queryVector ??= r.Vector;
+                }
+                if (r.Error != null)
+                {
+                    specQueryErrors[r.SpecId] = r.Error;
+                    capture.DegradationCauses.Add(new DegradationCauseDto("embed", "spec_embedding_error", r.Error, null, r.SpecId));
+                }
+                if (r.Warning != null)
+                {
+                    warnings.Add(r.Warning);
+                }
+                if (r.Simulated)
+                {
+                    isDegraded = true;
+                    degradationReason ??= "当前查询向量由模拟服务生成，不能作为有效语义召回依据";
                 }
             }
 
@@ -625,7 +669,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     {
                         effectiveFolders.Add(request.PathPrefix);
                     }
-                    var topKCandidate = Math.Min(80, Math.Max(20, 3 * request.TopK));
+                    var topKCandidate = Math.Min(120, Math.Max(40, 5 * request.TopK));
                     var kbUseLexical = plannedChannels.Contains("lexical");
                     var kbQueryVector = plannedChannels.Contains("vector") ? kbResolvedQueryVector : null;
 
@@ -643,6 +687,43 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         VectorOnly: !kbUseLexical && kbQueryVector is { Length: > 0 },
                         MetadataFilter: metadataFilter.IsEmpty ? null : metadataFilter
                     ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
+
+                    // 长句多路子查询补漏：当查询较长且启用词法通道时，提取核心子句做一次轻量级词法补漏，
+                    // 将主查询因长句噪声/BM25 长度惩罚漏掉的候选捞入融合与重排池。
+                    if (kbUseLexical && request.Query.Length >= 18)
+                    {
+                        var subQuery = ExtractCoreSubQuery(request.Query);
+                        if (!string.IsNullOrWhiteSpace(subQuery) && !string.Equals(subQuery, request.Query.Trim(), StringComparison.Ordinal))
+                        {
+                            var subSnapshot = await lease.Store.RecallAsync(new RecallRequest(
+                                Query: subQuery,
+                                TopK: Math.Min(20, topKCandidate),
+                                QueryVector: null,
+                                UseLexicalTokenizer: true,
+                                AllowDegrade: true,
+                                ConnectorId: request.ConnectorId,
+                                Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
+                                DocumentIds: documentIds,
+                                PathPrefix: documentIds == null ? null : request.PathPrefix,
+                                VectorOnly: false,
+                                MetadataFilter: metadataFilter.IsEmpty ? null : metadataFilter
+                            ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
+
+                            if (subSnapshot.Items.Count > 0)
+                            {
+                                var seenChunks = snapshot.Items.Select(x => x.ChunkId).ToHashSet(StringComparer.Ordinal);
+                                var mergedItems = new List<RecallItem>(snapshot.Items);
+                                foreach (var subItem in subSnapshot.Items)
+                                {
+                                    if (seenChunks.Add(subItem.ChunkId))
+                                    {
+                                        mergedItems.Add(subItem);
+                                    }
+                                }
+                                snapshot = snapshot with { Items = mergedItems };
+                            }
+                        }
+                    }
 
                     if (auth != null || documentIds != null)
                     {
@@ -746,12 +827,18 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         capture.KnowledgeBaseIds = effectiveKbIds;
         capture.AggregatedFilterStats = AggregateFilterStats(snapshots);
 
+        // 可选 Rerank 重排阶段（支持 LazyRerankService 按需懒加载，不前置检查 IsLoaded 以免阻断首次加载）
+        var rerankEnabled = _rerankService != null
+            && (_configManager == null || (_configManager.Load()?.Rerank?.Enabled ?? false));
+        var fusionTopK = rerankEnabled ? Math.Min(40, Math.Max(request.TopK * 3, 30)) : request.TopK;
+
         IReadOnlyList<RecallItem> fusedItems;
         var fusionSpan = TimingScope.Begin("fusion.rrf", SpanCategory.Cpu, "RRF 多路融合");
         try
         {
             fusionSpan.SetInput(snapshots.Sum(s => s.Items.Count));
-            fusedItems = strategy.Fuse(snapshots, request.TopK);
+            fusionSpan.AddAttribute("snapshots", string.Join(",", snapshots.Select(s => $"{s.KnowledgeBaseId}:{s.Items.Count}")));
+            fusedItems = strategy.Fuse(snapshots, fusionTopK);
             fusionSpan.SetOutput(fusedItems.Count);
         }
         finally
@@ -759,8 +846,13 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             fusionSpan.Dispose();
         }
 
-        // 可选 Rerank 重排阶段（记录 rerank.execute Span 及 ScoreTrace 排名跃迁）
-        var rerankEnabled = _rerankService != null && (_configManager == null || (_configManager.Load()?.Rerank?.Enabled ?? false));
+        var postFusionRankMap = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < fusedItems.Count; i++)
+        {
+            var k = $"{fusedItems[i].KnowledgeBaseId ?? ""}::{fusedItems[i].ChunkId}";
+            postFusionRankMap.TryAdd(k, i + 1);
+        }
+
         if (rerankEnabled && fusedItems.Count > 1)
         {
             var rerankSpan = TimingScope.Begin("rerank.execute", SpanCategory.Phase, "重排阶段");
@@ -771,13 +863,14 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 var candidateTexts = fusedItems.Select(x => x.Text).ToList();
                 var rerankResult = await _rerankService.RerankBatchAsync(request.Query, candidateTexts, ct);
 
-                if (rerankResult.Degraded)
-                {
-                    capture.RerankDegraded = true;
-                    isDegraded = true;
-                    var reason = string.IsNullOrWhiteSpace(rerankResult.DegradationReason)
-                        ? "rerank_model_degraded"
-                        : rerankResult.DegradationReason;
+                    if (rerankResult.Degraded)
+                    {
+                        capture.RerankDegraded = true;
+                        isDegraded = true;
+                        var reason = string.IsNullOrWhiteSpace(rerankResult.DegradationReason)
+                            ? "rerank_model_degraded"
+                            : rerankResult.DegradationReason;
+                        capture.DegradationCauses.Add(new DegradationCauseDto("rerank", "rerank_degraded", reason));
                     degradationReason ??= reason;
                     warnings.Add($"rerank: {reason}");
                     rerankSpan.AddAttribute("status", "degraded");
@@ -882,6 +975,31 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             {
                 rerankSpan.Dispose();
             }
+        }
+
+        if (fusedItems.Count > 0)
+        {
+            var traceLimit = Math.Min(fusedItems.Count, 30);
+            for (int i = 0; i < traceLimit; i++)
+            {
+                var item = fusedItems[i];
+                var kbIdVal = item.KnowledgeBaseId ?? string.Empty;
+                var k = $"{kbIdVal}::{item.ChunkId}";
+                postFusionRankMap.TryGetValue(k, out var preRank);
+                var postRerankRank = capture.RerankExecuted ? (int?)(i + 1) : null;
+                var droppedBy = i >= request.TopK ? "top_k_cutoff" : null;
+                capture.CandidateTraces.Add(new CandidateTraceSummary(
+                    kbIdVal,
+                    item.ChunkId,
+                    preRank > 0 ? preRank : (int?)(i + 1),
+                    postRerankRank,
+                    droppedBy));
+            }
+        }
+
+        if (fusedItems.Count > request.TopK)
+        {
+            fusedItems = fusedItems.Take(request.TopK).ToList();
         }
 
         List<KnowledgeEvidenceHit> hits;
@@ -1240,5 +1358,29 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 visible.Add(kb with { Description = null, EmbeddingSpecId = string.Empty });
         }
         return visible;
+    }
+
+    private static readonly char[] SubQueryDelimiters =
+        ['，', '。', '！', '？', '；', '：', '、', '（', '）', '(', ')', '“', '”', '"', '\'', '\n', '\r', '\t'];
+
+    private static string? ExtractCoreSubQuery(string query)
+    {
+        var trimmed = query.Trim();
+        if (trimmed.Length < 18) return null;
+
+        var parts = trimmed.Split(SubQueryDelimiters, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        string? best = null;
+        foreach (var p in parts)
+        {
+            if (p.Length >= 6 && p.Length < trimmed.Length - 2 && (best == null || p.Length > best.Length))
+            {
+                best = p;
+            }
+        }
+        if (best != null) return best.Length > 24 ? best[..24] : best;
+
+        // 无明显标点时取中段高信息量片段
+        var start = Math.Max(0, (trimmed.Length - 14) / 2);
+        return trimmed.Substring(start, Math.Min(14, trimmed.Length - start));
     }
 }

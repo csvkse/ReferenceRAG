@@ -33,10 +33,23 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
         {
             if (snapshot.Items == null || snapshot.Items.Count == 0) continue;
 
+            // 跨库 RRF 只比较同一快照内的相对名次，不比较各库异构原始分数与通道构成。
+            // 自适应通道权重仅用于快照内同时存在未融合 BM25/Cosine 项时的相对配比；
+            // 必须按快照内最大通道权重归一到统一尺度（0.5），否则词法独占库（计划通道只有
+            // lexical，ScoreKind=BM25）在长句查询下被 wBm25=0.25 整体压半，而库内已融合快照
+            // （ScoreKind=RRF）走固定 0.5，导致词法独占库候选被双通道库系统性挤出 TopK。
+            double snapshotMaxWeight = 0;
+            for (int i = 0; i < snapshot.Items.Count; i++)
+            {
+                var rawWeight = ItemRawWeight(snapshot.Items[i], wBm25, wVector);
+                if (rawWeight > snapshotMaxWeight) snapshotMaxWeight = rawWeight;
+            }
+            var snapshotScale = snapshotMaxWeight > 0 ? 0.5 / snapshotMaxWeight : 1.0;
+
             for (int rank = 0; rank < snapshot.Items.Count; rank++)
             {
                 var item = snapshot.Items[rank];
-                var weight = item.ScoreKind == ScoreKind.BM25 ? wBm25 : (item.ScoreKind == ScoreKind.Cosine ? wVector : 0.5);
+                var weight = ItemRawWeight(item, wBm25, wVector) * snapshotScale;
                 var rrfScore = weight / (_k + rank + 1);
                 item = item with { ScoreTrace = (item.ScoreTrace ?? new ScoreTrace()) with
                     { RrfRank = rank + 1, RrfWeight = weight, RrfContribution = rrfScore } };
@@ -57,6 +70,7 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
 
         return merged.Values
             .OrderByDescending(v => v.TotalScore)
+            .ThenByDescending(v => v.Item.Score)
             .ThenBy(v => v.Item.ChunkId)
             .Take(topK)
             .Select(v => v.Item with
@@ -71,6 +85,11 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
             })
             .ToList();
     }
+
+    private static double ItemRawWeight(RecallItem item, double wBm25, double wVector) =>
+        item.ScoreKind == ScoreKind.BM25 ? wBm25
+        : item.ScoreKind == ScoreKind.Cosine ? wVector
+        : 0.5;
 }
 
 /// <summary>
