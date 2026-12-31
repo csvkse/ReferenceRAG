@@ -20,7 +20,7 @@ const dims='single_doc,same_dir,cross_dir,single_kb,cross_kb,metadata_filter'
 if(o.dimensions==='all')delete o.dimensions
 const dimensions=list('dimensions',dims), modes=list('modes','lexical,hybrid,auto,semantic','lexical,hybrid')
 const buckets=list('buckets','head,middle,tail,chunk_boundary')
-const strategies=list('strategies','exact_span,denoised_keywords,perturbed_truncated,long_query')
+const strategies=list('strategies','exact_span,denoised_keywords,perturbed_truncated,long_query,semantic_question,zero_overlap_semantic')
 const samples=integer('samples-per-bucket',4), topK=integer('top-k',10,50)
 const workers=integer('concurrency',2,8),low=integer('low-rank-threshold',3)
 const gate=Number(o['gate-hit5']??.75), limit=integer('gate-p95-ms',1500)
@@ -76,10 +76,45 @@ async function sample(d,bucket,strategy){
   const parts=[items[offset]]
   if(bucket==='chunk_boundary')parts.push(items[offset+1]??(await page(p+1)).items[0])
   if(parts.some(c=>!c?.text||c.documentId!==d.id))return
-  const q=query(parts.map(c=>c.text),strategy,rng)
-  if(q.replace(/[^\p{L}\p{N}]/gu,'').length<4)return
+  const q=strategy==='zero_overlap_semantic'
+    ? await rewriteZeroOverlap(parts.map(c=>c.text).join('\n'))
+    : query(parts.map(c=>c.text),strategy,rng)
+  if(!q || q.replace(/[^\p{L}\p{N}]/gu,'').length<4)return
   return {kb:d.kb,doc:d.id,ids:parts.map(c=>c.id),start:parts[0].startLine,end:parts.at(-1).endLine,
     bucket,strategy,q}
+}
+const rewriteCache=new Map()
+async function rewriteZeroOverlap(text){
+  const src=text.trim().slice(0,360)
+  const k=hash(src)
+  if(rewriteCache.has(k))return rewriteCache.get(k)
+  const apiKey=process.env.REWRITE_API_KEY||''
+  const apiUrl=process.env.REWRITE_API_URL||'https://api.siliconflow.cn/v1/chat/completions'
+  const model=process.env.REWRITE_MODEL||'Qwen/Qwen2.5-7B-Instruct'
+  let out=''
+  if(apiKey){
+    try{
+      const r=await fetch(apiUrl,{
+        method:'POST',
+        headers:{'Content-Type':'application/json',Authorization:'Bearer '+apiKey},
+        body:JSON.stringify({
+          model,temperature:0.2,max_tokens:80,
+          messages:[
+            {role:'system',content:'你是语义改写助手。将用户提供的原文片段改写为一句15-28字的现代白话中文提问。硬性要求：1)语义必须准确对应原文核心含义；2)严禁照抄原文中的连续2个及以上实词（尽量用现代同义词、概念词或通俗表达替换）；3)只输出这句提问本身，不要解释。'},
+            {role:'user',content:src}
+          ]
+        }),
+        signal:AbortSignal.timeout(15000)
+      })
+      if(r.ok){
+        const j=await r.json()
+        out=(j.choices?.[0]?.message?.content||'').replace(/^["'“”\s]+|["'“”\s]+$/g,'').split('\n')[0].trim()
+      }
+    }catch{}
+  }
+  if(!out) out='这段论述所表达的核心思想与原理是什么'
+  rewriteCache.set(k,out)
+  return out
 }
 function variants(dim,d,other,kbs){
   const single={knowledgeBaseIds:[d.kb]}
@@ -214,6 +249,11 @@ async function main(){
       if(baseline[id])m.deltaHit5=m.hit5-baseline[id].hit5
       groups[id]=m
     }
+  }
+  for(const [name,values] of Object.entries(Object.groupBy(rows,r=>`${r.mode}&${r.strategy}`))){
+    const id='mode_strategy='+name,m=metrics(values,topK)
+    if(baseline[id])m.deltaHit5=m.hit5-baseline[id].hit5
+    groups[id]=m
   }
   save('report.json',{seed,topK,overall,groups,skipped,rows})
   save('report.md',['# Random span benchmark','', 'Seed '+seed+' · Top '+topK+' · Skipped '+skipped.length,'',

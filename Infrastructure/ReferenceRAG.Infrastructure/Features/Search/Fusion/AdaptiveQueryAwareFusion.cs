@@ -47,8 +47,8 @@ public static class AdaptiveQueryAwareFusion
         double entropy = CalculateShannonEntropy(query);
         if (query.Length > 20 && entropy > 3.8)
         {
-            // 抽象复杂长句且熵高 -> 稠密语义向量泛化
-            return (0.25, 0.75);
+            // 抽象复杂长句且熵高 -> 语义占优同时保留足够词法权重，避免词法 Top 命中被挤出重排池
+            return (0.42, 0.58);
         }
 
         // 默认均权

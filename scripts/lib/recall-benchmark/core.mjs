@@ -14,6 +14,13 @@ export function query(parts,strategy,rng) {
     case 'long_query': return '请解释以下内容 '+span.join('')
     case 'denoised_keywords': return [...new Intl.Segmenter('zh',{granularity:'word'}).segment(span.join(''))]
       .filter(t=>t.isWordLike && t.segment.length>1).map(t=>t.segment).slice(0,7).join(' ')
+    case 'semantic_question': {
+      const terms=[...new Intl.Segmenter('zh',{granularity:'word'}).segment(span.join(''))]
+        .filter(t=>t.isWordLike && t.segment.length>1).map(t=>t.segment)
+      const picked=terms.filter((_,idx)=>idx%2===0).slice(0,4)
+      const fallback=span.join('').replace(/[，。！？；：、（）()“”"'\s]/g,'').slice(0,12)
+      return `请说明关于${picked.length>=2?picked.join('与'):fallback}的核心思想、含义或具体论述`
+    }
     case 'perturbed_truncated': return '请问关于'+span.filter((_,i)=>i%5).join('')+'是怎么描述的'
     default: return span.join('')
   }

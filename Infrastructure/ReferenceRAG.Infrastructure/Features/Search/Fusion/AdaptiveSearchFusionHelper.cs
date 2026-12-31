@@ -28,10 +28,10 @@ public static class AdaptiveSearchFusionHelper
             return (0.75, 0.25);
         }
 
-        // 长句场景、口语现象或模糊描述：语义向量深层意图理解占优 (0.25 / 0.75)
+        // 长句场景、口语现象或模糊描述：语义占优同时保留足够词法权重 (0.42 / 0.58)，避免词法 Top 命中被挤出重排池
         if (query.Length > 15 || isColloquial)
         {
-            return (0.25, 0.75);
+            return (0.42, 0.58);
         }
 
         // 默认均衡
