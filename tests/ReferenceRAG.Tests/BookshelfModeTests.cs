@@ -51,6 +51,42 @@ public sealed class BookshelfModeTests : IDisposable
     }
 
     [Fact]
+    public async Task ShadowSwapAndRollback_ReconcileBookEmbeddingStatus()
+    {
+        var shelf = await _bookshelfService.CreateBookshelfAsync(new CreateBookshelfRequest(
+            "重建书架", EmbeddingSpecId: "minilm-default", ChunkingSpecId: "spec_chunk_default"));
+        var bytes = Encoding.UTF8.GetBytes("用于验证影子表切换和向量代次回滚的正文。");
+        var upload = await _bookshelfService.UploadBookAsync(shelf.Id, new MemoryStream(bytes), "swap.md", bytes.Length);
+        var id = upload.Book.Id;
+        var chunks = await _bookshelfService.ChunkBookAsync(shelf.Id, id);
+        Assert.True(chunks.ChunkCount > 0);
+        await using var lease = await _storage.AcquireLeaseAsync(shelf.Id, StorageAccess.ReadWrite, CancellationToken.None);
+        var store = lease.Store;
+        await store.UpdateDocumentProcessingStatusAsync(id, embeddingStatus: "Failed", diagnosticMessage: "向量化失败: timeout");
+        var longText = new string('易', 600);
+        await store.CreateChunkAsync(id, longText);
+        await store.CreateChunkAsync(id, new string('道', 600), embeddingText: "自定义嵌入文本");
+        Task<IReadOnlyList<float[]>> Embed(IReadOnlyList<string> texts)
+        {
+            Assert.Contains(longText, texts);
+            Assert.Contains("自定义嵌入文本", texts);
+            return Task.FromResult<IReadOnlyList<float[]>>(texts.Select(_ => new float[] { 1, 0 }).ToArray());
+        }
+
+        await store.ExecuteShadowModelReindexAsync(Embed, "swap-one", 2);
+        var ready = await store.GetDocumentByIdAsync(id);
+        Assert.Equal("Ready", ready!.EmbeddingStatus);
+        Assert.Null(ready.DiagnosticMessage);
+
+        await store.ExecuteShadowModelReindexAsync(Embed, "swap-two", 2);
+        await store.UpdateDocumentProcessingStatusAsync(id, embeddingStatus: "Pending", diagnosticMessage: "解析提示");
+        await store.RollbackVectorGenerationAsync();
+        var restored = await store.GetDocumentByIdAsync(id);
+        Assert.Equal("Ready", restored!.EmbeddingStatus);
+        Assert.Equal("解析提示", restored.DiagnosticMessage);
+    }
+
+    [Fact]
     public async Task CreateBookshelf_SetsKindAndLockedManagedConnector_AndBlocksConnectorMutations()
     {
         var shelf = await _bookshelfService.CreateBookshelfAsync(new CreateBookshelfRequest(
@@ -331,6 +367,49 @@ public sealed class BookshelfModeTests : IDisposable
         Assert.Equal(2, cmp.TargetBookRankInShelf);
         Assert.Equal(12, cmp.BookElapsedMs);
         Assert.Equal(18, cmp.ShelfElapsedMs);
+    }
+
+    [Fact]
+    public async Task SingleBook_EmbedsAndVerifiesBeyondFirstPage()
+    {
+        var mockAdapter = new Mock<IEmbeddingBackendAdapter>();
+        mockAdapter.Setup(a => a.EncodeBatchAsync(It.IsAny<IReadOnlyList<string>>(), It.IsAny<string?>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((IReadOnlyList<string> texts, string? _, CancellationToken _) =>
+                texts.Select(_ => new float[] { 0.1f, 0.2f, 0.3f, 0.4f }).ToArray());
+
+        var mockRouter = new Mock<IModelRouter>();
+        mockRouter.Setup(r => r.AcquireLeaseAsync<IEmbeddingBackendAdapter>(
+                It.IsAny<ModelSelection>(), It.IsAny<WorkloadContext>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new FakeModelLease<IEmbeddingBackendAdapter>(mockAdapter.Object));
+
+        var svc = new BookshelfService(_catalog, _storage, _kbService, configManager: _configManager, modelRouter: mockRouter.Object);
+        var shelf = await svc.CreateBookshelfAsync(new CreateBookshelfRequest(
+            "向量书架",
+            EmbeddingSpecId: "minilm-default",
+            ChunkingSpecId: "spec_chunk_default"));
+
+        var bytes = Encoding.UTF8.GetBytes("# 向量测试\n\n这是一段用于验证单书向量化与覆盖率计算的测试正文。");
+        var uploaded = await svc.UploadBookAsync(shelf.Id, new MemoryStream(bytes), "vec.md", bytes.Length);
+        var tokens = 0;
+        await using (var lease = await _storage.AcquireLeaseAsync(shelf.Id, StorageAccess.ReadWrite))
+        {
+            for (var i = 1; i <= 201; i++)
+            {
+                var chunk = await lease.Store.CreateChunkAsync(uploaded.Book.Id, $"正文第{i}段");
+                tokens += chunk.TokenCount;
+            }
+            Assert.Contains("正文第201段", await lease.Store.GetDocumentTextForGraphAsync(uploaded.Book.Id));
+        }
+
+        var embed = await svc.EmbedBookAsync(shelf.Id, uploaded.Book.Id);
+        Assert.Equal("Ready", embed.Status);
+        Assert.Equal(201, embed.EmbeddedChunks);
+        var verify = await svc.VerifyBookAsync(shelf.Id, uploaded.Book.Id);
+        Assert.Equal(201, verify.TotalChunks);
+        Assert.Equal(tokens, verify.TotalTokens);
+        Assert.Equal(tokens / 201, verify.AvgTokensPerChunk);
+        Assert.Equal(8, verify.SampleChunks.Count);
+        Assert.Equal(1.0, verify.VectorCoverageRatio);
     }
 
     private sealed class FakeModelLease<T> : IModelLease<T> where T : class

@@ -425,9 +425,17 @@ public class FileMonitorService : IFileMonitorService, IDisposable
                 if (Directory.Exists(path))
                 {
                     var patterns = _sourceFilePatterns.GetValueOrDefault(name, DefaultFilePatterns);
-                    foreach (var pattern in patterns)
+                    foreach (var rawPattern in patterns)
                     {
-                        totalFiles += Directory.EnumerateFiles(path, pattern, SearchOption.AllDirectories).Count();
+                        var pattern = NormalizeSearchPattern(rawPattern);
+                        try
+                        {
+                            totalFiles += Directory.EnumerateFiles(path, pattern, SearchOption.AllDirectories).Count();
+                        }
+                        catch (Exception ex)
+                        {
+                            _logger?.LogWarning(ex, "统计目录文件失败: {Path} (pattern={Pattern})", path, rawPattern);
+                        }
                     }
                 }
             }
@@ -455,8 +463,9 @@ public class FileMonitorService : IFileMonitorService, IDisposable
             return;
         }
 
-        foreach (var pattern in patterns)
+        foreach (var rawPattern in patterns)
         {
+            var pattern = NormalizeSearchPattern(rawPattern);
             var watcherKey = $"{name}_{pattern}";
             var watcher = new FileSystemWatcher(path)
             {
@@ -623,13 +632,37 @@ public class FileMonitorService : IFileMonitorService, IDisposable
 
     private void UpdateStatus(object? state)
     {
-        var status = GetStatus();
-
-        if (status.ChangesDetected > 0)
+        try
         {
-            _logger?.LogInformation("状态: 监控 {WatchedDirectories} 个目录, {TotalFiles} 个文件, {ChangesDetected} 次变动",
-                status.WatchedDirectories, status.TotalFiles, status.ChangesDetected);
+            var status = GetStatus();
+
+            if (status.ChangesDetected > 0)
+            {
+                _logger?.LogInformation("状态: 监控 {WatchedDirectories} 个目录, {TotalFiles} 个文件, {ChangesDetected} 次变动",
+                    status.WatchedDirectories, status.TotalFiles, status.ChangesDetected);
+            }
         }
+        catch (Exception ex)
+        {
+            _logger?.LogError(ex, "定时更新文件监控状态失败");
+        }
+    }
+
+    private static string NormalizeSearchPattern(string? rawPattern)
+    {
+        if (string.IsNullOrWhiteSpace(rawPattern)) return "*.*";
+        var p = rawPattern.Trim().Replace('\\', '/');
+        while (p.StartsWith("**/", StringComparison.Ordinal) || p.StartsWith("./", StringComparison.Ordinal) || p.StartsWith("/", StringComparison.Ordinal))
+        {
+            if (p.StartsWith("**/", StringComparison.Ordinal)) p = p[3..];
+            else if (p.StartsWith("./", StringComparison.Ordinal)) p = p[2..];
+            else p = p[1..];
+        }
+        if (p.Contains('/'))
+        {
+            p = Path.GetFileName(p);
+        }
+        return string.IsNullOrWhiteSpace(p) ? "*.*" : p;
     }
 
     public void Dispose()

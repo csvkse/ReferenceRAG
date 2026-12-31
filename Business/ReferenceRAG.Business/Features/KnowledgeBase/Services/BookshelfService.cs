@@ -698,6 +698,21 @@ public sealed class BookshelfService : IBookshelfService
             Message: sanitized.Count > 0 ? $"切片完成，共 {sanitized.Count} 个有效切片" : diagMsg);
     }
 
+    private static async IAsyncEnumerable<KnowledgeBaseChunkRecord> ReadBookChunksAsync(
+        IKnowledgeBaseStore store, string documentId, bool enabledOnly,
+        [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
+    {
+        const int pageSize = 200;
+        for (var page = 1; ; page++)
+        {
+            var (rows, total) = await store.GetChunksAsync(documentId, page, pageSize, enabledOnly: enabledOnly, ct: ct);
+            foreach (var row in rows)
+                yield return row;
+            if ((long)page * pageSize >= total)
+                yield break;
+        }
+    }
+
     public async Task<BookEmbedResult> EmbedBookAsync(string shelfId, string bookId, CancellationToken ct = default)
     {
         EnsureEnabled();
@@ -714,8 +729,9 @@ public sealed class BookshelfService : IBookshelfService
         {
             doc = await roLease.Store.GetDocumentByIdAsync(bookId, ct)
                 ?? throw new KeyNotFoundException($"书籍不存在: {bookId}");
-            var (loaded, _) = await roLease.Store.GetChunksAsync(documentId: doc.Id, page: 1, pageSize: 100000, enabledOnly: true, ct: ct);
-            chunks = loaded.OrderBy(c => c.Ordinal).ToList();
+            chunks = new();
+            await foreach (var chunk in ReadBookChunksAsync(roLease.Store, doc.Id, enabledOnly: true, ct))
+                chunks.Add(chunk);
         }
 
         if (chunks.Count == 0)
@@ -911,13 +927,21 @@ public sealed class BookshelfService : IBookshelfService
         var doc = await lease.Store.GetDocumentByIdAsync(bookId, ct)
             ?? throw new KeyNotFoundException($"书籍不存在: {bookId}");
 
-        var (chunks, totalChunks) = await lease.Store.GetChunksAsync(documentId: doc.Id, page: 1, pageSize: 200, enabledOnly: false, ct: ct);
+        var chunks = new List<KnowledgeBaseChunkRecord>(8);
+        var totalChunks = 0;
+        var totalTokens = 0;
+        await foreach (var chunk in ReadBookChunksAsync(lease.Store, doc.Id, enabledOnly: false, ct))
+        {
+            totalChunks++;
+            totalTokens = checked(totalTokens + chunk.TokenCount);
+            if (chunks.Count < 8)
+                chunks.Add(chunk);
+        }
         var vecCount = await lease.Store.GetDocumentVectorCountAsync(doc.Id, ct);
         var stats = await lease.Store.GetDocumentReadinessStatsAsync(ct);
         stats.TryGetValue(doc.Id, out var pair);
 
-        var totalTokens = chunks.Sum(c => c.TokenCount);
-        var avgTokens = chunks.Count > 0 ? totalTokens / chunks.Count : 0;
+        var avgTokens = totalChunks > 0 ? totalTokens / totalChunks : 0;
         var ratio = totalChunks > 0 ? Math.Round((double)vecCount / totalChunks, 4) : 0.0;
 
         var warnings = new List<string>();

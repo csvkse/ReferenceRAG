@@ -338,6 +338,16 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
 
             await EnsureContentlessLexicalSchemaAsync(conn, ct);
 
+            // 历史影子表才有生成时间和版本，初始化时仅校正比全部有效向量更早的状态。
+            using var columns = conn.CreateCommand();
+            columns.CommandText = "SELECT COUNT(*) FROM pragma_table_info('chunk_vectors') WHERE name IN ('source_version', 'created_at');";
+            if (Convert.ToInt32(await columns.ExecuteScalarAsync(ct)) == 2)
+            {
+                using var repair = conn.BeginTransaction();
+                await RefreshBookEmbeddingStatusAsync(conn, repair, ct, historical: true);
+                repair.Commit();
+            }
+
             _initialized = true;
             _logger?.LogInformation("[SqliteKnowledgeBaseStore] kb.db 初始化完成: {KbId} ({DbPath})", KnowledgeBaseId, _dbPath);
         }
@@ -4775,7 +4785,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = @"
-            SELECT c.id, c.document_id, COALESCE(c.embedding_text, c.text), c.document_version
+            SELECT c.id, c.document_id, c.embedding_text, c.document_version, c.text, c.text_blob
             FROM chunks c
             LEFT JOIN chunk_vectors_shadow s
                 ON s.chunk_id = c.id AND s.source_version = c.document_version
@@ -4785,7 +4795,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
         {
-            list.Add((reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetInt64(3)));
+            var text = reader.IsDBNull(2) ? null : reader.GetString(2);
+            if (string.IsNullOrWhiteSpace(text))
+                text = ChunkTextCodec.Decode(reader.GetString(4), reader.IsDBNull(5) ? null : (byte[])reader.GetValue(5));
+            if (string.IsNullOrWhiteSpace(text))
+                throw new InvalidOperationException($"切片 {reader.GetString(0)} 缺少有效向量输入，已停止索引切换。");
+            list.Add((reader.GetString(0), reader.GetString(1), text, reader.GetInt64(3)));
         }
         return list;
     }
@@ -4843,6 +4858,43 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         }
     }
 
+    // 与向量表切换同一事务提交，避免书架沿用上一代的处理状态。诊断列也承载解析和图谱消息。
+    private static async Task RefreshBookEmbeddingStatusAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken ct, bool historical = false)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT COUNT(*) FROM pragma_table_info('chunk_vectors') WHERE name = 'source_version';";
+        var versionMatch = Convert.ToInt32(await cmd.ExecuteScalarAsync(ct)) > 0
+            ? "AND (v.source_version = 0 OR v.source_version = c.document_version)"
+            : "";
+        var filter = historical ? "b.embedding_status IN ('Pending', 'Failed', 'Degraded')" : "b.embedding_status IS NOT NULL";
+        var complete = historical
+            ? "HAVING COUNT(c.id) > 0 AND COUNT(c.id) = COUNT(v.chunk_id) AND MIN(v.created_at) > b.updated_at AND MIN(v.source_version = c.document_version) = 1"
+            : "";
+        cmd.CommandText = $@"
+            UPDATE documents AS d
+            SET embedding_status = CASE
+                    WHEN coverage.total = 0 THEN 'None'
+                    WHEN coverage.embedded = coverage.total THEN 'Ready'
+                    WHEN coverage.embedded > 0 THEN 'Degraded'
+                    ELSE 'Pending' END,
+                diagnostic_message = CASE
+                    WHEN d.diagnostic_message LIKE '向量化失败:%'
+                      OR d.diagnostic_message = '未配置可用模型路由器或适配器解析器' THEN NULL
+                    ELSE d.diagnostic_message END
+            FROM (
+                SELECT b.id, COUNT(c.id) AS total, COUNT(v.chunk_id) AS embedded
+                FROM documents b
+                LEFT JOIN chunks c ON c.document_id = b.id AND c.enabled = 1
+                LEFT JOIN chunk_vectors v ON v.chunk_id = c.id AND v.document_id = b.id {versionMatch}
+                WHERE {filter}
+                GROUP BY b.id
+                {complete}
+            ) AS coverage
+            WHERE d.id = coverage.id;";
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     /// <summary>
     /// 写栅栏内单事务换表：保留上一代 chunk_vectors_old，记录 previous_spec_hash，
     /// 提交后仅失效内存池（读路径按 vectorGeneration 惰性重载，不在事务外做致命操作）。
@@ -4878,6 +4930,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         swapCmd.Parameters.AddWithValue("@id", KnowledgeBaseId);
         var scalar = await swapCmd.ExecuteScalarAsync(ct);
         var newVectorGen = scalar != null && scalar != DBNull.Value ? Convert.ToInt64(scalar) : 1;
+        await RefreshBookEmbeddingStatusAsync(conn, tx, ct);
         tx.Commit();
 
         InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId).Invalidate();
@@ -4993,6 +5046,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             cmd.Parameters.AddWithValue("@now", DateTime.UtcNow.ToString("O"));
             cmd.Parameters.AddWithValue("@id", KnowledgeBaseId);
             await cmd.ExecuteNonQueryAsync(ct);
+            await RefreshBookEmbeddingStatusAsync(conn, tx, ct);
             tx.Commit();
 
             InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId).Invalidate();

@@ -696,7 +696,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             assemblySpan.SetOutput(hits.Count);
         }
 
-        var (noMatch, noMatchReason) = QueryMatchSignals.Evaluate(request.Query, fusedItems, snapshots.Any(s => s.UsedRecallFloor));
+        var (noMatch, noMatchReason) = QueryMatchSignals.Evaluate(request.Query, fusedItems, snapshots.Any(s => s.UsedRecallFloor), semantic: mode == "semantic");
 
         string outcome;
         if (hits.Count > 0 && !noMatch)
@@ -735,6 +735,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         )
         {
             Query = request.Query,
+            MatchFailureReason = noMatchReason,
             EarlyPruned = snapshots.Any(s => s.EarlyPruned),
             Degraded = isDegraded,
             DegradationReason = degradationReason,

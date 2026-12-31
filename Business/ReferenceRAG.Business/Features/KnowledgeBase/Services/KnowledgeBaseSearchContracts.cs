@@ -191,8 +191,12 @@ public sealed record KnowledgeBaseSearchResponse(
     [JsonPropertyName("noMatch")]
     public bool NoMatch => Outcome != "matched";
 
+    [JsonIgnore]
+    internal string? MatchFailureReason { get; init; }
+
     [JsonPropertyName("noMatchReason")]
-    public string? NoMatchReason => Executions.FirstOrDefault(e => !string.IsNullOrEmpty(e.ReasonCode))?.ReasonCode;
+    public string? NoMatchReason => Executions.FirstOrDefault(e => !string.IsNullOrEmpty(e.ReasonCode))?.ReasonCode
+        ?? (NoMatch ? MatchFailureReason : null);
 
     [JsonPropertyName("usedRecallFloor")]
     public bool UsedRecallFloor => Hits.Any(h => h.IsFloor);

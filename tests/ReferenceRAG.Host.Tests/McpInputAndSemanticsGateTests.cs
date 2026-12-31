@@ -180,6 +180,26 @@ public sealed class McpInputAndSemanticsGateTests
     // ---------- 无结果信号 ----------
 
     [Theory]
+    [InlineData("乾坤，其易之门户邪", false)]
+    [InlineData("乾坤者，易之门户也。", true)]
+    [InlineData("火箭发动机", false)]
+    public void SemanticFallback_RequiresWholePhrase(string body, bool expected)
+    {
+        var item = new RecallItem("c", "d", "乾坤者易之门户", body, 1, ScoreKind.BM25, 1);
+        Assert.Equal(expected, QueryMatchSignals.ContainsPhrase("乾坤者易之门户", item));
+        Assert.False(QueryMatchSignals.ContainsPhrase("乾坤者易之门户", item with { IsFloor = true }));
+    }
+
+    [Fact]
+    public void SemanticMatch_RecognizesPunctuatedShortPhraseWithoutTrustingRank()
+    {
+        var item = new RecallItem("c", "d", "k", "乾，坤。", 0.0081967, ScoreKind.RRF, 1,
+            Channels: RecallChannel.Vector) { ScoreTrace = new ScoreTrace(Vector: 0.85) };
+        Assert.False(QueryMatchSignals.Evaluate("乾坤", [item], false, semantic: true).NoMatch);
+        Assert.True(QueryMatchSignals.Evaluate("火箭发动机", [item], false, semantic: true).NoMatch);
+    }
+
+    [Theory]
     [InlineData("zzzzqqqxxx 完全不存在的词", false, true)]
     [InlineData("E1001 错误码", false, true)]
     [InlineData("MCP 协议", false, false)]

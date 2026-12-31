@@ -13,8 +13,7 @@ namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
 ///
 /// 背景：生产实测 <c>semantic_search(query="zzzzqqqxxx 完全不存在的词")</c> 仍返回 5 条、
 /// <c>usedRecallFloor=false</c>，模型无从判断这批结果是命中还是凑数。
-/// 判定规则与召回侧同源：查询里的内容词（CJK 二元组 / ASCII 词）必须在结果正文里出现，
-/// 命中数 ≥ 1 才算命中；全部未命中且未触发召回地板时视为 NoMatch。
+/// 语义模式允许完整正文短语独立命中，其余情况检查 ASCII 标识或中文二元组覆盖率。
 /// </summary>
 public static class QueryMatchSignals
 {
@@ -29,14 +28,27 @@ public static class QueryMatchSignals
         "是否", "多少", "目前", "当前", "所有", "如何", "为什么", "是不是"
     };
 
+    // 古籍原文常在句中插入标点。仅忽略汉字之间的标点与空白，保留代码标识符边界。
+    private static readonly Regex CjkSeparator = new(@"(?<=[一-鿿])[，。！？、；：,;:\s]+(?=[一-鿿])", RegexOptions.Compiled);
+
+    public static bool ContainsPhrase(string query, RecallItem item)
+    {
+        if (item.IsFloor || string.IsNullOrWhiteSpace(item.Text)) return false;
+        var phrase = CjkSeparator.Replace(query.Trim(), "");
+        return phrase.Length >= 2 && phrase.All(c => c is >= '一' and <= '鿿') && CjkSeparator.Replace(item.Text, "").Contains(phrase, StringComparison.OrdinalIgnoreCase);
+    }
+
     public static (bool NoMatch, string? Reason) Evaluate(
         string? query,
         IReadOnlyList<RecallItem>? items,
         bool usedRecallFloor,
-        IReadOnlyList<string>? extraTokens = null)
+        IReadOnlyList<string>? extraTokens = null,
+        bool semantic = false)
     {
         if (string.IsNullOrWhiteSpace(query)) return (false, null);
         if (items is null || items.Count == 0) return (true, "没有召回任何切片");
+
+        if (semantic && items.Any(i => ContainsPhrase(query, i))) return (false, null);
 
         var cjkTokens = TokenizeCjk(query);
         var asciiTokens = TokenizeAscii(query);
