@@ -12,7 +12,7 @@
       "agentEnvFile": "../WebToolForLinux/env/.env.prodfordev.77.agent",
       "hostId": "lwt-pfd77-sdk",
       "projectId": "reference-rag",
-      "mode": "git_patch",
+      "mode": "direct_tar",
       "tags": ["primary", "prodfordev", "linux", "amd64", "glibc", "sdk-dotnet", "docker"]
     },
     {

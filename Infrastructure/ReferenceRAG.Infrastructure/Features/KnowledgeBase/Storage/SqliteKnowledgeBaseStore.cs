@@ -1571,7 +1571,9 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
 
                 {
                     var title = ExtractTitle(batch.SourceKey, chunk.Text);
-                    var heading = ExtractHeading(chunk.Text);
+                    var heading = !string.IsNullOrWhiteSpace(chunk.HeadingPath)
+                        ? chunk.HeadingPath
+                        : ExtractHeading(chunk.Text);
                     using var lexical = conn.CreateCommand();
                     lexical.Transaction = tx;
                     lexical.CommandText = "INSERT INTO fts_chunks_lexical(rowid, title, heading, text) VALUES(@rowid, @title, @heading, @text);";

@@ -122,6 +122,21 @@ async function probeNode(node, autoStart) {
     if (!rbRes.ok) {
       return { node, ok: false, reason: `remote-build 插件不可用 (HTTP ${rbRes.status})` };
     }
+    // 容器 SDK 构建节点依赖 container-ssh 托管的 2222 端口 sshd；探测失败时自动尝试拉起，避免构建阶段 connection refused
+    if (String(node.hostId || '').endsWith('-sdk')) {
+      let sshRes = await fetch(`${baseUrl}/plugins/container-ssh/health`, {
+        headers,
+        signal: AbortSignal.timeout(3000)
+      }).catch(() => ({ ok: false, status: 0 }));
+      if (!sshRes.ok) {
+        await fetch(`${baseUrl}/api/Plugins/container-ssh/Start`, {
+          method: 'POST',
+          headers,
+          signal: AbortSignal.timeout(8000)
+        }).catch(() => {});
+        await new Promise((r) => setTimeout(r, 1500));
+      }
+    }
     return { node, ok: true, baseUrl, envPath };
   } catch (err) {
     return { node, ok: false, reason: `连接失败: ${err.message}` };

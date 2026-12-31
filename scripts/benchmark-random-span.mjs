@@ -2,7 +2,7 @@ import {parseArgs} from 'node:util'
 import {mkdirSync,writeFileSync,readFileSync} from 'node:fs'
 import {hash,random,query,path,inside,grade,escaped,metrics,diagnose} from './lib/recall-benchmark/core.mjs'
 
-const strings='base api-prefix seed kb document modes dimensions buckets strategies samples-per-bucket top-k concurrency low-rank-threshold baseline out-dir gate-hit5 gate-p95-ms'
+const strings='base api-prefix seed kb document modes dimensions buckets strategies samples-per-bucket top-k concurrency low-rank-threshold baseline out-dir gate-hit5 gate-p95-ms assist-provider'
 const flags='dry-run-sample probe-single-doc gate-zero-leak'
 const options=Object.fromEntries((strings+' '+flags).split(' ').map(k=>[k,{type:flags.split(' ').includes(k)?'boolean':'string'}]))
 const {values:o}=parseArgs({options,allowNegative:true})
@@ -186,7 +186,7 @@ function redact(g){
 }
 async function run(g){
   const r=redact(g),t=performance.now()
-  const search=filters=>api('knowledge-base-search',{...filters,query:g.q,mode:g.mode,topK})
+  const search=filters=>api('knowledge-base-search',{...filters,query:g.q,mode:g.mode,topK,...(o['assist-provider']?{multiHopAssistProvider:o['assist-provider']}:{})})
   const rank=s=>s.hits.findIndex(h=>grade(g,h)===2)+1
   try{
     const s=await search(g.filters)

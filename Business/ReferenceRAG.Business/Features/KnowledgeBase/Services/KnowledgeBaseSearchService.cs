@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Business.Features.Search.Cognitive;
 using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
@@ -29,6 +30,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
     private readonly IKnowledgeBaseService? _kbService;
     private readonly IRerankService? _rerankService;
     private readonly ISearchTraceRingBuffer? _traceRingBuffer;
+    private readonly IMultiHopAssistStrategyFactory? _multiHopAssistFactory;
     private readonly ResilienceCircuitBreaker _circuitBreaker;
     private static readonly ConcurrentDictionary<string, (DateTimeOffset OpenUntilUtc, string Reason)> _specCircuitBreakers = new(StringComparer.OrdinalIgnoreCase);
 
@@ -43,7 +45,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         IEmbeddingAdapterResolver? adapterResolver = null,
         IKnowledgeBaseService? kbService = null,
         IRerankService? rerankService = null,
-        ISearchTraceRingBuffer? traceRingBuffer = null)
+        ISearchTraceRingBuffer? traceRingBuffer = null,
+        IMultiHopAssistStrategyFactory? multiHopAssistFactory = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _storageManager = storageManager ?? throw new ArgumentNullException(nameof(storageManager));
@@ -55,6 +58,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         _kbService = kbService;
         _rerankService = rerankService;
         _traceRingBuffer = traceRingBuffer;
+        _multiHopAssistFactory = multiHopAssistFactory;
         _circuitBreaker = circuitBreaker ?? new ResilienceCircuitBreaker(failureThreshold: 3, breakDuration: TimeSpan.FromSeconds(30));
     }
 
@@ -725,6 +729,88 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         }
                     }
 
+                    // 可选多跳词法辅助策略（适配器 + 策略模式，默认 NoOp 零开销；按请求 MultiHopAssistProvider 动态解析）
+                    var assistProvider = request.MultiHopAssistProvider;
+                    if (kbUseLexical && !string.IsNullOrWhiteSpace(assistProvider)
+                        && !string.Equals(assistProvider, "none", StringComparison.OrdinalIgnoreCase)
+                        && _multiHopAssistFactory != null)
+                    {
+                        var assistStrategy = _multiHopAssistFactory.Resolve(assistProvider);
+                        if (assistStrategy.Name != "none")
+                        {
+                            using var hop0Span = TimingScope.Begin("cognitive.multihop.hop0", SpanCategory.Phase, $"多跳辅助 Hop0 判定 ({assistStrategy.Name})");
+                            hop0Span.AddAttribute("provider", assistStrategy.Name);
+                            hop0Span.AddAttribute("kbId", kbId);
+                            try
+                            {
+                                using var gateCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                                gateCts.CancelAfter(TimeSpan.FromMilliseconds(2500));
+                                var gateDecision = await assistStrategy.EvaluateHop0Async(
+                                    new Hop0GateContext(request.Query, snapshot.Items.Take(3).ToList()),
+                                    gateCts.Token);
+                                _multiHopAssistFactory.RecordSuccess(assistStrategy.Name);
+                                hop0Span.AddAttribute("decision", gateDecision.Decision);
+                                hop0Span.AddAttribute("maxConfidence", gateDecision.MaxConfidence.ToString("F2"));
+
+                                if (gateDecision.ShouldExpandHop1 && snapshot.Items.Count > 0)
+                                {
+                                    var candidateTerms = ExtractBridgeCandidateTerms(request.Query, snapshot.Items.Take(5).ToList());
+                                    if (candidateTerms.Count > 0)
+                                    {
+                                        using var bridgeSpan = TimingScope.Begin("cognitive.multihop.bridge", SpanCategory.Phase, $"多跳辅助桥接词剪枝 ({assistStrategy.Name})");
+                                        bridgeSpan.AddAttribute("candidateTermsCount", candidateTerms.Count.ToString());
+                                        var rankedTerms = await assistStrategy.RankBridgeTermsAsync(request.Query, candidateTerms, 2, gateCts.Token);
+                                        var hop1Query = string.Join(" ", rankedTerms.Select(t => t.Term));
+                                        bridgeSpan.AddAttribute("selectedCount", rankedTerms.Count.ToString());
+
+                                        if (!string.IsNullOrWhiteSpace(hop1Query))
+                                        {
+                                            using var hop1Span = TimingScope.Begin("kb.recall.hop1", SpanCategory.Io, "多跳 Hop1 词法补漏");
+                                            hop1Span.AddAttribute("kbId", kbId);
+                                            var hop1Snapshot = await lease.Store.RecallAsync(new RecallRequest(
+                                                Query: hop1Query,
+                                                TopK: Math.Min(20, topKCandidate),
+                                                QueryVector: null,
+                                                UseLexicalTokenizer: true,
+                                                AllowDegrade: true,
+                                                ConnectorId: request.ConnectorId,
+                                                Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
+                                                DocumentIds: documentIds,
+                                                PathPrefix: documentIds == null ? null : request.PathPrefix,
+                                                VectorOnly: false,
+                                                MetadataFilter: metadataFilter.IsEmpty ? null : metadataFilter
+                                            ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
+
+                                            if (hop1Snapshot.Items.Count > 0)
+                                            {
+                                                var seenChunks = snapshot.Items.Select(x => x.ChunkId).ToHashSet(StringComparer.Ordinal);
+                                                var mergedItems = new List<RecallItem>(snapshot.Items);
+                                                int added = 0;
+                                                foreach (var h1Item in hop1Snapshot.Items)
+                                                {
+                                                    if (seenChunks.Add(h1Item.ChunkId))
+                                                    {
+                                                        mergedItems.Add(h1Item);
+                                                        added++;
+                                                    }
+                                                }
+                                                hop1Span.AddAttribute("addedCandidates", added.ToString());
+                                                snapshot = snapshot with { Items = mergedItems };
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
+                            {
+                                hop0Span.Fail(ex);
+                                hop0Span.AddAttribute("decision", "fallback");
+                                _multiHopAssistFactory.RecordFailure(assistStrategy.Name, ex);
+                                capture.DegradationCauses.Add(new DegradationCauseDto("cognitive.multihop", "multihop_assist_error", ex.Message, kbId, assistStrategy.Name));
+                            }
+                        }
+                    }
+
                     if (auth != null || documentIds != null)
                     {
                         snapshot = snapshot with
@@ -1382,5 +1468,27 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         // 无明显标点时取中段高信息量片段
         var start = Math.Max(0, (trimmed.Length - 14) / 2);
         return trimmed.Substring(start, Math.Min(14, trimmed.Length - start));
+    }
+
+    private static List<string> ExtractBridgeCandidateTerms(string query, IReadOnlyList<RecallItem> topItems)
+    {
+        var freq = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in topItems)
+        {
+            if (string.IsNullOrWhiteSpace(item.Text)) continue;
+            var segs = item.Text.Split(SubQueryDelimiters, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            foreach (var seg in segs)
+            {
+                if (seg.Length < 2 || seg.Length > 8) continue;
+                if (query.Contains(seg, StringComparison.OrdinalIgnoreCase)) continue;
+                freq[seg] = freq.TryGetValue(seg, out var c) ? c + 1 : 1;
+            }
+        }
+        return freq
+            .OrderByDescending(kv => kv.Value)
+            .ThenByDescending(kv => kv.Key.Length)
+            .Take(6)
+            .Select(kv => kv.Key)
+            .ToList();
     }
 }

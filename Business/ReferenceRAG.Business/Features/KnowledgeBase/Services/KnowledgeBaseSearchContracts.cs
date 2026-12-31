@@ -139,7 +139,8 @@ public sealed record KnowledgeBaseSearchRequest(
     [property: JsonPropertyName("dateFrom")] string? DateFrom = null,
     [property: JsonPropertyName("dateTo")] string? DateTo = null,
     [property: JsonPropertyName("category")] string? Category = null,
-    [property: JsonPropertyName("sourceId")] string? SourceId = null)
+    [property: JsonPropertyName("sourceId")] string? SourceId = null,
+    [property: JsonPropertyName("multiHopAssistProvider")] string? MultiHopAssistProvider = null)
 {
     [JsonIgnore]
     public SearchCaller? Caller { get; init; }
