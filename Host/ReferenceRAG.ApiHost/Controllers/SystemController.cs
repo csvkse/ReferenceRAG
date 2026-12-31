@@ -5,6 +5,7 @@ using System.ServiceProcess;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 
+using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
 
@@ -26,7 +27,7 @@ public class SystemController : ControllerBase
 {
     private readonly MetricsCollector _metricsCollector;
     private readonly AlertService _alertService;
-    private readonly IVectorStore _vectorStore;
+    private readonly ICatalogStore? _catalogStore;
     private readonly ILogger<SystemController> _logger;
     private readonly IHostApplicationLifetime _appLifetime;
     private readonly ReferenceRAG.ApiHost.Features.Logging.Services.IOperationLogStore? _operationLogStore;
@@ -35,14 +36,14 @@ public class SystemController : ControllerBase
     public SystemController(
         MetricsCollector metricsCollector,
         AlertService alertService,
-        IVectorStore vectorStore,
         ILogger<SystemController> logger,
         IHostApplicationLifetime appLifetime,
+        ICatalogStore? catalogStore = null,
         ReferenceRAG.ApiHost.Features.Logging.Services.IOperationLogStore? operationLogStore = null)
     {
         _metricsCollector = metricsCollector;
         _alertService = alertService;
-        _vectorStore = vectorStore;
+        _catalogStore = catalogStore;
         _logger = logger;
         _appLifetime = appLifetime;
         _operationLogStore = operationLogStore;
@@ -182,8 +183,11 @@ public class SystemController : ControllerBase
     {
         try
         {
-            // 检查数据库连接
-            var files = await _vectorStore.GetAllFilesAsync();
+            // 检查 v2 目录库连接
+            if (_catalogStore != null)
+            {
+                await _catalogStore.ListKnowledgeBasesAsync();
+            }
 
             return Ok(new
             {

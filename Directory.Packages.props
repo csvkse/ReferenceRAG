@@ -42,8 +42,6 @@
     <PackageVersion Include="BERTTokenizers" Version="1.2.0" />
     <PackageVersion Include="System.Numerics.Tensors" Version="10.0.14" />
     <PackageVersion Include="Tokenizers.HuggingFace" Version="3.23.1" />
-    <!-- Storage 专用 -->
-    <PackageVersion Include="Microsoft.SemanticKernel.Connectors.SqliteVec" Version="1.74.0-preview" />
     <!-- Service 专用 -->
     <PackageVersion Include="Microsoft.Extensions.AI" Version="10.10.0" />
     <PackageVersion Include="Microsoft.Extensions.AI.OpenAI" Version="10.10.0" />

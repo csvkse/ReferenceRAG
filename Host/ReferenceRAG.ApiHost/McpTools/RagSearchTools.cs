@@ -40,24 +40,39 @@ public class RagSearchTools
         [Description("检索模式：auto (默认，自动决策)、hybrid (混合检索)、semantic (语义检索)、lexical (精确词法)")] string mode = "auto",
         [Description("返回结果数量，默认 5，建议 1-20，上限 50")] int topK = 5,
         [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null,
-        [Description("仅在指定文档内检索。JSON 数组字符串，如 [\"d001\"]，最多 32 个，必须同时指定一个 knowledgeBaseId")] string? documentIds = null)
-        => SearchAsync(nameof(KnowledgeSearch), query, topK, knowledgeBaseIds, mode: mode, documentIds: documentIds);
+        [Description("仅在指定文档内检索。JSON 数组字符串，如 [\"d001\"]，最多 32 个，必须同时指定一个 knowledgeBaseId")] string? documentIds = null,
+        [Description("起始日期（含），支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳")] string? dateFrom = null,
+        [Description("截止日期（含），纯日期 YYYY-MM-DD 自动展开至当日 23:59:59.999Z")] string? dateTo = null,
+        [Description("文档 Frontmatter 分类精确匹配（忽略大小写，最大 128 字符）")] string? category = null,
+        [Description("文档 Frontmatter source_id 精确匹配（忽略大小写，最大 128 字符）")] string? sourceId = null)
+        => SearchAsync(nameof(KnowledgeSearch), query, topK, knowledgeBaseIds, mode: mode, documentIds: documentIds,
+            dateFrom: dateFrom, dateTo: dateTo, category: category, sourceId: sourceId);
 
     [McpServerTool(Title = "词法检索（知识库）")]
     [Description("知识库语义检索（免向量词法）。推荐使用 knowledge_search(mode='lexical')。")]
     public Task<string> LexicalSearch(
         [Description("关键词或查询文本（必填）")] string query,
         [Description("返回结果数量，默认 5，上限 50")] int topK = 5,
-        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null)
-        => SearchAsync(nameof(LexicalSearch), query, topK, knowledgeBaseIds, mode: "lexical", legacyUseLexical: true);
+        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null,
+        [Description("起始日期（含），支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳")] string? dateFrom = null,
+        [Description("截止日期（含），纯日期 YYYY-MM-DD 自动展开至当日 23:59:59.999Z")] string? dateTo = null,
+        [Description("文档 Frontmatter 分类精确匹配（忽略大小写，最大 128 字符）")] string? category = null,
+        [Description("文档 Frontmatter source_id 精确匹配（忽略大小写，最大 128 字符）")] string? sourceId = null)
+        => SearchAsync(nameof(LexicalSearch), query, topK, knowledgeBaseIds, mode: "lexical", legacyUseLexical: true,
+            dateFrom: dateFrom, dateTo: dateTo, category: category, sourceId: sourceId);
 
     [McpServerTool(Title = "语义检索（向量）")]
     [Description("知识库语义检索（向量召回）。推荐使用 knowledge_search(mode='semantic')。")]
     public Task<string> SemanticSearch(
         [Description("搜索查询文本（必填），建议补充同义词与中英文术语")] string query,
         [Description("返回结果数量，默认 5，建议 1-20，上限 50")] int topK = 5,
-        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null)
-        => SearchAsync(nameof(SemanticSearch), query, topK, knowledgeBaseIds, mode: "semantic", legacyUseLexical: false);
+        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null,
+        [Description("起始日期（含），支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳")] string? dateFrom = null,
+        [Description("截止日期（含），纯日期 YYYY-MM-DD 自动展开至当日 23:59:59.999Z")] string? dateTo = null,
+        [Description("文档 Frontmatter 分类精确匹配（忽略大小写，最大 128 字符）")] string? category = null,
+        [Description("文档 Frontmatter source_id 精确匹配（忽略大小写，最大 128 字符）")] string? sourceId = null)
+        => SearchAsync(nameof(SemanticSearch), query, topK, knowledgeBaseIds, mode: "semantic", legacyUseLexical: false,
+            dateFrom: dateFrom, dateTo: dateTo, category: category, sourceId: sourceId);
 
     [McpServerTool(Title = "混合检索（向量+词法）")]
     [Description("知识库混合检索（向量 + 词法 RRF 融合）。推荐使用 knowledge_search(mode='hybrid')。")]
@@ -65,8 +80,13 @@ public class RagSearchTools
         [Description("搜索查询文本（必填）")] string query,
         [Description("返回结果数量，默认 5，上限 50")] int topK = 5,
         [Description("是否只走词法通道（跳过向量），默认 false")] bool lexicalOnly = false,
-        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null)
-        => SearchAsync(nameof(HybridSearch), query, topK, knowledgeBaseIds, mode: lexicalOnly ? "lexical" : "hybrid", legacyUseLexical: lexicalOnly);
+        [Description("目标知识库 ID 列表，须为 JSON 数组字符串，如 [\"kb_a\",\"kb_b\"]。留空表示检索所有授权知识库")] string? knowledgeBaseIds = null,
+        [Description("起始日期（含），支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳")] string? dateFrom = null,
+        [Description("截止日期（含），纯日期 YYYY-MM-DD 自动展开至当日 23:59:59.999Z")] string? dateTo = null,
+        [Description("文档 Frontmatter 分类精确匹配（忽略大小写，最大 128 字符）")] string? category = null,
+        [Description("文档 Frontmatter source_id 精确匹配（忽略大小写，最大 128 字符）")] string? sourceId = null)
+        => SearchAsync(nameof(HybridSearch), query, topK, knowledgeBaseIds, mode: lexicalOnly ? "lexical" : "hybrid", legacyUseLexical: lexicalOnly,
+            dateFrom: dateFrom, dateTo: dateTo, category: category, sourceId: sourceId);
 
     [McpServerTool(Title = "批量回读证据正文")]
     [Description("根据检索返回的 citationRef 批量回读已验证证据正文与精确行号范围。支持版本漂移检验。")]
@@ -244,7 +264,7 @@ public class RagSearchTools
 
     private async Task<string> SearchAsync(
         string toolName, string query, int topK, string? knowledgeBaseIds, string mode = "auto", bool? legacyUseLexical = null,
-        string? documentIds = null)
+        string? documentIds = null, string? dateFrom = null, string? dateTo = null, string? category = null, string? sourceId = null)
     {
         using var scope = _serviceProvider.CreateScope();
         if (!McpPermissionGuard.CheckPermission(scope.ServiceProvider, toolName, out var permErr))
@@ -269,6 +289,7 @@ public class RagSearchTools
                 targetDocuments = documentIds == null ? null : McpInputAdapters.ParseStringArray(documentIds, nameof(documentIds));
                 if (targetDocuments != null && targetIds.Count != 1)
                     return Fail("指定 documentIds 时必须指定一个知识库。", McpErrorCodes.InvalidArgument);
+                McpInputAdapters.ParseMetadataFilter(dateFrom, dateTo, category, sourceId);
             }
             catch (McpInputArgumentException ex)
             {
@@ -320,7 +341,11 @@ public class RagSearchTools
                 TopK: effectiveTopK,
                 AllowDegrade: true,
                 UseLexicalTokenizer: useLexical,
-                DocumentIds: targetDocuments)
+                DocumentIds: targetDocuments,
+                DateFrom: dateFrom,
+                DateTo: dateTo,
+                Category: category,
+                SourceId: sourceId)
             {
                 Caller = caller,
                 AuthorizedSourceNames = caller.AuthorizedSourceNames
@@ -371,7 +396,11 @@ public class RagSearchTools
                     endLine = h.EndLine,
                     headingPath = h.HeadingPath,
                     coverage = h.Coverage,
-                    isFloor = h.IsFloor
+                    isFloor = h.IsFloor,
+                    docDateUtc = h.DocDateUtc,
+                    docDateSource = h.DocDateSource,
+                    category = h.Category,
+                    sourceId = h.SourceId
                 }),
                 items = response.Items.Select(i => new
                 {
@@ -388,7 +417,11 @@ public class RagSearchTools
                     endLine = i.EndLine,
                     headingPath = i.HeadingPath,
                     coverage = i.Coverage,
-                    isFloor = i.IsFloor
+                    isFloor = i.IsFloor,
+                    docDateUtc = i.DocDateUtc,
+                    docDateSource = i.DocDateSource,
+                    category = i.Category,
+                    sourceId = i.SourceId
                 })
             });
         }

@@ -58,12 +58,6 @@ api.interceptors.response.use((response) => {
     }
     return Promise.reject(error);
 });
-// AI Query
-export const aiQueryApi = {
-    query: (data, config) => api.post('/ai/query', data, config),
-    drilldown: (data) => api.post('/ai/drill-down', data)
-};
-// Dashboard API removed — use indexApi.getSummary() + sourcesApi.getAll()
 // Sources
 export const sourcesApi = {
     getAll: () => api.get('/Sources'),
@@ -91,20 +85,6 @@ export const indexJobsApi = {
     clearHistory: () => api.delete('/index/jobs/history'),
     getJob: (jobId) => api.get(`/index/jobs/${encodeURIComponent(jobId)}`),
     cancelJob: (jobId) => api.post(`/index/jobs/${encodeURIComponent(jobId)}/cancel`)
-};
-// Index Management — /api/index
-export const indexApi = {
-    getSummary: () => api.get('/index/summary'),
-    getModels: () => api.get('/index/models'),
-    getCurrentModel: () => api.get('/index/models/current'),
-    deleteModel: (modelName) => api.delete(`/index/models/${encodeURIComponent(modelName)}`),
-    deleteAllModels: () => api.delete('/index/models'),
-    deleteAllData: () => api.delete('/index/data'),
-    rebuild: (request) => api.post('/index/rebuild', request || {}),
-    rebuildSource: (sourceName) => api.post(`/index/rebuild/${encodeURIComponent(sourceName)}`),
-    rechunk: (sources) => api.post('/index/rechunk', { sources }),
-    rechunkSource: (sourceName) => api.post(`/index/rechunk/${encodeURIComponent(sourceName)}`),
-    cleanup: () => api.post('/index/cleanup')
 };
 export const settingsApi = {
     get: () => api.get('/Settings'),
@@ -279,17 +259,6 @@ export const openAiCompatApi = {
     embeddings: (data) => api.post('/v1/embeddings', data, { baseURL: '' }),
     rerank: (data) => api.post('/v1/rerank', data, { baseURL: '' }),
     rerankSingle: (data) => api.post('/v1/rerank/single', data, { baseURL: '' })
-};
-// BM25 Index
-export const bm25IndexApi = {
-    // 索引操作
-    indexAll: (kbId) => api.post('/bm25index/index', null, { params: { kbId } }),
-    indexDocument: (chunkId, content) => api.post(`/bm25index/documents/${chunkId}`, { content }),
-    clearIndex: (kbId) => api.delete('/bm25index/index', { params: { kbId } }),
-    // 搜索
-    search: (query, topK, kbId) => api.get('/bm25index/search', { params: { query, topK, kbId } }),
-    // 统计
-    getSummary: (kbId) => api.get('/bm25index/summary', { params: { kbId } })
 };
 // Rerank Test
 export const rerankTestApi = {

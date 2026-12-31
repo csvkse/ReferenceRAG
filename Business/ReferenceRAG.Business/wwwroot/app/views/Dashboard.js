@@ -6,7 +6,7 @@ import { ref, computed, onMounted, onUnmounted, onActivated, h } from 'vue';
 import { useRouter } from 'vue-router';
 import { NTag, NButton, NSpace, NCard, NGrid, NGi, NStatistic, NIcon, NProgress, NList, NListItem, NThing, NText, NDataTable, NDescriptions, NDescriptionsItem, useMessage } from 'naive-ui';
 import { LayersOutline, FolderOutline, DocumentTextOutline, GridOutline, SearchOutline, AddOutline, ChatbubblesOutline } from '@vicons/ionicons5';
-import { knowledgeBasesApi, indexApi } from '/app/api/index.js';
+import { knowledgeBasesApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbModelLabel } from '/shared/kb-label.js';
 import { useIndexStore } from '/app/stores/index.js';
 import { JobCenter } from '/core/jobs/JobCenter.js';
@@ -104,13 +104,7 @@ const component = /*@__PURE__*/ _defineComponent({
         ];
 
         const loadStats = async () => {
-            try {
-                const response = await indexApi.getSummary();
-                stats.value = response.data;
-            }
-            catch (error) {
-                console.warn('加载检索性能数据失败:', error);
-            }
+            stats.value = null;
         };
 
         const loadKnowledgeBases = async (silent = false) => {

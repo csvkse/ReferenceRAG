@@ -45,87 +45,48 @@ public class IndexStatusTools
             return McpResult.Fail(permErr, McpErrorCodes.Forbidden);
         }
 
-        // v2 起索引统计的事实源是各库 kb.db；旧 vectors.db 已停止写入，
-        // 继续读它会返回过期快照（真机实测：25 个工具里唯独这里还报 940）。
+        // v2 单轨架构：索引统计的唯一事实源是各库 kb.db
         var kbService = scope.ServiceProvider.GetService<IKnowledgeBaseService>();
         var kbStorage = scope.ServiceProvider.GetService<IKnowledgeBaseStorageManager>();
-        if (kbService != null && kbStorage != null)
+        if (kbService == null || kbStorage == null)
         {
-            try
-            {
-                // 30s TTL 缓存：逐库 COUNT(*) + AVG(LENGTH(text)) 在 237k 行语料上稳定耗时 1.2–1.5 秒。
-                var stats = await GetStatsCache(scope.ServiceProvider)
-                    .GetIndexStatsAsync(kbService, kbStorage);
-
-                var perKb = new List<object>();
-                int totalChunks = 0, totalVectors = 0, totalDocuments = 0;
-                foreach (var kb in stats)
-                {
-                    totalChunks += kb.ChunkCount;
-                    totalDocuments += kb.DocumentCount;
-                    totalVectors += kb.VectorCount;
-                    perKb.Add(new
-                    {
-                        knowledgeBaseId = kb.KnowledgeBaseId,
-                        name = kb.Name,
-                        chunkCount = kb.ChunkCount,
-                        documentCount = kb.DocumentCount,
-                        vectorCount = kb.VectorCount,
-                        vocabularySize = kb.VocabularySize,
-                        embeddingSpecId = kb.EmbeddingSpecId,
-                        status = kb.ChunkCount > 0 ? "indexed" : "empty"
-                    });
-                }
-
-                return McpResult.Ok(new
-                {
-                    success = true,
-                    knowledgeBaseCount = perKb.Count,
-                    totalChunks,
-                    totalDocuments,
-                    totalVectors,
-                    knowledgeBases = perKb,
-                    lastUpdated = DateTime.UtcNow.ToString("O")
-                });
-            }
-            catch (Exception ex)
-            {
-                return McpResult.FailException(ex);
-            }
+            return McpResult.Fail("知识库服务不可用", McpErrorCodes.InternalError);
         }
-
-        var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
-        var bm25Store = scope.ServiceProvider.GetRequiredService<IBM25Store>();
 
         try
         {
-            var vectorStats = await vectorStore.GetVectorStatsAsync();
-            var totalVectors = vectorStats.Sum(s => s.VectorCount);
+            // 30s TTL 缓存：逐库 COUNT(*) + AVG(LENGTH(text)) 在 237k 行语料上稳定耗时 1.2–1.5 秒。
+            var stats = await GetStatsCache(scope.ServiceProvider)
+                .GetIndexStatsAsync(kbService, kbStorage);
 
-            var bm25Stats = await bm25Store.GetStatsAsync();
+            var perKb = new List<object>();
+            int totalChunks = 0, totalVectors = 0, totalDocuments = 0;
+            foreach (var kb in stats)
+            {
+                totalChunks += kb.ChunkCount;
+                totalDocuments += kb.DocumentCount;
+                totalVectors += kb.VectorCount;
+                perKb.Add(new
+                {
+                    knowledgeBaseId = kb.KnowledgeBaseId,
+                    name = kb.Name,
+                    chunkCount = kb.ChunkCount,
+                    documentCount = kb.DocumentCount,
+                    vectorCount = kb.VectorCount,
+                    vocabularySize = kb.VocabularySize,
+                    embeddingSpecId = kb.EmbeddingSpecId,
+                    status = kb.ChunkCount > 0 ? "indexed" : "empty"
+                });
+            }
 
             return McpResult.Ok(new
             {
                 success = true,
-                vectorIndex = new
-                {
-                    totalVectors = totalVectors,
-                    models = vectorStats.Select(s => new
-                    {
-                        modelName = s.ModelName,
-                        dimension = s.Dimension,
-                        vectorCount = s.VectorCount,
-                        storageMB = Math.Round(s.StorageBytes / 1024.0 / 1024.0, 2)
-                    }),
-                    status = totalVectors > 0 ? "indexed" : "empty"
-                },
-                bm25Index = new
-                {
-                    documentCount = bm25Stats.TotalDocuments,
-                    averageDocLength = Math.Round(bm25Stats.AverageDocLength, 2),
-                    vocabularySize = bm25Stats.VocabularySize,
-                    status = bm25Stats.TotalDocuments > 0 ? "indexed" : "empty"
-                },
+                knowledgeBaseCount = perKb.Count,
+                totalChunks,
+                totalDocuments,
+                totalVectors,
+                knowledgeBases = perKb,
                 lastUpdated = DateTime.UtcNow.ToString("O")
             });
         }
@@ -153,67 +114,31 @@ public class IndexStatusTools
         }
 
         var kbService = scope.ServiceProvider.GetService<IKnowledgeBaseService>();
-        if (!string.IsNullOrWhiteSpace(knowledgeBaseId) && kbService != null)
-        {
-            try
-            {
-                var kbChunk = await kbService.GetChunkByIdAsync(knowledgeBaseId, chunkId);
-                if (kbChunk == null)
-                    return McpResult.Fail($"知识库 {knowledgeBaseId} 中不存在切片 {chunkId}", McpErrorCodes.ChunkNotFound);
-                return McpResult.Ok(new
-                {
-                    success = true,
-                    knowledgeBaseId,
-                    chunk = new
-                    {
-                        id = kbChunk.Id,
-                        documentId = kbChunk.DocumentId,
-                        ordinal = kbChunk.Ordinal,
-                        content = kbChunk.Text.Length > 500 ? kbChunk.Text[..500] + "..." : kbChunk.Text,
-                        startLine = kbChunk.StartLine,
-                        endLine = kbChunk.EndLine,
-                        headingPath = kbChunk.HeadingPath
-                    },
-                    file = new { path = kbChunk.DocumentSourceKey }
-                });
-            }
-            catch (Exception ex)
-            {
-                return McpResult.FailException(ex);
-            }
-        }
-
-        var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
+        if (kbService == null)
+            return McpResult.Fail("知识库服务不可用", McpErrorCodes.InternalError);
+        if (string.IsNullOrWhiteSpace(knowledgeBaseId))
+            return McpResult.Fail("必须提供 knowledgeBaseId", McpErrorCodes.InvalidArgument);
 
         try
         {
-            var chunk = await vectorStore.GetChunkAsync(chunkId);
-            if (chunk == null)
-            {
-                return McpResult.Fail($"Document '{chunkId}' not found", McpErrorCodes.DocumentNotFound);
-            }
-
-            var file = await vectorStore.GetFileAsync(chunk.FileId);
-
+            var kbChunk = await kbService.GetChunkByIdAsync(knowledgeBaseId, chunkId);
+            if (kbChunk == null)
+                return McpResult.Fail($"知识库 {knowledgeBaseId} 中不存在切片 {chunkId}", McpErrorCodes.ChunkNotFound);
             return McpResult.Ok(new
             {
                 success = true,
+                knowledgeBaseId,
                 chunk = new
                 {
-                    id = chunk.Id,
-                    fileId = chunk.FileId,
-                    content = chunk.Content.Length > 500 ? chunk.Content[..500] + "..." : chunk.Content,
-                    startLine = chunk.StartLine,
-                    endLine = chunk.EndLine,
-                    headingPath = chunk.HeadingPath
+                    id = kbChunk.Id,
+                    documentId = kbChunk.DocumentId,
+                    ordinal = kbChunk.Ordinal,
+                    content = kbChunk.Text.Length > 500 ? kbChunk.Text[..500] + "..." : kbChunk.Text,
+                    startLine = kbChunk.StartLine,
+                    endLine = kbChunk.EndLine,
+                    headingPath = kbChunk.HeadingPath
                 },
-                file = file != null ? new
-                {
-                    id = file.Id,
-                    path = file.Path,
-                    title = file.Title,
-                    source = file.Source
-                } : null
+                file = new { path = kbChunk.DocumentSourceKey }
             });
         }
         catch (Exception ex)

@@ -20,33 +20,30 @@ namespace ReferenceRAG.Service.Controllers;
 public class SourcesController : ControllerBase
 {
     private readonly ConfigManager _configManager;
-    private readonly IVectorStore _vectorStore;
-    private readonly IFileIndexPipeline _pipeline;
     private readonly IFileMonitorService _fileMonitor;
     private readonly ILogger<SourcesController> _logger;
     private readonly ICatalogStore? _catalogStore;
     private readonly IKnowledgeBaseService? _kbService;
+    private readonly IKnowledgeBaseStorageManager? _kbStorageManager;
     private readonly ISourceLinkEventPublisher? _eventPublisher;
     private readonly ISourceLinkProjectionCache? _projectionCache;
 
     public SourcesController(
         ConfigManager configManager,
-        IVectorStore vectorStore,
-        IFileIndexPipeline pipeline,
         IFileMonitorService fileMonitor,
         ILogger<SourcesController> logger,
         ICatalogStore? catalogStore = null,
         IKnowledgeBaseService? kbService = null,
+        IKnowledgeBaseStorageManager? kbStorageManager = null,
         ISourceLinkEventPublisher? eventPublisher = null,
         ISourceLinkProjectionCache? projectionCache = null)
     {
         _configManager = configManager;
-        _vectorStore = vectorStore;
-        _pipeline = pipeline;
         _fileMonitor = fileMonitor;
         _logger = logger;
         _catalogStore = catalogStore;
         _kbService = kbService;
+        _kbStorageManager = kbStorageManager;
         _eventPublisher = eventPublisher;
         _projectionCache = projectionCache;
     }
@@ -257,38 +254,17 @@ public class SourcesController : ControllerBase
         }
 
         var config = _configManager.Load();
-        var files = await _vectorStore.GetAllFilesAsync();
-        var fileList = files.ToList();
-
         var sourcesToInclude = enabledOnly
             ? config.Sources.Where(s => s.Enabled).ToList()
             : config.Sources;
 
         var response = new PathsResponse
         {
-            Sources = sourcesToInclude.Select(s =>
+            Sources = sourcesToInclude.Select(s => new SourcePathInfo
             {
-                var sourceFiles = fileList.Where(f => string.Equals(f.Source, s.Name, StringComparison.OrdinalIgnoreCase)).ToList();
-
-                // 从文件路径中提取唯一的文件夹路径
-                var folders = sourceFiles
-                    .Select(f =>
-                    {
-                        // 获取文件的父文件夹路径
-                        var parentFolder = Path.GetDirectoryName(f.Path);
-                        return parentFolder;
-                    })
-                    .Where(p => !string.IsNullOrEmpty(p))
-                    .Distinct()
-                    .OrderBy(p => p)
-                    .ToList();
-
-                return new SourcePathInfo
-                {
-                    Name = s.Name,
-                    RootPath = s.Path,
-                    Folders = folders
-                };
+                Name = s.Name,
+                RootPath = s.Path,
+                Folders = new List<string>()
             }).ToList()
         };
 
@@ -520,21 +496,8 @@ public class SourcesController : ControllerBase
             return Ok(entries);
         }
 
-        // 连接器不在 config.Sources 中，索引侧的 source 字段命名也不保证一致，
-        // 因此只读文件列表直接按目录枚举，避免「源存在但文件为空」的误导。
-        if (connector != null)
-            return Ok(EnumerateConnectorFiles(source, page, pageSize));
-
-        var files = await _vectorStore.GetFilesBySourceAsync(source.Name, page, pageSize);
-        var sourceFiles = files.Select(f => new FileDetail
-        {
-            Path = f.Path,
-            ChunkCount = f.ChunkCount,
-            LastModified = f.ModifiedAt ?? DateTime.MinValue,
-            Hash = f.ContentHash.Length >= 8 ? f.ContentHash[..8] : f.ContentHash
-        }).ToList();
-
-        return Ok(sourceFiles);
+        // 统一按目录枚举文件
+        return Ok(EnumerateConnectorFiles(source, page, pageSize));
     }
 
     /// <summary>
@@ -834,9 +797,6 @@ public class SourcesController : ControllerBase
                 }
             }
 
-            if (deleteData)
-                await _pipeline.DeleteSourceAsync(source.Name);
-
             _configManager.RemoveSource(source.Name);
             _fileMonitor.RemoveSource(source.Name);
             Publish(SourceLinkEventKind.SourceRemoved, source.Path, source.Name,
@@ -1089,43 +1049,39 @@ public class SourcesController : ControllerBase
                 continue;
             }
 
-            var file = await _vectorStore.GetFileByPathAsync(normalizedPath)
-                       ?? await _vectorStore.GetFileByPathAsync(item.Path);
-
-            if (file == null)
+            var (kbDoc, kbChunks, kbName) = await TryFindDocumentInKnowledgeBasesAsync(normalizedPath, item.Path);
+            if (kbDoc == null)
             {
                 results.Add(new FileLinesResult { Path = item.Path, Error = "文件未被索引" });
                 continue;
             }
 
-            var allChunks = await _vectorStore.GetChunksByFileAsync(file.Id);
-
             // 行范围过滤：startLine=0 且 endLine=0 时返回全部
-            var filtered = allChunks.OrderBy(c => c.ChunkOrder);
+            var filtered = kbChunks.OrderBy(c => c.Ordinal);
             var hasRange = item.StartLine > 0 || item.EndLine > 0;
             if (hasRange)
             {
                 var start = item.StartLine > 0 ? item.StartLine : 1;
                 var end = item.EndLine > 0 ? item.EndLine : int.MaxValue;
                 filtered = filtered.Where(c => c.StartLine <= end && c.EndLine >= start)
-                                   .OrderBy(c => c.ChunkOrder);
+                                   .OrderBy(c => c.Ordinal);
             }
 
             results.Add(new FileLinesResult
             {
-                Path = file.Path,
-                Title = file.Title,
-                Source = file.Source,
+                Path = kbDoc.Locator ?? kbDoc.SourceKey,
+                Title = Path.GetFileNameWithoutExtension(kbDoc.SourceKey),
+                Source = kbName ?? string.Empty,
                 RequestedRange = hasRange
                     ? new LineRange { StartLine = item.StartLine, EndLine = item.EndLine }
                     : null,
                 Chunks = filtered.Select(c => new FileChunkItem
                 {
-                    Index = c.ChunkIndex,
-                    HeadingPath = c.HeadingPath,
+                    Index = c.Ordinal,
+                    HeadingPath = c.HeadingPath ?? string.Empty,
                     StartLine = c.StartLine,
                     EndLine = c.EndLine,
-                    Content = c.Content
+                    Content = c.Text
                 }).ToList()
             });
         }
@@ -1169,30 +1125,26 @@ public class SourcesController : ControllerBase
                 continue;
             }
 
-            var file = await _vectorStore.GetFileByPathAsync(normalizedPath)
-                       ?? await _vectorStore.GetFileByPathAsync(rawPath);
-
-            if (file == null)
+            var (kbDoc, kbChunks, kbName) = await TryFindDocumentInKnowledgeBasesAsync(normalizedPath, rawPath);
+            if (kbDoc == null)
             {
                 results.Add(new FileInfoResult { Path = rawPath, Error = "文件未被索引" });
                 continue;
             }
 
-            var chunks = (await _vectorStore.GetChunksByFileAsync(file.Id))
-                .OrderBy(c => c.ChunkOrder)
-                .ToList();
+            var chunks = kbChunks.OrderBy(c => c.Ordinal).ToList();
 
             results.Add(new FileInfoResult
             {
-                Path = file.Path,
-                Title = file.Title,
-                Source = file.Source,
+                Path = kbDoc.Locator ?? kbDoc.SourceKey,
+                Title = Path.GetFileNameWithoutExtension(kbDoc.SourceKey),
+                Source = kbName ?? string.Empty,
                 TotalChunks = chunks.Count,
                 TotalLines = chunks.Count > 0 ? chunks.Max(c => c.EndLine) : 0,
                 Sections = chunks.Select(c => new FileSectionItem
                 {
-                    Index = c.ChunkIndex,
-                    HeadingPath = c.HeadingPath,
+                    Index = c.Ordinal,
+                    HeadingPath = c.HeadingPath ?? string.Empty,
                     StartLine = c.StartLine,
                     EndLine = c.EndLine
                 }).ToList()
@@ -1200,6 +1152,32 @@ public class SourcesController : ControllerBase
         }
 
         return Ok(new FilesInfoResponse { Results = results });
+    }
+
+    private async Task<(KnowledgeBaseDocumentRecord? Doc, IReadOnlyList<KnowledgeBaseChunkRecord> Chunks, string? KbName)> TryFindDocumentInKnowledgeBasesAsync(
+        string normalizedPath, string rawPath)
+    {
+        if (_kbService == null || _kbStorageManager == null)
+            return (null, Array.Empty<KnowledgeBaseChunkRecord>(), null);
+
+        var fileName = Path.GetFileName(normalizedPath);
+        var normSlash = normalizedPath.Replace('\\', '/');
+        var kbs = await _kbService.ListKnowledgeBasesAsync();
+        foreach (var kb in kbs)
+        {
+            var (docs, _) = await _kbService.GetDocumentsAsync(kb.Id, page: 1, pageSize: 20, search: fileName);
+            var hit = docs.FirstOrDefault(d =>
+                string.Equals(d.Locator, normalizedPath, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(d.Locator?.Replace('\\', '/'), normSlash, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(d.SourceKey, rawPath, StringComparison.OrdinalIgnoreCase));
+            if (hit == null || !await _kbStorageManager.ExistsAsync(kb.Id)) continue;
+
+            await using var lease = await _kbStorageManager.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly);
+            var (chunks, _) = await lease.Store.GetChunksAsync(documentId: hit.Id, page: 1, pageSize: 2000);
+            return (hit, chunks, kb.Name);
+        }
+
+        return (null, Array.Empty<KnowledgeBaseChunkRecord>(), null);
     }
 
     private static bool MatchesPattern(string filePath, string pattern)

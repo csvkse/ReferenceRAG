@@ -18,60 +18,7 @@ public static class StorageExtensions
 {
     public static IServiceCollection AddRagStorage(this IServiceCollection services)
     {
-        // VectorStore: vectors.db（含 files / chunks / vec_* 表）
-        services.AddSingleton<SharedSqliteConnection>(sp =>
-        {
-            var cfg = sp.GetRequiredService<ConfigManager>().Load();
-            var dbPath = Path.Combine(cfg.DataPath ?? "data", "vectors.db");
-            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-            return new SharedSqliteConnection(dbPath);
-        });
-
-        services.AddSingleton<IVectorStore>(sp =>
-            new SqliteVectorStore(sp.GetRequiredService<SharedSqliteConnection>()));
-
-        services.AddSingleton<IDocumentStore>(sp =>
-            (IDocumentStore)sp.GetRequiredService<IVectorStore>());
-
-        services.AddSingleton<LexicalIndexCoordinator>(sp =>
-        {
-            var cfg = sp.GetRequiredService<ConfigManager>().Load();
-            var dataPath = cfg.DataPath ?? "data";
-            Directory.CreateDirectory(dataPath);
-            var coordinator = new LexicalIndexCoordinator(
-                Path.Combine(dataPath, "vectors.db"), Path.Combine(dataPath, "bm25.db"));
-            try
-            {
-                coordinator.RecoverAsync().GetAwaiter().GetResult();
-                return coordinator;
-            }
-            catch
-            {
-                coordinator.DisposeAsync().AsTask().GetAwaiter().GetResult();
-                throw;
-            }
-        });
-
-        // BM25Store: bm25.db（独立连接+锁，重建时不阻塞向量检索）
-        services.AddSingleton<IBM25Store>(sp =>
-        {
-            var cfg = sp.GetRequiredService<ConfigManager>().Load();
-            var dbPath = Path.Combine(cfg.DataPath ?? "data", "bm25.db");
-            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-            return new Fts5BM25Store(dbPath);
-        });
-
-        services.AddSingleton<IScopedLexicalStore>(sp =>
-            (IScopedLexicalStore)sp.GetRequiredService<IBM25Store>());
-
-        // GraphStore: graph.db（独立连接+锁，图谱重建时不阻塞向量检索）
-        services.AddSingleton<IGraphStore>(sp =>
-        {
-            var cfg = sp.GetRequiredService<ConfigManager>().Load();
-            var dbPath = Path.Combine(cfg.DataPath ?? "data", "graph.db");
-            Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
-            return new SqliteGraphStore(dbPath);
-        });
+        // v2 单轨架构：不再创建/挂载旧单库 vectors.db / bm25.db / graph.db 与 LexicalIndexCoordinator
 
         // QueryStats: query_stats.db（查询统计持久化属于存储层）
         services.AddSingleton<IQueryStatsService>(sp =>
@@ -96,9 +43,8 @@ public static class StorageExtensions
         // FileReaderService: 流式行范围读取与 Markdown 大纲状态机
         services.AddSingleton<IFileReaderService>(sp =>
         {
-            var vectorStore = sp.GetService<IVectorStore>();
             var logger = sp.GetService<ILogger<FileReaderService>>();
-            return new FileReaderService(vectorStore, logger);
+            return new FileReaderService(logger);
         });
 
         // FileSearchEngine: Agent 级文件高效关键字与正则搜索引擎

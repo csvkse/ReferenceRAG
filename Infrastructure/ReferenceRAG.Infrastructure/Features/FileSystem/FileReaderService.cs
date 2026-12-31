@@ -21,13 +21,11 @@ public sealed partial class FileReaderService : IFileReaderService
 {
     private const int MaxLineChars = 65536; // 单行字符上限 64KB，防止极端压缩文件引发内存风暴
     private const int MaxAllowedReadLines = 2000; // 单次读取最大安全行数
-    private readonly IVectorStore? _vectorStore;
     private readonly ILogger<FileReaderService>? _logger;
     private static readonly ConcurrentDictionary<string, (DateTime ModifiedUtc, string[] Lines)> _structuredDocCache = new(StringComparer.OrdinalIgnoreCase);
 
-    public FileReaderService(IVectorStore? vectorStore = null, ILogger<FileReaderService>? logger = null)
+    public FileReaderService(ILogger<FileReaderService>? logger = null)
     {
-        _vectorStore = vectorStore;
         _logger = logger;
     }
 
@@ -368,22 +366,9 @@ public sealed partial class FileReaderService : IFileReaderService
         // 换行符类型研判
         var lineEnding = (crlfCount > 0 && lfOnlyCount > 0) ? "Mixed" : (crlfCount > 0 ? "CRLF" : "LF");
 
-        // 联动 RAG 向量知识库分块统计
+        // v2 单轨架构下不再查询已移除的旧单库 vectors.db
         int? ragChunkCount = null;
         DateTime? ragLastIndexed = null;
-        if (_vectorStore != null)
-        {
-            try
-            {
-                var fileRecord = await _vectorStore.GetFileByPathAsync(normalizedPath, ct);
-                if (fileRecord != null)
-                {
-                    ragChunkCount = fileRecord.ChunkCount;
-                    ragLastIndexed = fileRecord.IndexedAt;
-                }
-            }
-            catch { /* 忽略向量库查询瞬态异常 */ }
-        }
 
         return new FileMetadataResult(
             Path: normalizedPath,

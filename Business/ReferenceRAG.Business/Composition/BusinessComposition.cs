@@ -14,12 +14,8 @@ public static class BusinessComposition
     {
         services.AddSingleton<ConfigManager>();
         services.AddSingleton<ReferenceRAG.Infrastructure.Features.Database.DataDirectoryLease>();
-        var options = new HybridSearchOptions();
-        configuration.GetSection("HybridSearch").Bind(options);
-        try { options.Validate(); }
-        catch (Exception ex) { Console.WriteLine($"Invalid HybridSearch configuration: {ex.Message}"); options = new(); }
         services.AddRagStorage().AddChunking().AddModelManagement().AddFileMonitor()
-            .AddSearch(options).AddIndexingPipeline();
+            .AddSearch().AddIndexingPipeline();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.ScopedAiAnalysisWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.KbSyncWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.BookPipelineWorkflowHandler>();
@@ -30,11 +26,6 @@ public static class BusinessComposition
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.DomainAnalysisWorkflowHandler>();
         services.AddSingleton<ReferenceRAG.Business.Features.Workflows.ISeededLinkageService, ReferenceRAG.Business.Features.Workflows.SeededLinkageService>();
         services.AddSingleton<ReferenceRAG.Core.Features.Workflows.IWorkflowHandler, ReferenceRAG.Business.Features.Workflows.SeededLinkageWorkflowHandler>();
-        services.AddSingleton<IndexService>();
-        services.AddHostedService(sp => sp.GetRequiredService<IndexService>());
-        services.AddHostedService<AutoIndexService>();
-        services.AddHostedService<StartupSyncService>();
-        services.AddHostedService<OrphanCleanupService>();
         services.AddHttpClient();
         services.AddSingleton<MafChatService>();
         services.AddSingleton<IOcrEngineAdapter, LocalVlmOcrAdapter>();

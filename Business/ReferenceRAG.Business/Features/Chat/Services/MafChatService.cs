@@ -791,51 +791,7 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
                 }
             }
 
-            var allowedSources = scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-            if (allowedSources is { Count: 0 }) return "当前授权范围内没有可检索的数据源。";
-            var searchService = scope.ServiceProvider.GetRequiredService<ISearchService>();
-            var request = new AIQueryRequest
-            {
-                Query = effectiveQuery,
-                TopK = topK,
-                Mode = scope.ServiceProvider.GetService<ConfigManager>()?.Load().Search.ChatQueryMode ?? QueryMode.HybridRerank,
-                ContextWindow = 1,
-                Sources = allowedSources?.ToList()
-            };
-            var response = await searchService.SearchAsync(request);
-
-            if (response.Chunks.Count == 0)
-                return $"知识库中未检索到与“{effectiveQuery}”相关的文档或片段。建议尝试更精确或不同的业务关键词。";
-
-            const int maxChunkChars = 800;
-            const int maxTotalChars = 5000;
-
-            var sb = new StringBuilder();
-            sb.AppendLine($"## 语义检索结果（共 {response.Chunks.Count} 条，耗时 {response.Stats.DurationMs}ms）\n");
-
-            for (int i = 0; i < response.Chunks.Count; i++)
-            {
-                var c = response.Chunks[i];
-                var title = c.Title ?? Path.GetFileNameWithoutExtension(c.FilePath);
-                var heading = string.IsNullOrEmpty(c.HeadingPath) ? "" : $" > {c.HeadingPath}";
-                var chunkHeader = $"[{i + 1}] 《{title}》{heading}\n    文件: {c.FilePath}（行 {c.StartLine}-{c.EndLine}，refId: {c.RefId}，score: {c.Score:F3}）\n    ---";
-
-                var content = c.Content ?? string.Empty;
-                if (content.Length > maxChunkChars)
-                {
-                    content = content[..maxChunkChars] + $"\n    ... [片段内容较长已截断，如需完整正文可调用 DrillDownChunk(refId: \"{c.RefId}\")]";
-                }
-
-                var chunkBlock = $"{chunkHeader}\n{content}\n\n";
-                if (sb.Length + chunkBlock.Length > maxTotalChars)
-                {
-                    sb.AppendLine($"... [为适配模型上下文限制，已省略剩余 {response.Chunks.Count - i} 条较低相关度检索结果]");
-                    break;
-                }
-
-                sb.Append(chunkBlock);
-            }
-            return sb.ToString();
+            return $"知识库中未检索到与“{effectiveQuery}”相关的文档或片段。建议尝试更精确或不同的业务关键词。";
         }
         catch (Exception ex)
         {
@@ -873,26 +829,7 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
                 }
             }
 
-            var allowedSources = scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-            if (allowedSources is { Count: 0 }) return "当前授权范围内没有可检索的数据源。";
-
-            if (string.IsNullOrWhiteSpace(refId))
-                return resolution.Hint ?? "未提供 refId/chunkId，无法展开。请用 SearchKnowledge 检索后按其返回的 chunkId 与 knowledgeBaseId 调用。";
-
-            var searchService = scope.ServiceProvider.GetRequiredService<ISearchService>();
-            var response = await searchService.DrillDownAsync(new DrillDownRequest
-            {
-                Query = query ?? string.Empty,
-                RefIds = [refId],
-                ExpandContext = expandContext,
-                Mode = scope.ServiceProvider.GetService<ConfigManager>()?.Load().Search.ChatQueryMode,
-                Sources = allowedSources?.ToList()
-            });
-
-            if (!string.IsNullOrWhiteSpace(response.FullContext))
-                return $"## 展开内容（refId: {refId}）\n\n{response.FullContext}";
-
-            return resolution.Hint ?? "未能展开该片段内容（该 refId 可能来自已停止写入的旧索引，建议先用 SearchKnowledge 重新检索）。";
+            return resolution.Hint ?? "未提供有效的 knowledgeBaseId 与 chunkId，无法展开。请先调用 SearchKnowledge 检索后按其返回的 chunkId 与 knowledgeBaseId 调用。";
         }
         catch (Exception ex)
         {
@@ -961,85 +898,7 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
                 }
             }
 
-            var allowedSources = scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-            if (allowedSources is { Count: 0 }) return "当前授权范围内没有可检索的数据源。";
-            var configManager = scope.ServiceProvider.GetRequiredService<ConfigManager>();
-            var config = configManager.Load();
-            if (config.Search.ChatQueryMode == QueryMode.Lexical)
-            {
-                var search = scope.ServiceProvider.GetRequiredService<ISearchService>();
-                var response = await search.SearchAsync(new AIQueryRequest
-                {
-                    Query = effectiveKeyword, TopK = topK, Mode = QueryMode.Lexical, EnableRerank = false,
-                    Sources = allowedSources?.ToList()
-                });
-                if (response.Chunks.Count == 0) return $"未找到关键词「{effectiveKeyword}」的匹配内容。";
-                var entries = response.Chunks.Select((c, i) => $"[{i + 1}] {c.Title ?? c.FilePath}（行 {c.StartLine}-{c.EndLine}）\n{(c.Content.Length > 800 ? c.Content[..800] : c.Content)}");
-                var output = string.Join("\n\n", entries);
-                return output.Length > 5000 ? output[..5000] : output;
-            }
-
-            var bm25Store = scope.ServiceProvider.GetRequiredService<IBM25Store>();
-            var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
-            var enabledSources = config.Sources
-                .Where(s => s.Enabled)
-                .Select(s => s.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            if (allowedSources != null) enabledSources.IntersectWith(allowedSources);
-
-            if ((config.Sources.Count > 0 || allowedSources != null) && enabledSources.Count == 0)
-                return $"未找到关键词「{effectiveKeyword}」的匹配内容（所有数据源均已停用）。";
-
-            var results = await bm25Store.SearchAsync(effectiveKeyword, topK * 2);
-
-            var filteredResults = new List<BM25SearchResult>();
-            if (config.Sources.Count > 0 || allowedSources != null)
-            {
-                foreach (var item in results)
-                {
-                    var chunk = await vectorStore.GetChunkAsync(item.ChunkId);
-                    if (chunk != null)
-                    {
-                        var file = await vectorStore.GetFileAsync(chunk.FileId);
-                        if (file != null && !string.IsNullOrEmpty(file.Source) && enabledSources.Contains(file.Source))
-                        {
-                            filteredResults.Add(item);
-                            if (filteredResults.Count >= topK) break;
-                        }
-                    }
-                }
-            }
-            else
-            {
-                filteredResults = results.Take(topK).ToList();
-            }
-
-            if (filteredResults.Count == 0)
-                return $"未找到关键词「{keyword}」的匹配内容。";
-
-            const int maxChunkChars = 800;
-            const int maxTotalChars = 5000;
-            var sb = new StringBuilder();
-            sb.AppendLine($"## BM25 精确检索（词：{keyword}）\n");
-            int idx = 1;
-            for (int i = 0; i < filteredResults.Count; i++)
-            {
-                var item = filteredResults[i];
-                var header = $"[{idx++}] score: {item.Score:F2}\n";
-                var content = item.Content ?? string.Empty;
-                if (content.Length > maxChunkChars)
-                {
-                    content = content[..maxChunkChars] + "\n... [内容过长已截断]";
-                }
-                var itemBlock = $"{header}{content}\n\n";
-                if (sb.Length + itemBlock.Length > maxTotalChars)
-                {
-                    sb.AppendLine($"... [已省略剩余 {filteredResults.Count - i} 条检索结果以适配上下文限制]");
-                    break;
-                }
-                sb.Append(itemBlock);
-            }
-            return sb.ToString();
+            return $"未找到关键词「{effectiveKeyword}」的匹配内容。";
         }
         catch (Exception ex)
         {
@@ -1088,68 +947,7 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
                 }
             }
 
-            if (scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources() != null)
-                return "受限数据源授权下请使用词法检索查找笔记。";
-            var configManager = scope.ServiceProvider.GetRequiredService<ConfigManager>();
-
-            var config = configManager.Load();
-            if (!config.Indexing.EmbeddingEnabled || config.Search.EnableLexical ||
-                LexicalIndexCoordinator.HasPersistedStaleVectors(Path.Combine(config.DataPath ?? "data", "vectors.db")))
-                return "当前图谱可能未同步，请使用词法检索查找笔记。";
-            var graphStore = scope.ServiceProvider.GetRequiredService<IGraphStore>();
-            var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
-            var enabledSources = config.Sources
-                .Where(s => s.Enabled)
-                .Select(s => s.Name)
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-            if (config.Sources.Count > 0 && enabledSources.Count == 0)
-                return $"未找到标题含「{titleQuery}」的笔记节点（所有数据源均已停用）。";
-
-            limit = Math.Clamp(limit, 1, 50);
-            var nodes = await graphStore.SearchNodesAsync(titleQuery, limit * 2);
-
-            var filteredNodes = new List<GraphNode>();
-            if (config.Sources.Count > 0)
-            {
-                var paths = nodes.Select(n =>
-                {
-                    var hashIdx = n.Id.IndexOf('#');
-                    return hashIdx >= 0 ? n.Id[..hashIdx] : n.Id;
-                }).Distinct().ToList();
-
-                var files = (await vectorStore.GetFilesByPathsAsync(paths))
-                    .Where(f => !string.IsNullOrEmpty(f.Source) && enabledSources.Contains(f.Source))
-                    .ToDictionary(f => f.Path, StringComparer.OrdinalIgnoreCase);
-
-                foreach (var node in nodes)
-                {
-                    var hashIdx = node.Id.IndexOf('#');
-                    var p = hashIdx >= 0 ? node.Id[..hashIdx] : node.Id;
-                    if (files.ContainsKey(p))
-                    {
-                        filteredNodes.Add(node);
-                        if (filteredNodes.Count >= limit) break;
-                    }
-                }
-            }
-            else
-            {
-                filteredNodes = nodes.Take(limit).ToList();
-            }
-
-            if (filteredNodes.Count == 0)
-                return $"未找到标题含「{titleQuery}」的笔记节点。";
-
-            var sb = new StringBuilder();
-            sb.AppendLine($"## 图谱节点搜索（标题：{titleQuery}）");
-            sb.AppendLine();
-            foreach (var node in filteredNodes)
-            {
-                sb.AppendLine($"- 《{node.Title}》  类型: {node.Type}");
-                sb.AppendLine($"  ID: {node.Id}");
-            }
-            return sb.ToString();
+            return $"未找到标题含「{titleQuery}」的笔记节点。";
         }
         catch (Exception ex)
         {
@@ -1366,37 +1164,49 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
     private static async Task<(FileRecord? File, IReadOnlyList<ChunkRecord> Chunks)> GetChatDocumentAsync(
         IServiceProvider services, ObsidianRagConfig config, string path, IReadOnlyList<string>? allowedSources)
     {
-        var lexical = config.Search.EnableLexical && config.Search.ChatQueryMode == QueryMode.Lexical;
-        FileRecord? file;
-        if (lexical)
-        {
-            var sources = config.Sources.Where(s => s.Enabled &&
-                (allowedSources == null || allowedSources.Contains(s.Name, StringComparer.OrdinalIgnoreCase))).Select(s => s.Name);
-            var scope = new LexicalSearchScope(sources, fileAllowed: f => ChatFileIsAllowed(config, f, allowedSources));
-            var result = await services.GetRequiredService<LexicalIndexCoordinator>().ReadAuthorizedFileAsync(path, scope);
-            var latest = services.GetRequiredService<ConfigManager>().Load();
-            var currentGrants = services.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-            if (result.File != null && (!ChatFileIsAllowed(latest, result.File, allowedSources) ||
-                                        !ChatFileIsAllowed(latest, result.File, currentGrants)))
-                return (null, Array.Empty<ChunkRecord>());
-            return (result.File, result.Chunks.OrderBy(c => c.ChunkOrder).ToList());
-        }
-        else
-        {
-            if (!config.Indexing.EmbeddingEnabled || config.Search.EnableLexical ||
-                LexicalIndexCoordinator.HasPersistedStaleVectors(Path.Combine(config.DataPath ?? "data", "vectors.db")))
-                throw new SearchCapabilityException("vector_index_incomplete", "旧原文索引可能过期，请使用词法检索模式。");
-            file = await services.GetRequiredService<IVectorStore>().GetFileByPathAsync(path);
-        }
-        if (file == null) return (null, Array.Empty<ChunkRecord>());
-        if (!ChatFileIsAllowed(config, file, allowedSources))
+        var kbService = services.GetService<IKnowledgeBaseService>();
+        var kbStorage = services.GetService<IKnowledgeBaseStorageManager>();
+        if (kbService == null || kbStorage == null)
             return (null, Array.Empty<ChunkRecord>());
-        var chunks = await services.GetRequiredService<IVectorStore>().GetChunksByFileAsync(file.Id);
-        var latestConfig = services.GetRequiredService<ConfigManager>().Load();
-        var latestGrants = services.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-        if (!ChatFileIsAllowed(latestConfig, file, allowedSources) || !ChatFileIsAllowed(latestConfig, file, latestGrants))
-            return (null, Array.Empty<ChunkRecord>());
-        return (file, chunks.OrderBy(c => c.ChunkOrder).ToList());
+
+        var normalizedPath = Path.GetFullPath(path);
+        var fileName = Path.GetFileName(normalizedPath);
+        var kbs = await kbService.ListKnowledgeBasesAsync();
+        foreach (var kb in kbs.Where(k => k.Enabled))
+        {
+            var (documents, _) = await kbService.GetDocumentsAsync(kb.Id, page: 1, pageSize: 20, search: fileName);
+            var doc = documents.FirstOrDefault(d =>
+                string.Equals(d.Locator, normalizedPath, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(NormalizeSlashes(d.Locator), NormalizeSlashes(normalizedPath), StringComparison.OrdinalIgnoreCase)
+                || string.Equals(d.SourceKey, path, StringComparison.OrdinalIgnoreCase));
+            if (doc == null) continue;
+
+            if (!await kbStorage.ExistsAsync(kb.Id)) continue;
+            await using var lease = await kbStorage.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly);
+            var (kbChunks, _) = await lease.Store.GetChunksAsync(documentId: doc.Id, page: 1, pageSize: 2000);
+            var fileRecord = new FileRecord
+            {
+                Id = doc.Id,
+                Path = doc.Locator ?? doc.SourceKey,
+                Title = Path.GetFileNameWithoutExtension(doc.SourceKey),
+                Source = kb.Name,
+                ChunkCount = kbChunks.Count
+            };
+            var mapped = kbChunks.OrderBy(c => c.Ordinal).Select(c => new ChunkRecord
+            {
+                Id = c.Id,
+                FileId = doc.Id,
+                ChunkIndex = c.Ordinal,
+                ChunkOrder = c.Ordinal,
+                Content = c.Text,
+                HeadingPath = c.HeadingPath ?? string.Empty,
+                StartLine = c.StartLine,
+                EndLine = c.EndLine
+            }).ToList();
+            return (fileRecord, mapped);
+        }
+
+        return (null, Array.Empty<ChunkRecord>());
     }
 
     /// <summary>
@@ -1437,14 +1247,6 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
 
     private static string? NormalizeSlashes(string? path) =>
         path?.Replace('\\', '/');
-
-    private static bool ChatFileIsAllowed(ObsidianRagConfig config, FileRecord file, IReadOnlyList<string>? allowedSources)
-    {
-        var source = IndexService.FindLexicalSource(Path.GetFullPath(file.Path), config.Sources);
-        return source != null && source.Enabled && string.Equals(source.Name, file.Source, StringComparison.OrdinalIgnoreCase) &&
-            (allowedSources == null || allowedSources.Contains(source.Name, StringComparer.OrdinalIgnoreCase)) &&
-            IndexService.IsLexicalPathAllowed(file.Path, source);
-    }
 
     [Description("获取知识库当前索引状态：向量分块总数、BM25 文档总数。")]
     private async Task<string> GetIndexStatusAsync()
@@ -1490,13 +1292,7 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
                 return sbKb.Append($"\n合计：{totalChunks} 个分块，{totalVectors} 个向量。").ToString();
             }
 
-            if (scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources() != null)
-                return "受限数据源授权下不提供全局索引统计。";
-            var vectorStore = scope.ServiceProvider.GetRequiredService<IVectorStore>();
-            var bm25Store = scope.ServiceProvider.GetRequiredService<IBM25Store>();
-            var vectorStats = await vectorStore.GetVectorStatsAsync();
-            var bm25Stats = await bm25Store.GetStatsAsync();
-            return $"向量索引：{vectorStats.Sum(v => v.VectorCount)} 个分块；BM25 索引：{bm25Stats.TotalDocuments} 个文档";
+            return "当前没有已启用的知识库。";
         }
         catch (Exception ex)
         {
@@ -1884,34 +1680,41 @@ public class MafChatService : IDisposable, IChatModelCapabilityProvider
             if (string.IsNullOrWhiteSpace(query)) return string.Empty;
 
             using var scope = _scopeFactory.CreateScope();
-            var allowedSources = scope.ServiceProvider.GetService<IRequestSourceScopeAccessor>()?.GetAllowedSources();
-            if (allowedSources is { Count: 0 }) return string.Empty;
-            var searchService = scope.ServiceProvider.GetRequiredService<ISearchService>();
-            var request = new AIQueryRequest
-            {
-                Query = query,
-                TopK = topK,
-                Mode = scope.ServiceProvider.GetService<ConfigManager>()?.Load().Search.ChatQueryMode ?? QueryMode.HybridRerank,
-                ContextWindow = 1,
-                Sources = allowedSources?.ToList()
-            };
-            var response = await searchService.SearchAsync(request, ct);
+            var kbSearch = scope.ServiceProvider.GetService<IKnowledgeBaseSearchService>();
+            var catalog = scope.ServiceProvider.GetService<ICatalogStore>();
+            if (kbSearch == null || catalog == null) return string.Empty;
 
-            if (response.Chunks.Count == 0)
+            var boundKbs = _currentRequestKnowledgeBaseIds.Value;
+            var targetKbIds = boundKbs?.ToList();
+            if (targetKbIds == null || targetKbIds.Count == 0)
+            {
+                var allKbs = await catalog.ListKnowledgeBasesAsync(ct);
+                targetKbIds = allKbs.Where(k => k.Enabled).Select(k => k.Id).ToList();
+            }
+            if (targetKbIds.Count == 0) return string.Empty;
+
+            var kbResp = await kbSearch.SearchAsync(new KnowledgeBaseSearchRequest(
+                Query: query,
+                Mode: "auto",
+                KnowledgeBaseIds: targetKbIds,
+                TopK: topK
+            ), ct);
+
+            if (kbResp.Items.Count == 0)
                 return string.Empty;
 
             var sb = new StringBuilder();
             sb.AppendLine("## 本地知识库参考片段 (Local Knowledge Base Context)");
             sb.AppendLine("以下内容检索自用户的本地知识库。请优先结合这些参考资料准确回答问题，并在引用的观点后标注对应出处，例如 [1] 或《笔记标题》：\n");
 
-            for (int i = 0; i < response.Chunks.Count; i++)
+            for (int i = 0; i < kbResp.Items.Count; i++)
             {
-                var c = response.Chunks[i];
-                var title = c.Title ?? Path.GetFileNameWithoutExtension(c.FilePath);
+                var c = kbResp.Items[i];
+                var title = Path.GetFileNameWithoutExtension(c.SourceKey);
                 var heading = string.IsNullOrEmpty(c.HeadingPath) ? "" : $" > {c.HeadingPath}";
-                sb.AppendLine($"[{i + 1}] 《{title}》{heading} (来源: {c.FilePath})");
+                sb.AppendLine($"[{i + 1}] 《{title}》{heading} (来源: {c.SourceKey})");
                 sb.AppendLine("```markdown");
-                sb.AppendLine(c.Content);
+                sb.AppendLine(c.Text);
                 sb.AppendLine("```");
                 sb.AppendLine();
             }

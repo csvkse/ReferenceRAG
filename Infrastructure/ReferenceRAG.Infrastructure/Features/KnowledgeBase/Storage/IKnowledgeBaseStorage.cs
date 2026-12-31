@@ -123,7 +123,8 @@ public interface IKnowledgeBaseStore
         CancellationToken ct = default,
         string? name = null,
         DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
-        Func<string, string, string?, bool>? authorizeDocument = null);
+        Func<string, string, string?, bool>? authorizeDocument = null,
+        ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DocumentMetadataFilter? metadataFilter = null);
 
     Task<KnowledgeBaseDocumentRecord?> GetDocumentByIdAsync(string documentId, CancellationToken ct = default);
 

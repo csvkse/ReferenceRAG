@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.IO;
+using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 
@@ -99,7 +101,8 @@ public class HistogramStatistics
 /// </summary>
 public class MetricsCollector : IDisposable
 {
-    private readonly IVectorStore _vectorStore;
+    private readonly ICatalogStore? _catalogStore;
+    private readonly IKnowledgeBaseStorageManager? _kbStorageManager;
     private readonly Dictionary<string, MetricValue> _metrics;
     private readonly Dictionary<string, BoundedHistogram> _histograms;
     private readonly int _maxHistogramSamples;
@@ -120,9 +123,13 @@ public class MetricsCollector : IDisposable
     private TimeSpan _lastCpuTotalProcessorTime = Process.GetCurrentProcess().TotalProcessorTime;
     private double _lastCpuUsagePercent = 0.0;
 
-    public MetricsCollector(IVectorStore vectorStore, int maxHistogramSamples = 1000)
+    public MetricsCollector(
+        ICatalogStore? catalogStore = null,
+        IKnowledgeBaseStorageManager? kbStorageManager = null,
+        int maxHistogramSamples = 1000)
     {
-        _vectorStore = vectorStore;
+        _catalogStore = catalogStore;
+        _kbStorageManager = kbStorageManager;
         _metrics = new Dictionary<string, MetricValue>();
         _histograms = new Dictionary<string, BoundedHistogram>();
         _maxHistogramSamples = maxHistogramSamples;
@@ -194,12 +201,10 @@ public class MetricsCollector : IDisposable
     }
 
     /// <summary>
-    /// 采集索引指标
+    /// 采集索引指标（v2 每库独立 kb.db 聚合统计）
     /// </summary>
     public async Task<IndexMetrics> CollectIndexMetricsAsync()
     {
-        var fileStream = await _vectorStore.StreamAllFilesAsync();
-
         int totalFiles = 0;
         long totalSize = 0;
         int totalChunks = 0;
@@ -207,25 +212,29 @@ public class MetricsCollector : IDisposable
         DateTime? oldestIndex = null;
         DateTime? newestIndex = null;
 
-        await foreach (var file in fileStream)
+        if (_catalogStore != null && _kbStorageManager != null)
         {
-            totalFiles++;
-            totalSize += file.ContentLength;
-            totalChunks += file.ChunkCount;
-            totalTokens += file.TotalTokens;
-
-            if (oldestIndex == null || file.IndexedAt < oldestIndex)
+            var kbs = await _catalogStore.ListKnowledgeBasesAsync();
+            foreach (var kb in kbs)
             {
-                oldestIndex = file.IndexedAt;
-            }
-
-            if (newestIndex == null || file.IndexedAt > newestIndex)
-            {
-                newestIndex = file.IndexedAt;
+                if (!await _kbStorageManager.ExistsAsync(kb.Id)) continue;
+                try
+                {
+                    await using var lease = await _kbStorageManager.AcquireLeaseAsync(kb.Id, StorageAccess.ReadOnly);
+                    var lexical = await lease.Store.GetLexicalStatsAsync();
+                    totalFiles += lexical.TotalDocuments;
+                    totalChunks += lexical.TotalChunks;
+                    if (oldestIndex == null || kb.CreatedAt < oldestIndex) oldestIndex = kb.CreatedAt;
+                    if (newestIndex == null || kb.UpdatedAt > newestIndex) newestIndex = kb.UpdatedAt;
+                }
+                catch
+                {
+                    // 忽略单个损坏/已删除库对全局指标的干扰
+                }
             }
         }
 
-        var metrics = new IndexMetrics
+        return new IndexMetrics
         {
             Timestamp = DateTime.UtcNow,
             TotalFiles = totalFiles,
@@ -235,8 +244,6 @@ public class MetricsCollector : IDisposable
             OldestIndex = oldestIndex,
             NewestIndex = newestIndex
         };
-
-        return metrics;
     }
 
     /// <summary>

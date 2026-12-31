@@ -1,3 +1,5 @@
+using ReferenceRAG.Business.Features.KnowledgeBase.Services;
+using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Models;
 
@@ -48,18 +50,15 @@ public class QueryTestCase
 /// </summary>
 public class QueryTestService
 {
-    private readonly ISearchService _searchService;
-    private readonly IEmbeddingService _embeddingService;
-    private readonly IVectorStore _vectorStore;
+    private readonly IKnowledgeBaseSearchService _kbSearchService;
+    private readonly ICatalogStore _catalogStore;
 
     public QueryTestService(
-        ISearchService searchService,
-        IEmbeddingService embeddingService,
-        IVectorStore vectorStore)
+        IKnowledgeBaseSearchService kbSearchService,
+        ICatalogStore catalogStore)
     {
-        _searchService = searchService;
-        _embeddingService = embeddingService;
-        _vectorStore = vectorStore;
+        _kbSearchService = kbSearchService;
+        _catalogStore = catalogStore;
     }
 
     /// <summary>
@@ -91,23 +90,34 @@ public class QueryTestService
 
         try
         {
-            var request = new AIQueryRequest
-            {
-                Query = testCase.Query,
-                TopK = 20,
-                Mode = QueryMode.Standard
-            };
+            var allKbs = await _catalogStore.ListKnowledgeBasesAsync(cancellationToken);
+            var kbIds = allKbs.Where(k => k.Enabled).Select(k => k.Id).ToList();
 
-            var response = await _searchService.SearchAsync(request, cancellationToken);
+            var kbResp = await _kbSearchService.SearchAsync(new KnowledgeBaseSearchRequest(
+                Query: testCase.Query,
+                Mode: "auto",
+                KnowledgeBaseIds: kbIds,
+                TopK: 20
+            ), cancellationToken);
             sw.Stop();
+
+            var chunks = kbResp.Items.Select((item, idx) => new ChunkResult
+            {
+                RefId = item.ChunkId,
+                FilePath = item.SourceKey,
+                Title = Path.GetFileNameWithoutExtension(item.SourceKey),
+                Content = item.Text,
+                Score = (float)item.Score,
+                HeadingPath = item.HeadingPath ?? string.Empty
+            }).ToList();
 
             var result = new QueryTestResult
             {
                 Query = testCase.Query,
                 Success = true,
-                TotalResults = response.Chunks.Count,
+                TotalResults = chunks.Count,
                 DurationMs = sw.ElapsedMilliseconds,
-                Results = response.Chunks
+                Results = chunks
             };
 
             // 计算指标

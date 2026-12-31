@@ -3,6 +3,7 @@ using System.Text;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 using ReferenceRAG.Core.Features.DocumentExtraction.Extractors;
+using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Features.DocumentExtraction.Services;
 using ReferenceRAG.Core.Features.DocumentExtraction.Strategies;
 using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
@@ -306,6 +307,13 @@ public sealed class KnowledgeBaseSyncWorker
 
                         await using var cleanLease = await _storageManager.AcquireLeaseAsync(job.KnowledgeBaseId, StorageAccess.ReadWrite, ct);
 
+                        var emptyMetadata = DocumentMetadataExtractor.Default.Extract(
+                            text: null,
+                            sourceKey: change.SourceKey,
+                            locator: change.Locator,
+                            sourceRevision: change.SourceRevision,
+                            fallbackTitle: extractResult.Title);
+
                         var emptyBatch = new IndexBatch(
                             KnowledgeBaseId: job.KnowledgeBaseId,
                             ExpectedIndexEpoch: cleanLease.IndexEpochSnapshot,
@@ -320,7 +328,8 @@ public sealed class KnowledgeBaseSyncWorker
                             ProducerCohort: specId,
                             ParseStatus: extractResult.Status.ToString(),
                             DiagnosticMessage: extractResult.DiagnosticMessage,
-                            Title: extractResult.Title
+                            Title: emptyMetadata.Title ?? extractResult.Title,
+                            Metadata: emptyMetadata
                         );
                         var cleanCommit = await cleanLease.Store.CommitDocumentAsync(emptyBatch, ct);
                         if (cleanCommit.Success)
@@ -423,6 +432,13 @@ public sealed class KnowledgeBaseSyncWorker
                             FolderReconciliationPlan.GetMount(currentPlan.Disk.RootPath) == currentPlan.Mount &&
                             currentPlan.IsCurrentFile(change);
 
+                    var docMetadata = DocumentMetadataExtractor.Default.Extract(
+                        text: textContent,
+                        sourceKey: change.SourceKey,
+                        locator: change.Locator,
+                        sourceRevision: change.SourceRevision,
+                        fallbackTitle: extractResult.Title);
+
                     var batch = new IndexBatch(
                         KnowledgeBaseId: job.KnowledgeBaseId,
                         ExpectedIndexEpoch: plan?.Index.IndexEpoch ?? lease.IndexEpochSnapshot,
@@ -440,7 +456,8 @@ public sealed class KnowledgeBaseSyncWorker
                         ExpectedReadRevision: plan != null ? nextReadRevision : null,
                         Graph: plan != null ? BuildFileGraph(change.SourceKey, textContent, chunks) : null,
                         ValidateBeforeCommit: validateCommit,
-                        Title: extractResult.Title
+                        Title: docMetadata.Title ?? extractResult.Title,
+                        Metadata: docMetadata
                     );
 
                     CommitResult commitResult;

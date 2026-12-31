@@ -28,7 +28,6 @@ public class ModelsController : ControllerBase
     private readonly IModelTelemetryService? _telemetryService;
     private readonly MafChatService? _chatService;
     private readonly IHardwareDetector _hardwareDetector;
-    private readonly IVectorStore _vectorStore;
     private readonly ILogger<ModelsController> _logger;
     private readonly IModelAssetResolver? _assetResolver;
     private readonly ReferenceRAG.Infrastructure.Features.ModelManagement.Specialized.SpecializedModelHub? _specializedHub;
@@ -40,7 +39,6 @@ public class ModelsController : ControllerBase
         ConfigManager configManager,
         IModelManager modelManager,
         IEmbeddingService embeddingService,
-        IVectorStore vectorStore,
         ILogger<ModelsController> logger,
         IRerankService? rerankService = null,
         IModelTelemetryService? telemetryService = null,
@@ -52,7 +50,6 @@ public class ModelsController : ControllerBase
         _configManager = configManager;
         _modelManager = modelManager;
         _embeddingService = embeddingService;
-        _vectorStore = vectorStore;
         _logger = logger;
         _rerankService = rerankService;
         _telemetryService = telemetryService;
@@ -414,10 +411,8 @@ public class ModelsController : ControllerBase
 
             if (oldDimension != model.Dimension && request.DeleteOldVectors)
             {
-                _logger.LogInformation("检测到维度变化 ({Old} -> {New})，删除旧模型向量",
+                _logger.LogInformation("检测到维度变化 ({Old} -> {New})；v2 每库独立向量请通过对应知识库的重新向量化任务更新",
                     oldDimension, model.Dimension);
-                var deletedCount = await _vectorStore.DeleteVectorsByModelAsync(oldModelName);
-                _logger.LogInformation("已删除 {Count} 条旧模型向量", deletedCount);
             }
 
             _logger.LogInformation("模型切换成功: {ModelName} (Dimension: {OldDimension} -> {NewDimension})",

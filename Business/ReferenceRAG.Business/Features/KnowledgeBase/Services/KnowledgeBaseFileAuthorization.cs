@@ -1,6 +1,9 @@
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
+using ReferenceRAG.Core.Features.Security;
+using ReferenceRAG.Core.Interfaces;
+using ReferenceRAG.Core.Models;
 using ReferenceRAG.Core.Services;
-using ReferenceRAG.Service.Services;
+using ReferenceRAG.Infrastructure.Features.FileSystem;
 
 namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
 
@@ -48,13 +51,50 @@ internal sealed class KnowledgeBaseFileAuthorization
             if (!string.Equals(path, Path.GetFullPath(locator), pathComparison)) return false;
 
             // Most-specific configured root wins, including disabled and ungranted nested sources.
-            var source = IndexService.FindLexicalSource(path, _configManager.Load().Sources);
+            var source = FindLexicalSource(path, _configManager.Load().Sources);
             return source != null && source.Enabled && _allowedSources.Contains(source.Name) &&
-                File.Exists(path) && IndexService.IsLexicalFileAllowed(path, source);
+                File.Exists(path) && IsLexicalFileAllowed(path, source);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
         {
             return false;
         }
+    }
+
+    internal static SourceFolder? FindLexicalSource(string path, IEnumerable<SourceFolder> sources)
+    {
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return sources.Where(source =>
+        {
+            var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(source.Path));
+            var prefix = Path.EndsInDirectorySeparator(root) ? root : root + Path.DirectorySeparatorChar;
+            return path.Equals(root, comparison) || path.StartsWith(prefix, comparison);
+        }).OrderByDescending(source => Path.GetFullPath(source.Path).Length).FirstOrDefault();
+    }
+
+    internal static bool IsLexicalFileAllowed(string path, SourceFolder source)
+    {
+        if (!IsLexicalPathAllowed(path, source)) return false;
+        var check = SafePathGuard.ValidatePathWithinRoot(
+            source.Path,
+            path,
+            SymlinkGuardMode.RejectAnyLink,
+            null,
+            allowMissingLeafOrSegments: false);
+        return check.IsAllowed;
+    }
+
+    internal static bool IsLexicalPathAllowed(string path, SourceFolder source)
+    {
+        var root = Path.GetFullPath(source.Path);
+        var relative = Path.GetRelativePath(root, path);
+        if (Path.IsPathRooted(relative) || relative == ".." || relative.StartsWith(".." + Path.DirectorySeparatorChar, StringComparison.Ordinal)) return false;
+        var parts = relative.Split(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (parts.Length == 0 || parts.Take(parts.Length - 1).Any(p => source.ExcludeDirs?.Contains(p, StringComparer.OrdinalIgnoreCase) == true)) return false;
+        var fileName = parts[^1];
+        var patterns = source.FilePatterns is { Count: > 0 } ? source.FilePatterns : new List<string> { "*.md", "*.txt" };
+        if (!patterns.Any(p => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(p, fileName, ignoreCase: true))) return false;
+        if (source.ExcludeFiles?.Any(p => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(p, fileName, ignoreCase: true)) == true) return false;
+        return true;
     }
 }

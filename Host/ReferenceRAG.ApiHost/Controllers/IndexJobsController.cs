@@ -9,54 +9,30 @@ using ReferenceRAG.Service.Services;
 namespace ReferenceRAG.Service.Controllers;
 
 /// <summary>
-/// 索引任务管理 — /api/index/jobs
-/// 聚合传统索引任务与知识库后台长时任务（适配器模式）
+/// 索引任务管理 — /api/index/jobs（v2 知识库作业单一事实源）
 /// </summary>
 [ApiController]
 [Route("api/index/jobs")]
 [RequireScope("index:read")]
 public class IndexJobsController : ControllerBase
 {
-    private readonly IndexService _indexService;
     private readonly ILogger<IndexJobsController> _logger;
     private readonly ICatalogStore? _catalogStore;
     private readonly IKnowledgeBaseService? _kbService;
     private readonly KnowledgeBaseJobCoordinator? _coordinator;
 
     public IndexJobsController(
-        IndexService indexService,
         ILogger<IndexJobsController> logger,
         IServiceProvider? serviceProvider = null,
         ICatalogStore? catalogStore = null,
         IKnowledgeBaseService? kbService = null,
         KnowledgeBaseJobCoordinator? coordinator = null)
     {
-        _indexService = indexService;
         _logger = logger;
         _catalogStore = catalogStore ?? serviceProvider?.GetService<ICatalogStore>();
         _kbService = kbService ?? serviceProvider?.GetService<IKnowledgeBaseService>();
         _coordinator = coordinator ?? serviceProvider?.GetService<KnowledgeBaseJobCoordinator>();
     }
-
-    private IndexJobResponse ToResponse(IndexJob job) => new()
-    {
-        JobId = job.Id,
-        Status = job.Status.ToString(),
-        Sources = job.Request?.Sources ?? new List<string>(),
-        Force = job.Request?.Force ?? false,
-        TotalFiles = job.TotalFiles,
-        ProcessedFiles = job.ProcessedFiles,
-        CurrentFile = job.CurrentFile,
-        Errors = job.Errors,
-        ProgressPercent = (int)job.ProgressPercent,
-        StartTime = job.StartTime,
-        EndTime = job.EndTime,
-        Duration = job.Duration.ToString(),
-        ErrorMessage = job.ErrorMessage,
-        Phase = job.StateMachine?.CurrentPhase.ToString() ?? job.Status.ToString(),
-        TargetResource = job.Request?.Sources?.Count == 1 ? $"source:{job.Request.Sources[0]}" : "global",
-        JobType = job.Request?.Rechunk == true ? "重新切片" : (job.Request?.VectorOnly == true ? "向量重构" : (job.Request?.Force == true ? "全量重建" : "增量同步"))
-    };
 
     private async Task<(Dictionary<string, string> KbNames, Dictionary<string, string> ConnNames)> BuildTargetLookupAsync()
     {
@@ -178,33 +154,11 @@ public class IndexJobsController : ControllerBase
         };
     }
 
-    /// <summary>启动索引任务（增量或强制）</summary>
-    [RequireScope("index:write", "Execute")]
-    [HttpPost]
-    public async Task<ActionResult<IndexJobResponse>> StartJob([FromBody] IndexJobRequest? request = null)
-    {
-        var config = request?.Sources?.Count > 0
-            ? request.Sources
-            : null;
-
-        _logger.LogInformation("启动索引任务，sources: {S}", string.Join(",", request?.Sources ?? new()));
-
-        var job = await _indexService.StartIndexAsync(new IndexRequest
-        {
-            Sources = request?.Sources,
-            Force = request?.Force ?? false,
-            VectorOnly = request?.VectorOnly ?? false,
-            Rechunk = request?.Rechunk ?? false
-        });
-
-        return Accepted(ToResponse(job));
-    }
-
-    /// <summary>获取活跃任务列表（包含向量索引任务与知识库后台长时任务）</summary>
+    /// <summary>获取活跃任务列表（v2 知识库后台长时任务）</summary>
     [HttpGet]
     public async Task<ActionResult<List<IndexJobResponse>>> GetActive()
     {
-        var list = _indexService.ActiveJobs.Values.Select(ToResponse).ToList();
+        var list = new List<IndexJobResponse>();
         if (_catalogStore != null)
         {
             var (kbNames, connNames) = await BuildTargetLookupAsync();
@@ -221,8 +175,8 @@ public class IndexJobsController : ControllerBase
     [HttpGet("all")]
     public async Task<ActionResult<AllJobsResponse>> GetAll()
     {
-        var active = _indexService.ActiveJobs.Values.Select(ToResponse).ToList();
-        var history = _indexService.CompletedJobs.Select(ToResponse).ToList();
+        var active = new List<IndexJobResponse>();
+        var history = new List<IndexJobResponse>();
         if (_catalogStore != null)
         {
             var (kbNames, connNames) = await BuildTargetLookupAsync();
@@ -246,7 +200,7 @@ public class IndexJobsController : ControllerBase
     [HttpGet("history")]
     public async Task<ActionResult<List<IndexJobResponse>>> GetHistory()
     {
-        var history = _indexService.CompletedJobs.Select(ToResponse).ToList();
+        var history = new List<IndexJobResponse>();
         if (_catalogStore != null)
         {
             var (kbNames, connNames) = await BuildTargetLookupAsync();
@@ -263,7 +217,6 @@ public class IndexJobsController : ControllerBase
     [HttpDelete("history")]
     public async Task<ActionResult> ClearHistory()
     {
-        _indexService.ClearCompletedJobs();
         if (_catalogStore != null)
         {
             await _catalogStore.PruneJobsAsync(null, TimeSpan.Zero);
@@ -275,9 +228,6 @@ public class IndexJobsController : ControllerBase
     [HttpGet("{jobId}")]
     public async Task<ActionResult<IndexJobResponse>> GetJob(string jobId)
     {
-        var job = _indexService.GetStatus(jobId);
-        if (job != null) return Ok(ToResponse(job));
-
         if (_catalogStore != null)
         {
             var kbJob = await _catalogStore.GetJobAsync(jobId);
@@ -292,9 +242,6 @@ public class IndexJobsController : ControllerBase
     [HttpPost("{jobId}/cancel")]
     public async Task<ActionResult> CancelJob(string jobId)
     {
-        var stopped = await _indexService.StopIndexAsync(jobId);
-        if (stopped) return Ok(new { message = "任务已取消" });
-
         if (_kbService != null)
         {
             var kbCancelled = await _kbService.CancelJobAsync(jobId);

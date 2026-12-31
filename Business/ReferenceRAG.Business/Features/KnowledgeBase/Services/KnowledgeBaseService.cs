@@ -1103,11 +1103,12 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         CancellationToken ct = default,
         string? name = null,
         DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
-        IReadOnlyList<string>? allowedSources = null)
+        IReadOnlyList<string>? allowedSources = null,
+        ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DocumentMetadataFilter? metadataFilter = null)
     {
         await using var lease = await _storageManager.AcquireLeaseAsync(knowledgeBaseId, StorageAccess.ReadOnly, ct);
         var authorizeDocument = await ResolveDocumentAuthorizationAsync(knowledgeBaseId, allowedSources, ct);
-        return await lease.Store.GetDocumentsAsync(page, pageSize, search, connectorId, ct, name, nameMatch, authorizeDocument);
+        return await lease.Store.GetDocumentsAsync(page, pageSize, search, connectorId, ct, name, nameMatch, authorizeDocument, metadataFilter);
     }
 
     private async Task<Func<string, string, string?, bool>?> ResolveDocumentAuthorizationAsync(

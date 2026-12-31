@@ -156,18 +156,6 @@ public class GraphSearchTools
                 if (nodes.Count >= limit) break;
             }
         }
-        else
-        {
-            if (LegacyGraphUnavailable(scope.ServiceProvider))
-                return McpResult.Fail("词法索引模式下旧知识图谱可能过期，暂不可用", "legacy_graph_stale");
-            var graphStore = scope.ServiceProvider.GetService<IGraphStore>();
-            if (graphStore == null)
-                return McpResult.Fail("知识图谱功能未启用", "graph_disabled");
-            var raw = await graphStore.SearchNodesAsync(query, typeFilter != null ? Math.Min(100, limit * 3) : limit);
-            nodes = typeFilter == null
-                ? raw.Take(limit).ToList()
-                : raw.Where(n => typeFilter.Contains(n.Type ?? string.Empty)).Take(limit).ToList();
-        }
 
         return McpResult.Ok(new
         {
@@ -232,21 +220,6 @@ public class GraphSearchTools
                 externalCount += s.ExternalCount;
                 edgeCount += s.EdgeCount;
             }
-        }
-        else
-        {
-            if (LegacyGraphUnavailable(scope.ServiceProvider))
-                return McpResult.Fail("词法索引模式下旧知识图谱可能过期，暂不可用", "legacy_graph_stale");
-            var graphStore = scope.ServiceProvider.GetService<IGraphStore>();
-            if (graphStore == null)
-                return McpResult.Fail("知识图谱功能未启用", "graph_disabled");
-            var s = await graphStore.GetStatsAsync();
-            nodeCount = s.NodeCount;
-            docCount = s.DocCount;
-            tagCount = s.TagCount;
-            headingCount = s.HeadingCount;
-            externalCount = s.ExternalCount;
-            edgeCount = s.EdgeCount;
         }
 
         int totalEntities = Math.Max(0, nodeCount - docCount - tagCount - headingCount - externalCount);
@@ -744,24 +717,7 @@ public class GraphSearchTools
             return (merged, null);
         }
 
-        if (LegacyGraphUnavailable(sp))
-            return (null, McpResult.Fail("词法索引模式下旧知识图谱可能过期，暂不可用", "legacy_graph_stale"));
-        var graphStore = sp.GetService<IGraphStore>();
-        if (graphStore == null)
-            return (null, McpResult.Fail("知识图谱功能未启用", "graph_disabled"));
-
-        var legacyMerged = new GraphTraversalResult { RootId = seeds[0], Depth = depth };
-        var legacySeenNodes = new HashSet<string>(StringComparer.Ordinal);
-        var legacySeenEdges = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var seed in seeds)
-        {
-            var sub = await graphStore.GetNeighborsAsync(seed, depth);
-            foreach (var n in sub.Nodes)
-                if (legacySeenNodes.Add(n.Id)) legacyMerged.Nodes.Add(n);
-            foreach (var e in sub.Edges)
-                if (legacySeenEdges.Add($"{e.FromId}>{e.ToId}>{e.Type}")) legacyMerged.Edges.Add(e);
-        }
-        return (legacyMerged, null);
+        return (new GraphTraversalResult { RootId = seeds[0], Depth = depth }, null);
     }
 
     private static HashSet<string>? ParseNodeTypes(string? rawTypes)
@@ -829,14 +785,5 @@ public class GraphSearchTools
         }).ToList();
 
         return (nodeDtos, filteredEdges, totalMatching, truncated);
-    }
-
-    private static bool LegacyGraphUnavailable(IServiceProvider services)
-    {
-        var configManager = services.GetService<ConfigManager>();
-        if (configManager == null) return true;
-        var config = configManager.Load();
-        return !config.Indexing.EmbeddingEnabled || config.Search.EnableLexical ||
-            LexicalIndexCoordinator.HasPersistedStaleVectors(Path.Combine(config.DataPath ?? "data", "vectors.db"));
     }
 }

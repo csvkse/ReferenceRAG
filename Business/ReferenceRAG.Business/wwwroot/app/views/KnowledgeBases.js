@@ -3,7 +3,7 @@ import { ref, onMounted, onUnmounted, onActivated, onDeactivated, h, computed, n
 import { useRouter, useRoute } from 'vue-router';
 import { NTag, NButton, useMessage, useDialog } from 'naive-ui';
 import { BookOutline, CubeOutline, FolderOutline, GridOutline, LayersOutline, PlayOutline, TrashOutline, RefreshOutline, AddOutline, SearchOutline, SettingsOutline, CreateOutline, DocumentTextOutline, CheckmarkCircleOutline } from '@vicons/ionicons5';
-import { knowledgeBasesApi, sourcesApi, modelsApi, indexApi } from '/app/api/index.js';
+import { knowledgeBasesApi, sourcesApi, modelsApi } from '/app/api/index.js';
 import { isDesktop, selectFolder } from '/core/platform.js';
 import { useBreakpoints } from '/core/responsive.js';
 import { JobCenter } from '/core/jobs/JobCenter.js';
@@ -350,10 +350,10 @@ const component = /*@__PURE__*/ _defineComponent({
         const currentGlobalModel = ref(null);
         const loadCurrentGlobalModel = async () => {
             try {
-                const res = await indexApi.getCurrentModel();
+                const res = await modelsApi.getCurrent();
                 const data = res.data || {};
                 currentGlobalModel.value = {
-                    name: data.modelName || data.ModelName,
+                    name: data.name || data.Name || data.modelName || data.ModelName,
                     dim: data.dimension || data.Dimension
                 };
             } catch (err) {

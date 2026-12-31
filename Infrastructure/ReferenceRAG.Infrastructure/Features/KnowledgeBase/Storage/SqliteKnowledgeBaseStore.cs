@@ -1,9 +1,11 @@
+using System.Globalization;
 using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using System.Text.Json;
 using System.Diagnostics;
 using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Infrastructure.Features.Graph.Services;
 using ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Infrastructure.Features.Search.Lexical;
@@ -218,6 +220,15 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await cmd.ExecuteNonQueryAsync(ct);
             }
 
+            const int currentSchemaVersion = 2;
+            int currentUserVersion = 0;
+            using (var uvCmd = conn.CreateCommand())
+            {
+                uvCmd.CommandText = "PRAGMA user_version;";
+                currentUserVersion = Convert.ToInt32(await uvCmd.ExecuteScalarAsync(ct));
+            }
+            if (currentUserVersion < currentSchemaVersion)
+            {
             // 升级与兼容性探测：为历史已有数据库平滑补全 start_line, end_line, heading_path 字段
             try {
                 using var alterLine1 = conn.CreateCommand();
@@ -256,7 +267,13 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 "ALTER TABLE documents ADD COLUMN book_config_json TEXT;",
                 "ALTER TABLE documents ADD COLUMN embedding_status TEXT;",
                 "ALTER TABLE documents ADD COLUMN graph_status TEXT;",
-                "ALTER TABLE documents ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;"
+                "ALTER TABLE documents ADD COLUMN file_size_bytes INTEGER NOT NULL DEFAULT 0;",
+                "ALTER TABLE documents ADD COLUMN doc_date_utc TEXT;",
+                "ALTER TABLE documents ADD COLUMN doc_date_epoch_ms INTEGER;",
+                "ALTER TABLE documents ADD COLUMN doc_date_source TEXT;",
+                "ALTER TABLE documents ADD COLUMN category TEXT;",
+                "ALTER TABLE documents ADD COLUMN source_id TEXT;",
+                "ALTER TABLE documents ADD COLUMN metadata_version INTEGER NOT NULL DEFAULT 0;"
             })
             {
                 try
@@ -264,6 +281,23 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     using var alterBookCol = conn.CreateCommand();
                     alterBookCol.CommandText = colSql;
                     await alterBookCol.ExecuteNonQueryAsync(ct);
+                }
+                catch (SqliteException) { }
+            }
+
+            foreach (var idxSql in new[]
+            {
+                "CREATE INDEX IF NOT EXISTS idx_docs_date_epoch ON documents(doc_date_epoch_ms) WHERE doc_date_epoch_ms IS NOT NULL;",
+                "CREATE INDEX IF NOT EXISTS idx_docs_cat_date ON documents(category COLLATE NOCASE, doc_date_epoch_ms);",
+                "CREATE INDEX IF NOT EXISTS idx_docs_srcid_date ON documents(source_id COLLATE NOCASE, doc_date_epoch_ms);",
+                "CREATE INDEX IF NOT EXISTS idx_docs_meta_ver ON documents(metadata_version);"
+            })
+            {
+                try
+                {
+                    using var idxMetaCmd = conn.CreateCommand();
+                    idxMetaCmd.CommandText = idxSql;
+                    await idxMetaCmd.ExecuteNonQueryAsync(ct);
                 }
                 catch (SqliteException) { }
             }
@@ -335,6 +369,11 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await alterPrevSpec.ExecuteNonQueryAsync(ct);
             }
             catch (SqliteException) { }
+
+                using var setUvCmd = conn.CreateCommand();
+                setUvCmd.CommandText = $"PRAGMA user_version = {currentSchemaVersion};";
+                await setUvCmd.ExecuteNonQueryAsync(ct);
+            }
 
             await EnsureContentlessLexicalSchemaAsync(conn, ct);
 
@@ -1422,6 +1461,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             var now = DateTime.UtcNow.ToString("O");
 
             // 3. Upsert documents
+            var docMeta = batch.Metadata;
             using (var upsertCmd = conn.CreateCommand())
             {
                 upsertCmd.Transaction = tx;
@@ -1429,10 +1469,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     INSERT INTO documents (
                         id, connector_id, source_key, locator, source_revision,
                         content_hash, document_version, parse_status, diagnostic_message, title,
+                        doc_date_utc, doc_date_epoch_ms, doc_date_source, category, source_id, metadata_version,
                         created_at, updated_at
                     ) VALUES (
                         @id, @c_id, @s_key, @locator, @s_rev,
                         @hash, @ver, @parse_status, @diag_msg, @title,
+                        @doc_date_utc, @doc_date_epoch_ms, @doc_date_source, @category, @source_id, @metadata_version,
                         @now, @now
                     )
                     ON CONFLICT(connector_id, source_key) DO UPDATE SET
@@ -1443,6 +1485,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         parse_status = excluded.parse_status,
                         diagnostic_message = excluded.diagnostic_message,
                         title = excluded.title,
+                        doc_date_utc = excluded.doc_date_utc,
+                        doc_date_epoch_ms = excluded.doc_date_epoch_ms,
+                        doc_date_source = excluded.doc_date_source,
+                        category = excluded.category,
+                        source_id = excluded.source_id,
+                        metadata_version = excluded.metadata_version,
                         updated_at = excluded.updated_at;
                 ";
                 upsertCmd.Parameters.AddWithValue("@id", docId);
@@ -1454,7 +1502,13 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 upsertCmd.Parameters.AddWithValue("@ver", nextDocVersion);
                 upsertCmd.Parameters.AddWithValue("@parse_status", (object?)batch.ParseStatus ?? DBNull.Value);
                 upsertCmd.Parameters.AddWithValue("@diag_msg", (object?)batch.DiagnosticMessage ?? DBNull.Value);
-                upsertCmd.Parameters.AddWithValue("@title", (object?)batch.Title ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@title", (object?)(batch.Title ?? docMeta?.Title) ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@doc_date_utc", docMeta?.DocDateUtc.HasValue == true ? docMeta.DocDateUtc.Value.ToUniversalTime().ToString("O") : DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@doc_date_epoch_ms", docMeta?.DocDateEpochMs.HasValue == true ? docMeta.DocDateEpochMs.Value : DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@doc_date_source", (object?)docMeta?.DocDateSource ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@category", (object?)docMeta?.Category ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@source_id", (object?)docMeta?.SourceId ?? DBNull.Value);
+                upsertCmd.Parameters.AddWithValue("@metadata_version", docMeta?.MetadataVersion ?? 0);
                 upsertCmd.Parameters.AddWithValue("@now", now);
                 await upsertCmd.ExecuteNonQueryAsync(ct);
             }
@@ -1630,7 +1684,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             return;
         }
 
-        var items = new List<(string ChunkId, string DocumentId, string SourceKey, string Text, float[] Vector, long DocVersion, string ConnectorId, string? Locator, int StartLine, int EndLine, string? HeadingPath)>();
+        var items = new List<(string ChunkId, string DocumentId, string SourceKey, string Text, float[] Vector, long DocVersion, string ConnectorId, string? Locator, int StartLine, int EndLine, string? HeadingPath, long? DocDateEpochMs, DateTime? DocDateUtc, string? DocDateSource, string? Category, string? SourceId)>();
         int dimension = 0;
 
         using var cmd = conn.CreateCommand();
@@ -1638,7 +1692,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         cmd.CommandText = @"
             SELECT v.chunk_id, v.document_id, d.source_key, c.text,
                    v.vector_blob, c.document_version, d.connector_id, d.locator, v.dimension,
-                   c.start_line, c.end_line, c.heading_path, c.text_blob
+                   c.start_line, c.end_line, c.heading_path, c.text_blob,
+                   d.doc_date_epoch_ms, d.doc_date_utc, d.doc_date_source, d.category, d.source_id
             FROM chunk_vectors v
             JOIN chunks c ON c.id = v.chunk_id
             JOIN documents d ON d.id = c.document_id
@@ -1662,12 +1717,98 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             var startLine = reader.IsDBNull(9) ? 0 : reader.GetInt32(9);
             var endLine = reader.IsDBNull(10) ? 0 : reader.GetInt32(10);
             var headingPath = reader.IsDBNull(11) ? null : reader.GetString(11);
+            long? docDateEpochMs = reader.IsDBNull(13) ? null : reader.GetInt64(13);
+            DateTime? docDateUtc = ParseStoredUtcDate(reader, 14);
+            var docDateSource = reader.IsDBNull(15) ? null : reader.GetString(15);
+            var category = reader.IsDBNull(16) ? null : reader.GetString(16);
+            var sourceId = reader.IsDBNull(17) ? null : reader.GetString(17);
 
             var vectorArray = BytesToFloats(blob);
-            items.Add((chunkId, docId, sourceKey, text, vectorArray, docVer, connId, locator, startLine, endLine, headingPath));
+            items.Add((chunkId, docId, sourceKey, text, vectorArray, docVer, connId, locator, startLine, endLine, headingPath, docDateEpochMs, docDateUtc, docDateSource, category, sourceId));
         }
 
         pool.SwapSnapshot(vectorGeneration, dimension, items);
+    }
+
+    private static DateTime? ParseStoredUtcDate(SqliteDataReader reader, int ordinal)
+    {
+        if (ordinal >= reader.FieldCount || reader.IsDBNull(ordinal)) return null;
+        var raw = reader.GetString(ordinal);
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        return DateTimeOffset.TryParse(raw, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out var dto)
+            ? dto.UtcDateTime
+            : null;
+    }
+
+    private static DocumentMetadataFilter ResolveEffectiveMetadataFilter(RecallRequest request)
+    {
+        if (request.MetadataFilter != null && !request.MetadataFilter.IsEmpty)
+            return request.MetadataFilter;
+
+        if (request.MetadataFilters == null || request.MetadataFilters.Count == 0)
+            return DocumentMetadataFilter.Empty;
+
+        string? GetValue(params string[] keys)
+        {
+            foreach (var k in keys)
+            {
+                if (request.MetadataFilters.TryGetValue(k, out var v) && !string.IsNullOrWhiteSpace(v))
+                    return v;
+                foreach (var kv in request.MetadataFilters)
+                {
+                    if (string.Equals(kv.Key, k, StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(kv.Value))
+                        return kv.Value;
+                }
+            }
+            return null;
+        }
+
+        var dateFrom = GetValue("dateFrom", "date_from");
+        var dateTo = GetValue("dateTo", "date_to");
+        var category = GetValue("category");
+        var sourceId = GetValue("sourceId", "source_id");
+        if (dateFrom == null && dateTo == null && category == null && sourceId == null)
+            return DocumentMetadataFilter.Empty;
+
+        return DateRangeFilterNormalizer.Normalize(dateFrom, dateTo, category, sourceId);
+    }
+
+    private static (string Clause, List<SqliteParameter> Parameters) BuildMetadataFilter(DocumentMetadataFilter? filter)
+    {
+        if (filter == null || filter.IsEmpty)
+            return (string.Empty, new List<SqliteParameter>());
+
+        var clauses = new List<string>();
+        var parameters = new List<SqliteParameter>();
+
+        if (filter.DateFromEpochMs is long fromMs)
+        {
+            clauses.Add("d.doc_date_epoch_ms IS NOT NULL AND d.doc_date_epoch_ms >= @meta_date_from");
+            parameters.Add(new SqliteParameter("@meta_date_from", fromMs));
+        }
+
+        if (filter.DateToEpochMs is long toMs)
+        {
+            clauses.Add("d.doc_date_epoch_ms IS NOT NULL AND d.doc_date_epoch_ms <= @meta_date_to");
+            parameters.Add(new SqliteParameter("@meta_date_to", toMs));
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter.Category))
+        {
+            clauses.Add("d.category = @meta_category COLLATE NOCASE");
+            parameters.Add(new SqliteParameter("@meta_category", filter.Category.Trim()));
+        }
+
+        if (!string.IsNullOrWhiteSpace(filter.SourceId))
+        {
+            clauses.Add("d.source_id = @meta_source_id COLLATE NOCASE");
+            parameters.Add(new SqliteParameter("@meta_source_id", filter.SourceId.Trim()));
+        }
+
+        if (clauses.Count == 0)
+            return (string.Empty, parameters);
+
+        return (" AND " + string.Join(" AND ", clauses) + " ", parameters);
     }
 
     private static (string Clause, List<SqliteParameter> Parameters) BuildFolderFilter(IReadOnlyList<string>? folders,
@@ -1751,7 +1892,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         cmd.Transaction = tx;
         cmd.CommandText = $@"
             SELECT c.id, c.document_id, d.source_key, c.text, c.document_version, d.connector_id, d.locator,
-                   c.start_line, c.end_line, c.heading_path, ({hitsExpr}) AS hits
+                   c.start_line, c.end_line, c.heading_path, ({hitsExpr}) AS hits,
+                   d.doc_date_utc, d.doc_date_source, d.category, d.source_id
             FROM chunks c JOIN documents d ON d.id = c.document_id
             WHERE c.enabled = 1 AND (@connector IS NULL OR d.connector_id=@connector) {scopeClause} {folderClause}
               AND ({likeClause})
@@ -1789,7 +1931,11 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     StartLine: reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
                     EndLine: reader.IsDBNull(8) ? 0 : reader.GetInt32(8),
                     HeadingPath: reader.IsDBNull(9) ? null : reader.GetString(9),
-                    Channels: RecallChannel.Lexical));
+                    Channels: RecallChannel.Lexical,
+                    DocDateUtc: ParseStoredUtcDate(reader, 11),
+                    DocDateSource: reader.IsDBNull(12) ? null : reader.GetString(12),
+                    Category: reader.IsDBNull(13) ? null : reader.GetString(13),
+                    SourceId: reader.IsDBNull(14) ? null : reader.GetString(14)));
             }
         }
         catch (SqliteException ex)
@@ -1811,7 +1957,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         HashSet<string> seenChunkIds,
         CancellationToken ct,
         LexicalQueryPlan? plan = null,
-        bool isFloorTier = false)
+        bool isFloorTier = false,
+        bool usePreFilteredDocScope = false)
     {
         using var span = TimingScope.Begin("kb.fts.match", SpanCategory.Io, "FTS5 匹配");
         span.AddAttribute("kb", KnowledgeBaseId);
@@ -1842,7 +1989,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             // 退化查询（估算命中 > 预算）：bm25 排序必须对全部命中行打分，LIMIT 完全无效。
             // 有界预取 SQL（rowid IN 子查询）实测反而慢 110 倍（FTS5 虚表不支持下推），
             // 所以这里换成「流式取 chunk_id → 批量回表 → 覆盖率重排」，见 CollectByBoundedPrefetchAsync。
-            var documentScoped = request.DocumentIds != null;
+            var documentScoped = request.DocumentIds != null || usePreFilteredDocScope;
             var boundedPrefetch = !documentScoped && plan is { BudgetExceeded: true } && table == "fts_chunks_lexical";
             span.AddAttribute("bounded", boundedPrefetch ? "prefetch" : "bm25");
 
@@ -1872,11 +2019,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     cmd.CommandText = documentScoped
                         ? $@"SELECT c.id, c.document_id, d.source_key, c.text,
                                     c.document_version, d.connector_id, d.locator,
-                                    c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score, c.text_blob
+                                    c.start_line, c.end_line, c.heading_path, {scoreExpr} AS score, c.text_blob,
+                                    d.doc_date_utc, d.doc_date_source, d.category, d.source_id
                              FROM {table}
                              JOIN chunks c ON {joinCond}
                              JOIN documents d ON d.id = c.document_id
-                             WHERE {table} MATCH @match AND c.enabled = 1 {scopeClause}
+                             WHERE {table} MATCH @match AND c.enabled = 1 {scopeClause} {folderClause}
                              ORDER BY score, c.id LIMIT @topK"
                         : BuildLexicalRecallSql(scoreExpr, table, scopeClause, folderClause);
                     cmd.Parameters.AddWithValue("@match", ftsQuery);
@@ -1903,7 +2051,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         var bm25Raw = reader.GetDouble(10);
                         var score = request.UseLexicalTokenizer ? Math.Abs(bm25Raw) : 1.0 / (1.0 + Math.Max(0, bm25Raw));
 
-                        collected.Add(ReadRecallItem(reader, score, ScoreKind.BM25));
+                        collected.Add(ReadRecallItem(reader, score, ScoreKind.BM25, metaStartOrdinal: 12));
                     }
                 }
 
@@ -1970,7 +2118,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         SELECT c.id, c.document_id, d.source_key, c.text,
                                c.document_version, d.connector_id, d.locator,
                                c.start_line, c.end_line, c.heading_path,
-                               f.score, c.text_blob
+                               f.score, c.text_blob,
+                               d.doc_date_utc, d.doc_date_source, d.category, d.source_id
                         FROM (
                             SELECT {keyCol}, {scoreExpr} AS score
                             FROM {table}
@@ -2057,7 +2206,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         cmd.CommandText = $@"
             SELECT c.id, c.document_id, d.source_key, c.text,
                    c.document_version, d.connector_id, d.locator,
-                   c.start_line, c.end_line, c.heading_path, c.text_blob
+                   c.start_line, c.end_line, c.heading_path, c.text_blob,
+                   d.doc_date_utc, d.doc_date_source, d.category, d.source_id
             FROM chunks c
             JOIN documents d ON d.id = c.document_id
             WHERE c.enabled = 1
@@ -2082,7 +2232,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 if (seenChunkIds.Contains(chunkId) || !localSeen.Add(chunkId)) continue;
             }
             // 预取路径没有 bm25 分数：Score 先置 0，随后由覆盖率重排覆盖为 coverage。
-            items.Add(ReadRecallItem(rows, 0.0, ScoreKind.BM25));
+            items.Add(ReadRecallItem(rows, 0.0, ScoreKind.BM25, metaStartOrdinal: 11));
         }
         return items;
     }
@@ -2111,8 +2261,21 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         return text;
     }
 
-    private static RecallItem ReadRecallItem(SqliteDataReader reader, double score, ScoreKind kind)
-        => new(
+    private static RecallItem ReadRecallItem(SqliteDataReader reader, double score, ScoreKind kind, int metaStartOrdinal = -1)
+    {
+        DateTime? docDateUtc = null;
+        string? docDateSource = null;
+        string? category = null;
+        string? sourceId = null;
+        if (metaStartOrdinal >= 0 && reader.FieldCount >= metaStartOrdinal + 4)
+        {
+            docDateUtc = ParseStoredUtcDate(reader, metaStartOrdinal);
+            docDateSource = reader.IsDBNull(metaStartOrdinal + 1) ? null : reader.GetString(metaStartOrdinal + 1);
+            category = reader.IsDBNull(metaStartOrdinal + 2) ? null : reader.GetString(metaStartOrdinal + 2);
+            sourceId = reader.IsDBNull(metaStartOrdinal + 3) ? null : reader.GetString(metaStartOrdinal + 3);
+        }
+
+        return new(
             ChunkId: reader.GetString(0),
             DocumentId: reader.GetString(1),
             SourceKey: reader.GetString(2),
@@ -2124,7 +2287,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             Locator: reader.IsDBNull(6) ? null : reader.GetString(6),
             StartLine: reader.IsDBNull(7) ? 0 : reader.GetInt32(7),
             EndLine: reader.IsDBNull(8) ? 0 : reader.GetInt32(8),
-            HeadingPath: reader.IsDBNull(9) ? null : reader.GetString(9));
+            HeadingPath: reader.IsDBNull(9) ? null : reader.GetString(9),
+            DocDateUtc: docDateUtc,
+            DocDateSource: docDateSource,
+            Category: category,
+            SourceId: sourceId);
+    }
 
     /// <summary>
     /// 覆盖率重排：<c>(coverage desc, score desc)</c>。
@@ -2202,9 +2370,12 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         }
 
         var (folderClause, folderParams) = BuildFolderFilter(effectiveFolders);
+        var effectiveMetaFilter = ResolveEffectiveMetadataFilter(request);
+        var (metaClause, metaParams) = BuildMetadataFilter(effectiveMetaFilter);
 
         var scopeClause = "";
         var vectorScope = "";
+        bool usePreFilteredDocScope = false;
         Func<string, string, string?, bool>? effectiveSimdAuth = null;
         if (request.DocumentIds is { } documentIds)
         {
@@ -2242,8 +2413,9 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             if (authorizedCount != ids.Length) throw new UnauthorizedAccessException("指定的文档范围不可用。");
 
             // The document IDs were resolved against folder and connector filters in this snapshot.
-            folderClause = "";
+            folderClause = metaClause;
             folderParams = markers.Select((marker, i) => new SqliteParameter(marker, ids[i])).ToList();
+            folderParams.AddRange(metaParams);
         }
         else if (effectiveFolders != null && effectiveFolders.Count > 0)
         {
@@ -2310,6 +2482,67 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 }
             }
             scopeClause = " AND EXISTS (SELECT 1 FROM authorized_kb_documents a WHERE a.id=d.id)";
+        }
+
+        if (request.DocumentIds == null && !effectiveMetaFilter.IsEmpty)
+        {
+            folderClause += metaClause;
+            folderParams.AddRange(metaParams);
+
+            // 选择性自适应下推：探测匹配元数据过滤的文档基数
+            // - 0 篇：直接短路返回空快照（0ms FTS/SIMD 零开销）
+            // - <= 256 篇（窄日期窗口/高选择性）：写入 TEMP TABLE 走文档集预过滤通道，彻底消除两阶段 LIMIT 候选饥饿
+            // - > 256 篇（宽窗口）：沿用两阶段 CROSS JOIN + 外层 metadata WHERE 子句
+            var matchedDocIds = new List<string>(257);
+            using (var probeCmd = conn.CreateCommand())
+            {
+                probeCmd.Transaction = tx;
+                probeCmd.CommandText = $@"SELECT d.id FROM documents d
+                    WHERE (@connector IS NULL OR d.connector_id = @connector) {scopeClause} {folderClause}
+                    LIMIT 257";
+                probeCmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
+                foreach (var p in folderParams)
+                    probeCmd.Parameters.AddWithValue(p.ParameterName, p.Value);
+
+                using var probeReader = await probeCmd.ExecuteReaderAsync(ct);
+                while (await probeReader.ReadAsync(ct))
+                {
+                    matchedDocIds.Add(probeReader.GetString(0));
+                }
+            }
+
+            if (matchedDocIds.Count == 0)
+            {
+                return new RecallSnapshot(
+                    KnowledgeBaseId, readRevision, contentGeneration, vectorGeneration,
+                    Array.Empty<RecallItem>(),
+                    Degraded: !lexicalReady,
+                    DegradationReason: lexicalReady ? null : $"词法索引补齐中 ({lexicalStatus.ProgressPercent}%)，已降级为关键词扫描召回",
+                    ExecutedChannels: RecallChannel.None);
+            }
+
+            if (matchedDocIds.Count <= 256)
+            {
+                using (var createFiltered = conn.CreateCommand())
+                {
+                    createFiltered.Transaction = tx;
+                    createFiltered.CommandText = "CREATE TEMP TABLE IF NOT EXISTS filtered_kb_documents(id TEXT PRIMARY KEY) WITHOUT ROWID; DELETE FROM filtered_kb_documents;";
+                    await createFiltered.ExecuteNonQueryAsync(ct);
+                }
+                using (var insertFiltered = conn.CreateCommand())
+                {
+                    insertFiltered.Transaction = tx;
+                    insertFiltered.CommandText = "INSERT INTO filtered_kb_documents(id) VALUES(@id)";
+                    var idParam = insertFiltered.Parameters.Add("@id", SqliteType.Text);
+                    foreach (var docId in matchedDocIds)
+                    {
+                        idParam.Value = docId;
+                        await insertFiltered.ExecuteNonQueryAsync(ct);
+                    }
+                }
+                scopeClause += " AND c.document_id IN (SELECT id FROM filtered_kb_documents)";
+                usePreFilteredDocScope = true;
+            }
         }
         bool hasVectorCoverage = true;
         bool isDegraded = !lexicalReady;
@@ -2409,7 +2642,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 var isFloorTier = lexicalQueryPlan is { UsedRecallFloor: true } && qi == queriesToTry.Count - 1;
                 var retrieved = await ExecuteLexicalQueryInternalAsync(
                     conn, tx, table, queriesToTry[qi], request, scopeClause, folderClause,
-                    folderParams, seenChunkIds, ct, lexicalQueryPlan, isFloorTier);
+                    folderParams, seenChunkIds, ct, lexicalQueryPlan, isFloorTier, usePreFilteredDocScope);
                 if (isFloorTier && retrieved.Count > 0) usedRecallFloorHit = true;
                 bm25Items.AddRange(retrieved);
             }
@@ -2463,7 +2696,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     hop.AddAttribute("hop", "2");
                     hop.AddAttribute("source", "context_idf");
                     hop.SetDetail(exp.Term);
-                    var hopRetrieved = await ExecuteLexicalQueryInternalAsync(conn, tx, table, hopQuery, request, scopeClause, folderClause, folderParams, seenChunkIds, ct);
+                    var hopRetrieved = await ExecuteLexicalQueryInternalAsync(conn, tx, table, hopQuery, request, scopeClause, folderClause, folderParams, seenChunkIds, ct, usePreFilteredDocScope: usePreFilteredDocScope);
                     hop.SetOutput(hopRetrieved.Count);
                     if (hopRetrieved.Count > 0)
                     {
@@ -2518,13 +2751,20 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             try
             {
                 var simdItems = new List<RecallItem>();
+                bool simdScanned = false;
                 if (request.DocumentIds == null)
                 {
                     await EnsureTensorProjectionPoolLoadedAsync(conn, tx, vectorGeneration, ct);
                     var pool = InMemoryTensorProjectionPool.GetOrCreate(KnowledgeBaseId);
-                    pool.TryScanSimd(queryVector.AsSpan(), request.ConnectorId, effectiveSimdAuth, request.TopK, out simdItems);
+                    simdScanned = pool.TryScanSimd(
+                        queryVector.AsSpan(),
+                        request.ConnectorId,
+                        effectiveSimdAuth,
+                        request.TopK,
+                        out simdItems,
+                        effectiveMetaFilter.IsEmpty ? null : effectiveMetaFilter);
                 }
-                if (simdItems.Count > 0)
+                if (simdScanned)
                 {
                     vectorItems = simdItems;
                 }
@@ -2535,7 +2775,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     vecCmd.CommandText = @"
                         SELECT v.chunk_id, v.document_id, d.source_key, c.text,
                                v.vector_blob, c.document_version, d.connector_id, d.locator,
-                               c.start_line, c.end_line, c.heading_path, c.text_blob
+                               c.start_line, c.end_line, c.heading_path, c.text_blob,
+                               d.doc_date_utc, d.doc_date_source, d.category, d.source_id
                         FROM chunk_vectors v
                         JOIN chunks c ON c.id = v.chunk_id
                         JOIN documents d ON d.id = c.document_id
@@ -2560,6 +2801,10 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         var startLine = reader.IsDBNull(8) ? 0 : reader.GetInt32(8);
                         var endLine = reader.IsDBNull(9) ? 0 : reader.GetInt32(9);
                         var headingPath = reader.IsDBNull(10) ? null : reader.GetString(10);
+                        var docDateUtc = ParseStoredUtcDate(reader, 12);
+                        var docDateSource = reader.IsDBNull(13) ? null : reader.GetString(13);
+                        var category = reader.IsDBNull(14) ? null : reader.GetString(14);
+                        var sourceId = reader.IsDBNull(15) ? null : reader.GetString(15);
 
                         var docVec = BytesToFloats(blob);
                         if (queryVector.Length != docVec.Length)
@@ -2585,7 +2830,11 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                                 StartLine: startLine,
                                 EndLine: endLine,
                                 HeadingPath: headingPath,
-                                Channels: RecallChannel.Vector
+                                Channels: RecallChannel.Vector,
+                                DocDateUtc: docDateUtc,
+                                DocDateSource: docDateSource,
+                                Category: category,
+                                SourceId: sourceId
                             ));
                         }
                     }
@@ -3084,7 +3333,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            ReferenceRAG.Storage.SqliteGraphStore.EnsureOriginColumn(conn, "graph_nodes");
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.EnsureOriginColumn(conn, "graph_nodes");
             var origin = node.Metadata.TryGetValue("origin", out var o) &&
                          string.Equals(o, "manual", StringComparison.OrdinalIgnoreCase)
                 ? "manual"
@@ -3118,7 +3367,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            ReferenceRAG.Storage.SqliteGraphStore.EnsureOriginColumn(conn, "graph_edges");
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.EnsureOriginColumn(conn, "graph_edges");
             using var tx = conn.BeginTransaction();
             using var cmd = conn.CreateCommand();
             cmd.Transaction = tx;
@@ -3399,7 +3648,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            ReferenceRAG.Storage.SqliteGraphStore.ClearAutoGeneratedOnConnection(conn);
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.ClearAutoGeneratedOnConnection(conn);
         }
         finally { _writeGate.Release(); }
     }
@@ -3413,7 +3662,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            return ReferenceRAG.Storage.SqliteGraphStore.ApplyCurationRulesOnConnection(conn, rules);
+            return ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.ApplyCurationRulesOnConnection(conn, rules);
         }
         finally { _writeGate.Release(); }
     }
@@ -3427,8 +3676,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            ReferenceRAG.Storage.SqliteGraphStore.ApplyCurationRulesOnConnection(conn, rules);
-            ReferenceRAG.Storage.SqliteGraphStore.CleanupDanglingManualEdgesOnConnection(conn);
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.ApplyCurationRulesOnConnection(conn, rules);
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.CleanupDanglingManualEdgesOnConnection(conn);
         }
         finally { _writeGate.Release(); }
     }
@@ -3482,7 +3731,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
     {
         await InitializeAsync(ct);
         using var conn = CreateConnection();
-        return ReferenceRAG.Storage.SqliteGraphStore.GetDocumentHashesInternal(conn);
+        return ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.GetDocumentHashesInternal(conn);
     }
 
     public async Task UpsertBatchFileGraphsAsync(IReadOnlyList<FileGraphUpsertItem> batch, CancellationToken ct = default)
@@ -3493,7 +3742,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         try
         {
             using var conn = CreateConnection();
-            ReferenceRAG.Storage.SqliteGraphStore.UpsertBatchFileGraphsInternal(conn, batch);
+            ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.UpsertBatchFileGraphsInternal(conn, batch);
         }
         finally { _writeGate.Release(); }
     }
@@ -3502,7 +3751,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
     {
         await InitializeAsync(ct);
         using var conn = CreateConnection();
-        return ReferenceRAG.Storage.SqliteGraphStore.GetGraphViewInternal(conn, filter);
+        return ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.SqliteGraphSqlHelper.GetGraphViewInternal(conn, filter);
     }
 
     // ==================== 图谱边删除实现 ====================
@@ -3536,7 +3785,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         CancellationToken ct = default,
         string? name = null,
         DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
-        Func<string, string, string?, bool>? authorizeDocument = null)
+        Func<string, string, string?, bool>? authorizeDocument = null,
+        DocumentMetadataFilter? metadataFilter = null)
     {
         await InitializeAsync(ct);
         page = Math.Max(1, page);
@@ -3583,6 +3833,14 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             // 一个"过滤条件"退化成"匹配全库"（source_key 无索引，全表 LIKE 也是 DoS 面）。
             whereClauses.Add("(d.source_key LIKE @search ESCAPE '\\' OR d.locator LIKE @search ESCAPE '\\')");
 
+        var (docMetaClause, docMetaParams) = BuildMetadataFilter(metadataFilter);
+        if (!string.IsNullOrWhiteSpace(docMetaClause))
+        {
+            whereClauses.Add(docMetaClause.Trim().StartsWith("AND ", StringComparison.OrdinalIgnoreCase)
+                ? docMetaClause.Trim()[4..]
+                : docMetaClause.Trim());
+        }
+
         var whereSql = whereClauses.Count > 0 ? "WHERE " + string.Join(" AND ", whereClauses) : "";
         var searchPattern = string.IsNullOrWhiteSpace(search) ? null : $"%{EscapeLikePattern(search)}%";
 
@@ -3593,6 +3851,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             countCmd.CommandText = $"SELECT COUNT(*) FROM documents d {whereSql};";
             if (!string.IsNullOrWhiteSpace(connectorId)) countCmd.Parameters.AddWithValue("@connectorId", connectorId);
             if (searchPattern != null) countCmd.Parameters.AddWithValue("@search", searchPattern);
+            foreach (var p in docMetaParams) countCmd.Parameters.AddWithValue(p.ParameterName, p.Value);
             totalCount = Convert.ToInt32(await countCmd.ExecuteScalarAsync(ct));
         }
 
@@ -3606,7 +3865,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                        (SELECT COUNT(*) FROM chunks c WHERE c.document_id = d.id) AS chunk_count,
                        d.created_at, d.updated_at,
                        d.parse_status, d.diagnostic_message, d.title, {matchedField},
-                       d.chunking_spec_id, d.book_config_json, d.embedding_status, d.graph_status, d.file_size_bytes
+                       d.chunking_spec_id, d.book_config_json, d.embedding_status, d.graph_status, d.file_size_bytes,
+                       d.doc_date_utc, d.doc_date_source, d.category, d.source_id
                 FROM documents d
                 {whereSql}
                 ORDER BY {order}
@@ -3614,6 +3874,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             ";
             if (!string.IsNullOrWhiteSpace(connectorId)) queryCmd.Parameters.AddWithValue("@connectorId", connectorId);
             if (searchPattern != null) queryCmd.Parameters.AddWithValue("@search", searchPattern);
+            foreach (var p in docMetaParams) queryCmd.Parameters.AddWithValue(p.ParameterName, p.Value);
             queryCmd.Parameters.AddWithValue("@limit", pageSize);
             queryCmd.Parameters.AddWithValue("@offset", offset);
 
@@ -3639,7 +3900,11 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     BookConfigJson: reader.FieldCount > 15 && !reader.IsDBNull(15) ? reader.GetString(15) : null,
                     EmbeddingStatus: reader.FieldCount > 16 && !reader.IsDBNull(16) ? reader.GetString(16) : null,
                     GraphStatus: reader.FieldCount > 17 && !reader.IsDBNull(17) ? reader.GetString(17) : null,
-                    FileSizeBytes: reader.FieldCount > 18 && !reader.IsDBNull(18) ? reader.GetInt64(18) : 0
+                    FileSizeBytes: reader.FieldCount > 18 && !reader.IsDBNull(18) ? reader.GetInt64(18) : 0,
+                    DocDateUtc: reader.FieldCount > 19 ? ParseStoredUtcDate(reader, 19) : null,
+                    DocDateSource: reader.FieldCount > 20 && !reader.IsDBNull(20) ? reader.GetString(20) : null,
+                    Category: reader.FieldCount > 21 && !reader.IsDBNull(21) ? reader.GetString(21) : null,
+                    SourceId: reader.FieldCount > 22 && !reader.IsDBNull(22) ? reader.GetString(22) : null
                 ));
             }
         }

@@ -108,7 +108,7 @@ var isService = ServiceManager.ConfigureService(args, builder);
 // Add services to the container
 var serviceConfig = builder.Configuration.GetSection("ReferenceRAG:Service");
 builder.Services.AddControllers()
-    .AddApplicationPart(typeof(ReferenceRAG.Service.Controllers.AIQueryController).Assembly)
+    .AddApplicationPart(typeof(ReferenceRAG.Service.Controllers.SystemController).Assembly)
     .AddJsonOptions(options =>
     {
         options.JsonSerializerOptions.PropertyNamingPolicy = null;
@@ -246,10 +246,6 @@ catch (UnauthorizedAccessException ex)
     Console.ResetColor();
     throw;
 }
-#endregion
-
-#region 初始化搜索索引
-await app.InitializeSearchAsync();
 #endregion
 
 #region 中间件：支持程序重启

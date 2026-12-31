@@ -811,7 +811,11 @@ public class KnowledgeBasesController : ControllerBase
         [FromQuery] string? connectorId = null,
         CancellationToken ct = default,
         [FromQuery] string? name = null,
-        [FromQuery] DocumentNameMatch nameMatch = DocumentNameMatch.Contains)
+        [FromQuery] DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
+        [FromQuery] string? dateFrom = null,
+        [FromQuery] string? dateTo = null,
+        [FromQuery] string? category = null,
+        [FromQuery] string? sourceId = null)
     {
         var key = ControllerContext.HttpContext?.Items["CurrentApiKey"] as ApiKeyEntity;
         if (key != null && !ApiKeyPermissionMatrix.CanAccessKnowledgeBase(key, id))
@@ -820,9 +824,21 @@ public class KnowledgeBasesController : ControllerBase
         }
         if (!Enum.IsDefined(nameMatch) || name is { Length: > 256 })
             return BadRequest(new { message = "name 最长 256 字符，nameMatch 可为 exact、prefix 或 contains。" });
+
+        ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DocumentMetadataFilter metadataFilter;
+        try
+        {
+            metadataFilter = ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DateRangeFilterNormalizer.Normalize(
+                dateFrom, dateTo, category, sourceId);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
+        }
+
         var allowedSources = ApiKeyPermissionMatrix.GetEffectiveAllowedSources(key);
         var (docs, total) = await _kbService.GetDocumentsAsync(id, page, pageSize, search, connectorId, ct,
-            name, nameMatch, allowedSources);
+            name, nameMatch, allowedSources, metadataFilter.IsEmpty ? null : metadataFilter);
         return Ok(new { items = docs, total, page, pageSize });
     }
 
@@ -1446,6 +1462,16 @@ public class KnowledgeBaseSearchController : ControllerBase
             {
                 return BadRequest(new { message = "pathPrefix 必须是规范化的相对路径，不能包含 '..'。" });
             }
+        }
+
+        try
+        {
+            ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DateRangeFilterNormalizer.Normalize(
+                request.DateFrom, request.DateTo, request.Category, request.SourceId);
+        }
+        catch (ArgumentException ex)
+        {
+            return BadRequest(new { message = ex.Message });
         }
 
         try

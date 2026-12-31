@@ -21,7 +21,6 @@
     <PackageReference Include="Tokenizers.HuggingFace" Condition="'$(GpuBackend)' != 'remote'" />
     <PackageReference Include="Tokenizers.HuggingFace" Condition="'$(GpuBackend)' == 'remote'" ExcludeAssets="native" />
     <PackageReference Include="Microsoft.Data.Sqlite" />
-    <PackageReference Include="Microsoft.SemanticKernel.Connectors.SqliteVec" />
     <PackageReference Include="System.Management" />
   </ItemGroup>
 

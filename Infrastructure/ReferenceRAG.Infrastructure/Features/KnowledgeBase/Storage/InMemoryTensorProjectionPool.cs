@@ -5,6 +5,7 @@ using System.Linq;
 using System.Numerics.Tensors;
 using System.Runtime.InteropServices;
 using System.Threading;
+using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 
 namespace ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage;
@@ -40,6 +41,11 @@ public sealed class InMemoryTensorProjectionPool
         public readonly int[] StartLines;
         public readonly int[] EndLines;
         public readonly string?[] HeadingPaths;
+        public readonly long[] DocDateEpochMs;
+        public readonly DateTime?[] DocDateUtcs;
+        public readonly string?[] DocDateSources;
+        public readonly string?[] Categories;
+        public readonly string?[] SourceIds;
 
         public TensorSnapshot(
             long vectorGeneration,
@@ -55,7 +61,12 @@ public sealed class InMemoryTensorProjectionPool
             string?[] locators,
             int[] startLines,
             int[] endLines,
-            string?[] headingPaths)
+            string?[] headingPaths,
+            long[] docDateEpochMs,
+            DateTime?[] docDateUtcs,
+            string?[] docDateSources,
+            string?[] categories,
+            string?[] sourceIds)
         {
             VectorGeneration = vectorGeneration;
             Dimensions = dimensions;
@@ -71,6 +82,11 @@ public sealed class InMemoryTensorProjectionPool
             StartLines = startLines;
             EndLines = endLines;
             HeadingPaths = headingPaths;
+            DocDateEpochMs = docDateEpochMs;
+            DocDateUtcs = docDateUtcs;
+            DocDateSources = docDateSources;
+            Categories = categories;
+            SourceIds = sourceIds;
         }
     }
 
@@ -93,6 +109,28 @@ public sealed class InMemoryTensorProjectionPool
         long vectorGeneration,
         int dimensions,
         IReadOnlyList<(string ChunkId, string DocumentId, string SourceKey, string Text, float[] Vector, long DocVersion, string ConnectorId, string? Locator, int StartLine, int EndLine, string? HeadingPath)> items)
+    {
+        if (items == null || items.Count == 0 || dimensions <= 0)
+        {
+            SwapSnapshot(vectorGeneration, dimensions, Array.Empty<(string, string, string, string, float[], long, string, string?, int, int, string?, long?, DateTime?, string?, string?, string?)>());
+            return;
+        }
+
+        var expanded = new List<(string ChunkId, string DocumentId, string SourceKey, string Text, float[] Vector, long DocVersion, string ConnectorId, string? Locator, int StartLine, int EndLine, string? HeadingPath, long? DocDateEpochMs, DateTime? DocDateUtc, string? DocDateSource, string? Category, string? SourceId)>(items.Count);
+        foreach (var it in items)
+        {
+            expanded.Add((it.ChunkId, it.DocumentId, it.SourceKey, it.Text, it.Vector, it.DocVersion, it.ConnectorId, it.Locator, it.StartLine, it.EndLine, it.HeadingPath, null, null, null, null, null));
+        }
+        SwapSnapshot(vectorGeneration, dimensions, expanded);
+    }
+
+    /// <summary>
+    /// 无锁原子替换当前连续内存向量矩阵（含文档日期与分类/来源列式元数据）
+    /// </summary>
+    public void SwapSnapshot(
+        long vectorGeneration,
+        int dimensions,
+        IReadOnlyList<(string ChunkId, string DocumentId, string SourceKey, string Text, float[] Vector, long DocVersion, string ConnectorId, string? Locator, int StartLine, int EndLine, string? HeadingPath, long? DocDateEpochMs, DateTime? DocDateUtc, string? DocDateSource, string? Category, string? SourceId)> items)
     {
         if (items == null || items.Count == 0 || dimensions <= 0)
         {
@@ -120,6 +158,23 @@ public sealed class InMemoryTensorProjectionPool
         var startLines = new int[count];
         var endLines = new int[count];
         var headingPaths = new string?[count];
+        var docDateEpochMs = new long[count];
+        var docDateUtcs = new DateTime?[count];
+        var docDateSources = new string?[count];
+        var categories = new string?[count];
+        var sourceIds = new string?[count];
+
+        var internPool = new Dictionary<string, string>(StringComparer.Ordinal);
+        string? Intern(string? val)
+        {
+            if (string.IsNullOrEmpty(val)) return null;
+            if (!internPool.TryGetValue(val, out var existing))
+            {
+                existing = val;
+                internPool[val] = existing;
+            }
+            return existing;
+        }
 
         for (int i = 0; i < count; i++)
         {
@@ -134,6 +189,11 @@ public sealed class InMemoryTensorProjectionPool
             startLines[i] = item.StartLine;
             endLines[i] = item.EndLine;
             headingPaths[i] = item.HeadingPath;
+            docDateEpochMs[i] = item.DocDateEpochMs ?? long.MinValue;
+            docDateUtcs[i] = item.DocDateUtc;
+            docDateSources[i] = Intern(item.DocDateSource);
+            categories[i] = Intern(item.Category);
+            sourceIds[i] = Intern(item.SourceId);
 
             var copyLength = Math.Min(dimensions, item.Vector.Length);
             Buffer.BlockCopy(item.Vector, 0, matrix, i * dimensions * sizeof(float), copyLength * sizeof(float));
@@ -153,7 +213,12 @@ public sealed class InMemoryTensorProjectionPool
             locators,
             startLines,
             endLines,
-            headingPaths
+            headingPaths,
+            docDateEpochMs,
+            docDateUtcs,
+            docDateSources,
+            categories,
+            sourceIds
         );
 
         _swapLock.EnterWriteLock();
@@ -168,14 +233,15 @@ public sealed class InMemoryTensorProjectionPool
     }
 
     /// <summary>
-    /// SIMD 硬件指令集批量比对全量连续内存向量
+    /// SIMD 硬件指令集批量比对全量连续内存向量（支持日期范围/分类/来源 O(1) 前置过滤）
     /// </summary>
     public bool TryScanSimd(
         ReadOnlySpan<float> queryVector,
         string? targetConnectorId,
         Func<string, string, string?, bool>? authorizeDocument,
         int topK,
-        out List<RecallItem> results)
+        out List<RecallItem> results,
+        DocumentMetadataFilter? metadataFilter = null)
     {
         results = new List<RecallItem>();
         var snap = _activeSnapshot;
@@ -188,6 +254,13 @@ public sealed class InMemoryTensorProjectionPool
         int count = snap.Count;
         var matrixSpan = snap.ContiguousMatrix.AsSpan();
 
+        bool hasDateFrom = metadataFilter?.DateFromUtc.HasValue == true;
+        bool hasDateTo = metadataFilter?.DateToUtc.HasValue == true;
+        long dateFromMs = hasDateFrom ? metadataFilter!.DateFromEpochMs!.Value : long.MinValue;
+        long dateToMs = hasDateTo ? metadataFilter!.DateToEpochMs!.Value : long.MaxValue;
+        string? filterCategory = string.IsNullOrWhiteSpace(metadataFilter?.Category) ? null : metadataFilter!.Category;
+        string? filterSourceId = string.IsNullOrWhiteSpace(metadataFilter?.SourceId) ? null : metadataFilter!.SourceId;
+
         // 临时存储所有得分
         var scoredList = new List<(int Index, double Score)>(Math.Min(count, 1024));
 
@@ -199,6 +272,23 @@ public sealed class InMemoryTensorProjectionPool
                 continue;
             }
             if (authorizeDocument != null && !authorizeDocument(snap.ConnectorIds[i], snap.SourceKeys[i], snap.Locators[i]))
+            {
+                continue;
+            }
+
+            // 日期范围、分类与来源 O(1) 前置过滤下推（在 SIMD 向量计算前剪枝）
+            if (hasDateFrom || hasDateTo)
+            {
+                var docMs = snap.DocDateEpochMs[i];
+                if (docMs == long.MinValue) continue;
+                if (hasDateFrom && docMs < dateFromMs) continue;
+                if (hasDateTo && docMs > dateToMs) continue;
+            }
+            if (filterCategory != null && !string.Equals(snap.Categories[i], filterCategory, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            if (filterSourceId != null && !string.Equals(snap.SourceIds[i], filterSourceId, StringComparison.OrdinalIgnoreCase))
             {
                 continue;
             }
@@ -229,7 +319,11 @@ public sealed class InMemoryTensorProjectionPool
                 StartLine: snap.StartLines[idx],
                 EndLine: snap.EndLines[idx],
                 HeadingPath: snap.HeadingPaths[idx],
-                Channels: RecallChannel.Vector
+                Channels: RecallChannel.Vector,
+                DocDateUtc: snap.DocDateUtcs[idx],
+                DocDateSource: snap.DocDateSources[idx],
+                Category: snap.Categories[idx],
+                SourceId: snap.SourceIds[idx]
             ));
         }
 

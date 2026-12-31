@@ -189,39 +189,6 @@ public static class RagWebHostExtensions
         if (!string.IsNullOrEmpty(modelDir) && !Directory.Exists(modelDir))
             Directory.CreateDirectory(modelDir);
 
-        var catalogStore = app.Services.GetService<ReferenceRAG.Core.Features.KnowledgeBase.Storage.ICatalogStore>();
-        if (catalogStore != null)
-        {
-            try
-            {
-                await ReferenceRAG.Infrastructure.Features.KnowledgeBase.Storage.LegacySourceMigrator.MigrateLegacySourcesAsync(
-                    catalogStore, configManager, app.Logger);
-            }
-            catch (Exception ex)
-            {
-                app.Logger.LogCritical(ex, "旧版知识来源迁移失败；为避免未完成迁移时发生错误删除，宿主启动已中止");
-                throw;
-            }
-        }
-
         return app;
-    }
-
-    /// <summary>
-    /// 初始化 BM25 索引，须在 Kestrel 启动前调用。
-    /// </summary>
-    public static async Task InitializeSearchAsync(this WebApplication app)
-    {
-        using var scope = app.Services.CreateScope();
-        var searchService = scope.ServiceProvider.GetRequiredService<ISearchService>();
-        try
-        {
-            await searchService.InitializeAsync();
-            app.Logger.LogInformation("搜索服务 BM25 索引初始化完成");
-        }
-        catch (Exception ex)
-        {
-            app.Logger.LogWarning(ex, "BM25 索引初始化失败，混合搜索可能退化为纯向量搜索");
-        }
     }
 }

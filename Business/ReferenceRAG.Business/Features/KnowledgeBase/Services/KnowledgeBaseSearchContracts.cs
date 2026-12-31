@@ -45,7 +45,11 @@ public sealed record KnowledgeEvidenceHit(
     [property: JsonPropertyName("scoreKind")] ScoreKind ScoreKind = ScoreKind.RRF,
     [property: JsonPropertyName("isFloor")] bool IsFloor = false,
     [property: JsonPropertyName("coverage")] double? Coverage = null,
-    [property: JsonPropertyName("headingPath")] string? HeadingPath = null)
+    [property: JsonPropertyName("headingPath")] string? HeadingPath = null,
+    [property: JsonPropertyName("docDateUtc")] DateTime? DocDateUtc = null,
+    [property: JsonPropertyName("docDateSource")] string? DocDateSource = null,
+    [property: JsonPropertyName("category")] string? Category = null,
+    [property: JsonPropertyName("sourceId")] string? SourceId = null)
 {
     [JsonPropertyName("chunkId")]
     public string ChunkId => CitationRef.ChunkId;
@@ -88,7 +92,11 @@ public sealed record KnowledgeEvidenceHit(
             Coverage: Coverage,
             IsFloor: IsFloor,
             Channels: ch,
-            KnowledgeBaseId: KnowledgeBaseId
+            KnowledgeBaseId: KnowledgeBaseId,
+            DocDateUtc: DocDateUtc,
+            DocDateSource: DocDateSource,
+            Category: Category,
+            SourceId: SourceId
         );
     }
 }
@@ -127,7 +135,11 @@ public sealed record KnowledgeBaseSearchRequest(
     [property: JsonPropertyName("folders")] IReadOnlyList<string>? Folders = null,
     [property: JsonPropertyName("queryVector")] float[]? QueryVector = null,
     [property: JsonPropertyName("useLexicalTokenizer")] bool UseLexicalTokenizer = false,
-    [property: JsonPropertyName("documentIds")] IReadOnlyList<string>? DocumentIds = null)
+    [property: JsonPropertyName("documentIds")] IReadOnlyList<string>? DocumentIds = null,
+    [property: JsonPropertyName("dateFrom")] string? DateFrom = null,
+    [property: JsonPropertyName("dateTo")] string? DateTo = null,
+    [property: JsonPropertyName("category")] string? Category = null,
+    [property: JsonPropertyName("sourceId")] string? SourceId = null)
 {
     [JsonIgnore]
     public SearchCaller? Caller { get; init; }
@@ -143,7 +155,11 @@ public sealed record KnowledgeBaseSearchRequest(
         AllowDegrade: old.AllowDegrade,
         Folders: old.Folders,
         QueryVector: old.QueryVector,
-        UseLexicalTokenizer: old.UseLexicalTokenizer
+        UseLexicalTokenizer: old.UseLexicalTokenizer,
+        DateFrom: old.DateFrom,
+        DateTo: old.DateTo,
+        Category: old.Category,
+        SourceId: old.SourceId
     )
     {
         AuthorizedSourceNames = old.AuthorizedSourceNames

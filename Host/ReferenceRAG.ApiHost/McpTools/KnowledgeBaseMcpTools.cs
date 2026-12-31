@@ -94,7 +94,11 @@ public class KnowledgeBaseMcpTools
         [Description("检索查询文本（必填）。使用完整的问题或查询短语")] string query,
         [Description("目标知识库 ID 列表（可选），须为 JSON 数组字符串，形如 [\"kb_1\",\"kb_2\"]；留空则查全部已启用知识库")] string? knowledgeBaseIds = null,
         [Description("返回候选条数，默认 5，上限 50（超出按 50 处理）")] int topK = 5,
-        [Description("使用免向量词法检索")] bool useLexicalTokenizer = false)
+        [Description("使用免向量词法检索")] bool useLexicalTokenizer = false,
+        [Description("起始日期（含），支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳")] string? dateFrom = null,
+        [Description("截止日期（含），纯日期 YYYY-MM-DD 自动展开至当日 23:59:59.999Z")] string? dateTo = null,
+        [Description("文档 Frontmatter 分类精确匹配（忽略大小写，最大 128 字符）")] string? category = null,
+        [Description("文档 Frontmatter source_id 精确匹配（忽略大小写，最大 128 字符）")] string? sourceId = null)
     {
         using var scope = _serviceProvider.CreateScope();
         if (!McpPermissionGuard.CheckPermission(scope.ServiceProvider, nameof(KnowledgeBaseSearch), out var error))
@@ -112,6 +116,7 @@ public class KnowledgeBaseMcpTools
             try
             {
                 targetIds = McpInputAdapters.ParseKnowledgeBaseIds(knowledgeBaseIds);
+                McpInputAdapters.ParseMetadataFilter(dateFrom, dateTo, category, sourceId);
             }
             catch (McpInputArgumentException ex)
             {
@@ -155,7 +160,11 @@ public class KnowledgeBaseMcpTools
                 KnowledgeBaseIds: targetIds,
                 TopK: effectiveTopK,
                 FailurePolicy: FailurePolicy.AllowPartial,
-                UseLexicalTokenizer: useLexicalTokenizer
+                UseLexicalTokenizer: useLexicalTokenizer,
+                DateFrom: dateFrom,
+                DateTo: dateTo,
+                Category: category,
+                SourceId: sourceId
             ) { AuthorizedSourceNames = GetAllowedSources(scope.ServiceProvider) };
 
             var response = await searchService.SearchAsync(request);
@@ -190,7 +199,11 @@ public class KnowledgeBaseMcpTools
                     scoreKind = item.ScoreKind.ToString(),
                     channels = ChannelsOf(item.Channels),
                     documentVersion = item.DocumentVersion,
-                    connectorId = item.ConnectorId
+                    connectorId = item.ConnectorId,
+                    docDateUtc = item.DocDateUtc,
+                    docDateSource = item.DocDateSource,
+                    category = item.Category,
+                    sourceId = item.SourceId
                 })
             });
         }

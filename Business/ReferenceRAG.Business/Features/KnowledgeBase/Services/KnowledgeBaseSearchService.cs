@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using Microsoft.Extensions.Logging;
+using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Features.ModelManagement.Services;
@@ -172,6 +173,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                 throw new ArgumentException("documentIds 必须包含 1 至 32 个有效文档 ID。");
             documentIds = documentIds.Select(id => id.Trim()).Distinct(StringComparer.Ordinal).ToArray();
         }
+
+        var metadataFilter = DateRangeFilterNormalizer.Normalize(
+            request.DateFrom,
+            request.DateTo,
+            request.Category,
+            request.SourceId);
 
         var caller = request.Caller;
         if (caller == null && request.AuthorizedSourceNames != null)
@@ -499,7 +506,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
                         DocumentIds: documentIds,
                         PathPrefix: documentIds == null ? null : request.PathPrefix,
-                        VectorOnly: !kbUseLexical && kbQueryVector is { Length: > 0 }
+                        VectorOnly: !kbUseLexical && kbQueryVector is { Length: > 0 },
+                        MetadataFilter: metadataFilter.IsEmpty ? null : metadataFilter
                     ) { AuthorizeDocument = auth == null ? null : auth.Allows }, ct);
 
                     if (auth != null || documentIds != null)
@@ -657,7 +665,11 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     ScoreKind: item.ScoreKind,
                     IsFloor: item.IsFloor,
                     Coverage: item.Coverage,
-                    HeadingPath: item.HeadingPath
+                    HeadingPath: item.HeadingPath,
+                    DocDateUtc: item.DocDateUtc,
+                    DocDateSource: item.DocDateSource,
+                    Category: item.Category,
+                    SourceId: item.SourceId
                 ) { ScoreTrace = item.ScoreTrace };
 
                 scored.Add((hit, item.Score, fbResult.Multiplier));

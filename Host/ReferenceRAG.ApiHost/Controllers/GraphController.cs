@@ -25,8 +25,6 @@ namespace ReferenceRAG.Service.Controllers;
 [RequireScope("search:graph")]
 public partial class GraphController : ControllerBase
 {
-    private readonly IGraphStore _graphStore;
-    private readonly IVectorStore? _vectorStore;
     private readonly IGraphIndexingService _graphIndexingService;
     private readonly ConfigManager _configManager;
     private readonly ILogger<GraphController> _logger;
@@ -67,19 +65,15 @@ public partial class GraphController : ControllerBase
     internal static Func<Task>? BeforeGraphClearHook { get; set; }
 
     public GraphController(
-        IGraphStore graphStore,
         IGraphIndexingService graphIndexingService,
         ConfigManager configManager,
         ILogger<GraphController> logger,
-        IVectorStore? vectorStore = null,
         IServiceProvider? serviceProvider = null,
         IKnowledgeBaseStorageManager? kbStorageManager = null,
         ICatalogStore? catalogStore = null,
         KnowledgeBaseJobCoordinator? jobCoordinator = null,
         IIndexEventPublisher? eventPublisher = null)
     {
-        _graphStore = graphStore;
-        _vectorStore = vectorStore ?? serviceProvider?.GetService<IVectorStore>();
         _graphIndexingService = graphIndexingService;
         _configManager = configManager;
         _logger = logger;
@@ -181,8 +175,7 @@ public partial class GraphController : ControllerBase
         if (_kbStorageManager == null || _catalogStore == null)
         {
             foreach (var id in scope.Ids) _rebuildingByKb.TryRemove(id, out _);
-            if (LegacyGraphUnavailable())
-                return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
+            return StatusCode(503, new { error = "知识库存储服务不可用" });
         }
 
         var entityStrategy = GraphEntityStrategyFactory.Resolve(strategy);
@@ -353,58 +346,6 @@ public partial class GraphController : ControllerBase
                   }
                   return;
                 }
-
-                // 回退到旧全局重建
-                if (_vectorStore == null || LegacyGraphUnavailable())
-                {
-                    _logger.LogWarning("图谱重建被中止：未配置旧存储或图谱处于不可用状态");
-                    return;
-                }
-
-                var config = _configManager.Load();
-                var enabledSources = config.Sources
-                    .Where(s => s.Enabled)
-                    .Select(s => s.Name)
-                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
-
-                var files = (await _vectorStore.GetAllFilesAsync())
-                    .Where(f => enabledSources.Contains(f.Source))
-                    .ToList();
-
-                var filenameMap = GraphFilenameMapper.BuildFilenameMap(files);
-                Func<string, string?> resolver = shortId =>
-                    filenameMap.TryGetValue(shortId, out var full) ? full : null;
-
-                var fileIds = files.Select(f => f.Id).ToList();
-                var chunksByFileId = (await _vectorStore.GetChunksByFileIdsAsync(fileIds))
-                    .GroupBy(c => c.FileId)
-                    .ToDictionary(g => g.Key, g => g.ToList());
-
-                await _graphStore.ClearAllAsync();
-
-                foreach (var file in files)
-                {
-                    try
-                    {
-                        if (!System.IO.File.Exists(file.Path)) continue;
-                        var content = await System.IO.File.ReadAllTextAsync(file.Path);
-                        var chunks = chunksByFileId.GetValueOrDefault(file.Id, new List<ChunkRecord>());
-                        await _graphIndexingService.UpdateGraphAsync(file, content, chunks, default, resolver);
-                        rebuilt++;
-                    }
-                    catch (Exception ex)
-                    {
-                        failed++;
-                        _logger.LogWarning(ex, "图谱重建单文件失败: {Path}", file.Path);
-                    }
-
-                    await Task.Yield();
-                }
-
-                sw.Stop();
-                _logger.LogInformation(
-                    "图谱独立重建完成: rebuilt={Rebuilt}, failed={Failed}, elapsed={Elapsed}ms",
-                    rebuilt, failed, sw.ElapsedMilliseconds);
             }
             catch (Exception ex)
             {
@@ -574,19 +515,7 @@ public partial class GraphController : ControllerBase
             }
         }
 
-        if (LegacyGraphUnavailable())
-        {
-            return Ok(new { nodes = Array.Empty<object>(), edges = Array.Empty<object>(), totalMatchingNodes = 0, truncated = false });
-        }
-
-        var legacyResult = await _graphStore.GetGraphViewAsync(filter, ct);
-        return Ok(new
-        {
-            nodes = legacyResult.Nodes,
-            edges = legacyResult.Edges,
-            totalMatchingNodes = legacyResult.TotalMatchingNodes,
-            truncated = legacyResult.Truncated
-        });
+        return Ok(new { nodes = Array.Empty<object>(), edges = Array.Empty<object>(), totalMatchingNodes = 0, truncated = false });
     }
 
     [HttpGet("node")]
@@ -614,10 +543,7 @@ public partial class GraphController : ControllerBase
             return NotFound(new { error = $"节点不存在: {nodeId}" });
         }
 
-        if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
-        var legacyNode = await _graphStore.GetNodeAsync(nodeId);
-        if (legacyNode == null) return NotFound(new { error = $"节点不存在: {nodeId}" });
-        return Ok(legacyNode);
+        return NotFound(new { error = $"节点不存在: {nodeId}" });
     }
 
     [HttpGet("neighbors")]
@@ -672,9 +598,7 @@ public partial class GraphController : ControllerBase
             return Ok(merged);
         }
 
-        if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
-        var legacyResult = await _graphStore.GetNeighborsAsync(nodeId, depth, types);
-        return Ok(legacyResult);
+        return Ok(new GraphTraversalResult { RootId = nodeId, Depth = depth });
     }
 
     [HttpGet("search")]
@@ -713,9 +637,7 @@ public partial class GraphController : ControllerBase
             return Ok(mergedList);
         }
 
-        if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
-        var legacyNodes = await _graphStore.SearchNodesAsync(q, limit);
-        return Ok(legacyNodes);
+        return Ok(new List<GraphNode>());
     }
 
     /// <summary>
@@ -773,10 +695,6 @@ public partial class GraphController : ControllerBase
                     break;
                 }
             }
-        }
-        else if (!LegacyGraphUnavailable())
-        {
-            summary = await _graphStore.GetEntitySummaryAsync(nodeId, name, relatedLimit, ct);
         }
 
         if (_entitySummaryCache.Count > 2048) _entitySummaryCache.Clear();
@@ -849,19 +767,6 @@ public partial class GraphController : ControllerBase
             return Ok(mergedResult);
         }
 
-        if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
-        foreach (var id in request.RootIds.Distinct())
-        {
-            var sub = await _graphStore.GetNeighborsAsync(id, depth);
-            foreach (var n in sub.Nodes)
-                if (seenNodes.Add(n.Id)) mergedResult.Nodes.Add(n);
-            foreach (var e in sub.Edges)
-            {
-                var key = $"{e.FromId}>{e.ToId}>{e.Type}";
-                if (seenEdges.Add(key)) mergedResult.Edges.Add(e);
-            }
-        }
-
         return Ok(mergedResult);
     }
 
@@ -897,9 +802,7 @@ public partial class GraphController : ControllerBase
             return Ok(Wrap(scope, total, perKb));
         }
 
-        if (LegacyGraphUnavailable()) return Conflict(new { error = "词法索引模式下旧知识图谱可能过期，暂不可用" });
-        var legacyStats = await _graphStore.GetStatsAsync();
-        return Ok(Wrap(scope, legacyStats, new List<GraphStatsPerKb>()));
+        return Ok(Wrap(scope, new GraphStats(), new List<GraphStatsPerKb>()));
     }
 
     /// <summary>
@@ -910,13 +813,6 @@ public partial class GraphController : ControllerBase
         new(scope.KindText, scope.Ids, scope.RequestedRaw,
             stats.NodeCount, stats.DocCount, stats.TagCount, stats.HeadingCount,
             stats.ExternalCount, stats.EdgeCount, perKb);
-
-    private bool LegacyGraphUnavailable()
-    {
-        var config = _configManager.Load();
-        return !config.Indexing.EmbeddingEnabled || config.Search.EnableLexical ||
-            LexicalIndexCoordinator.HasPersistedStaleVectors(Path.Combine(config.DataPath ?? "data", "vectors.db"));
-    }
 
     /// <summary>
     /// 人工干预（节点/边增删）必须落到「一个具体的库」：全量作用域对写入没有意义。
@@ -982,9 +878,7 @@ public partial class GraphController : ControllerBase
             return Ok(node);
         }
 
-        await _graphStore.UpsertNodeAsync(node, ct);
-        InvalidateEntitySummaryCache();
-        return Ok(node);
+        return StatusCode(503, new { error = "知识库存储服务不可用" });
     }
 
     [RequireScope("index:write", "Execute")]
@@ -1016,9 +910,7 @@ public partial class GraphController : ControllerBase
             return NoContent();
         }
 
-        await _graphStore.DeleteNodeAsync(nodeId, ct);
-        InvalidateEntitySummaryCache();
-        return NoContent();
+        return StatusCode(503, new { error = "知识库存储服务不可用" });
     }
 
     [RequireScope("index:write", "Execute")]
@@ -1051,9 +943,7 @@ public partial class GraphController : ControllerBase
             return Ok(edge);
         }
 
-        await _graphStore.UpsertEdgesAsync(new[] { edge }, ct);
-        InvalidateEntitySummaryCache();
-        return Ok(edge);
+        return StatusCode(503, new { error = "知识库存储服务不可用" });
     }
 
     [RequireScope("index:write", "Dangerous")]
@@ -1080,9 +970,7 @@ public partial class GraphController : ControllerBase
             return Ok(new { success = ok });
         }
 
-        var legacyOk = await _graphStore.DeleteEdgeAsync(fromId, toId, edgeType, ct);
-        InvalidateEntitySummaryCache();
-        return Ok(new { success = legacyOk });
+        return StatusCode(503, new { error = "知识库存储服务不可用" });
     }
 
     /// <summary>
@@ -1201,10 +1089,6 @@ public partial class GraphController : ControllerBase
             {
                 await using var lease = await _kbStorageManager.AcquireLeaseAsync(resolvedKbId, StorageAccess.ReadOnly, ct);
                 await PopulateFromStoreAsync(lease.Store.GraphStore, resolvedKbId);
-            }
-            else
-            {
-                await PopulateFromStoreAsync(_graphStore, resolvedKbId);
             }
         }
         catch (Exception ex)

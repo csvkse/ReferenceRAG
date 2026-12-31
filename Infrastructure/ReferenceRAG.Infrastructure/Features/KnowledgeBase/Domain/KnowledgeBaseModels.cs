@@ -1,4 +1,5 @@
 using System.Text.Json.Serialization;
+using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Models;
 
 namespace ReferenceRAG.Core.Features.KnowledgeBase.Domain;
@@ -356,7 +357,8 @@ public sealed record IndexBatch(
     long? ExpectedReadRevision = null,
     IndexFileGraph? Graph = null,
     [property: JsonIgnore] Func<CancellationToken, Task<bool>>? ValidateBeforeCommit = null,
-    string? Title = null);
+    string? Title = null,
+    DocumentMetadata? Metadata = null);
 
 public sealed record IndexFileGraph(GraphNode Node, IReadOnlyList<GraphNode> ExtraNodes, IReadOnlyList<GraphEdge> Edges);
 
@@ -383,7 +385,8 @@ public sealed record RecallRequest(
     IReadOnlyList<string>? Folders = null,
     IReadOnlyList<string>? DocumentIds = null,
     string? PathPrefix = null,
-    bool VectorOnly = false)
+    bool VectorOnly = false,
+    DocumentMetadataFilter? MetadataFilter = null)
 {
     /// <summary>Trusted server-side document filter, evaluated before candidate limits.</summary>
     [System.Text.Json.Serialization.JsonIgnore]
@@ -423,7 +426,11 @@ public sealed record RecallItem(
     /// 所属物理知识库 ID（跨库扇出后由 SearchService 回填）。
     /// 调用方以此把结果关联回具体库，例如 kb_drilldown 定位切片时必需。
     /// </summary>
-    string? KnowledgeBaseId = null)
+    string? KnowledgeBaseId = null,
+    DateTime? DocDateUtc = null,
+    string? DocDateSource = null,
+    string? Category = null,
+    string? SourceId = null)
 {
     public ScoreTrace? ScoreTrace { get; init; }
 }
@@ -558,7 +565,11 @@ public sealed record KnowledgeBaseDocumentRecord(
     string? BookConfigJson = null,
     string? EmbeddingStatus = null,
     string? GraphStatus = null,
-    long FileSizeBytes = 0)
+    long FileSizeBytes = 0,
+    DateTime? DocDateUtc = null,
+    string? DocDateSource = null,
+    string? Category = null,
+    string? SourceId = null)
 {
     public string FileName => GetFileName(SourceKey);
 

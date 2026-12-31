@@ -24,16 +24,6 @@ public class Fts5BM25Store : IBM25Store, IScopedLexicalStore, IDisposable
     // FTS5 表名
     private const string FtsTableName = "bm25_fts";
 
-    /// <summary>生产用：接受共享连接，与其他 Store 共用同一连接和锁。</summary>
-    public Fts5BM25Store(SharedSqliteConnection sharedDb, ILogger<Fts5BM25Store>? logger = null)
-    {
-        _logger = logger;
-        _connection = sharedDb.Connection;
-        _lock = sharedDb.Lock;
-        _ownsResources = false;
-        InitializeDatabase();
-    }
-
     /// <summary>兼容构造函数（测试 / 独立使用）。</summary>
     public Fts5BM25Store(string dbPath, ILogger<Fts5BM25Store>? logger = null)
     {

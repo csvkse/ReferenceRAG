@@ -149,7 +149,8 @@ public interface IKnowledgeBaseService
         CancellationToken ct = default,
         string? name = null,
         DocumentNameMatch nameMatch = DocumentNameMatch.Contains,
-        IReadOnlyList<string>? allowedSources = null);
+        IReadOnlyList<string>? allowedSources = null,
+        ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DocumentMetadataFilter? metadataFilter = null);
 
     Task<KnowledgeBaseDocumentRecord?> GetDocumentByIdAsync(
         string knowledgeBaseId,
@@ -259,7 +260,11 @@ public sealed record CrossKnowledgeBaseSearchRequest(
     float[]? QueryVector = null,
     bool UseLexicalTokenizer = false,
     bool AllowDegrade = false,
-    IReadOnlyList<string>? Folders = null)
+    IReadOnlyList<string>? Folders = null,
+    string? DateFrom = null,
+    string? DateTo = null,
+    string? Category = null,
+    string? SourceId = null)
 {
     /// <summary>Trusted server-side API-key scope; null means unrestricted.</summary>
     [System.Text.Json.Serialization.JsonIgnore]

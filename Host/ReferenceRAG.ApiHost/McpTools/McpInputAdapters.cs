@@ -136,6 +136,24 @@ public static class McpInputAdapters
         }
     }
 
+    /// <summary>校验并解析日期范围与元数据过滤参数（统一映射为 invalid_argument）。</summary>
+    public static ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DocumentMetadataFilter ParseMetadataFilter(
+        string? dateFrom,
+        string? dateTo,
+        string? category,
+        string? sourceId)
+    {
+        try
+        {
+            return ReferenceRAG.Core.Features.DocumentExtraction.Metadata.DateRangeFilterNormalizer.Normalize(
+                dateFrom, dateTo, category, sourceId);
+        }
+        catch (ArgumentException ex)
+        {
+            throw new McpInputArgumentException("dateFrom/dateTo/category/sourceId", ex.Message);
+        }
+    }
+
     private static string Truncate(string text) =>
         text.Length <= 60 ? text : text[..60] + "…";
 }

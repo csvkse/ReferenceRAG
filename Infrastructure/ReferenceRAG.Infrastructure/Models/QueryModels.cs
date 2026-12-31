@@ -45,6 +45,18 @@ public class AIQueryRequest
     /// </summary>
     public SearchFilter? Filters { get; set; }
 
+    /// <summary>起始日期（含，支持 YYYY-MM-DD 或 ISO-8601 UTC/带偏移时间戳）</summary>
+    public string? DateFrom { get; set; }
+
+    /// <summary>截止日期（含，纯日期自动展开至当日 23:59:59.999Z）</summary>
+    public string? DateTo { get; set; }
+
+    /// <summary>文档分类过滤（精确匹配，忽略大小写）</summary>
+    public string? Category { get; set; }
+
+    /// <summary>文档来源 ID 过滤（精确匹配，忽略大小写）</summary>
+    public string? SourceId { get; set; }
+
     /// <summary>
     /// 选项
     /// </summary>
@@ -344,6 +356,8 @@ public class SearchFilter
     public List<string>? Tags { get; set; }
     public List<string>? Folders { get; set; }
     public DateRange? DateRange { get; set; }
+    public string? Category { get; set; }
+    public string? SourceId { get; set; }
 }
 
 /// <summary>

@@ -144,6 +144,10 @@ public sealed class KnowledgeBaseSearchItem
     public List<string>? Channels { get; set; }
     public long DocumentVersion { get; set; }
     public string? ConnectorId { get; set; }
+    public DateTime? DocDateUtc { get; set; }
+    public string? DocDateSource { get; set; }
+    public string? Category { get; set; }
+    public string? SourceId { get; set; }
 }
 
 /// <summary>get_document_info 的响应契约（outputSchema 来源）。</summary>

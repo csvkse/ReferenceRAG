@@ -7,7 +7,7 @@ import {
     NDescriptionsItem, NText, NIcon, NEllipsis, NEmpty, NSpin, NTabs, NTabPane, NSelect
 } from 'naive-ui';
 import { RefreshOutline, TrashOutline, SearchOutline, LayersOutline } from '@vicons/ionicons5';
-import { bm25IndexApi, indexJobsApi, knowledgeBasesApi, knowledgeBaseSearchApi } from '/app/api/index.js';
+import { indexJobsApi, knowledgeBasesApi, knowledgeBaseSearchApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbOptionLabel } from '/shared/kb-label.js';
 import { knowledgeBaseRequest, knowledgeBaseResponse } from '/app/views/lexical-search-template.js';
 
@@ -84,11 +84,31 @@ const component = /*@__PURE__*/ _defineComponent({
         const loadSummary = async () => {
             loading.value = true;
             try {
-                // 原实现把「全部」折叠成 null，后端据此选中第一个库 → 页面显示单库数字。
-        // 现在统一转发显式哨兵，后端才能走聚合分支。
-                const targetKb = selectedKbId.value || '__all__';
-                const response = await bm25IndexApi.getSummary(targetKb);
-                summary.value = response.data || summary.value;
+                const kbIds = selectedKbId.value && selectedKbId.value !== '__all__'
+                    ? [selectedKbId.value]
+                    : knowledgeBases.value.map(k => k.id);
+                if (kbIds.length === 0) {
+                    summary.value = { ...summary.value, totalDocuments: 0, totalTerms: 0, knowledgeBases: [] };
+                    return;
+                }
+                const statuses = await Promise.all(kbIds.map(async (id) => {
+                    try {
+                        const res = await knowledgeBasesApi.getLexicalIndexStatus(id);
+                        return { id, ...(res.data || {}) };
+                    } catch {
+                        return { id, totalDocuments: 0, totalChunks: 0, vocabularySize: 0 };
+                    }
+                }));
+                const totalDocuments = statuses.reduce((s, x) => s + (x.totalDocuments || x.indexedChunks || 0), 0);
+                const totalTerms = statuses.reduce((s, x) => s + (x.vocabularySize || 0), 0);
+                summary.value = {
+                    ...summary.value,
+                    scope: kbIds.length > 1 || selectedKbId.value === '__all__' ? 'all' : 'single',
+                    knowledgeBaseIds: kbIds,
+                    knowledgeBases: statuses,
+                    totalDocuments,
+                    totalTerms
+                };
             } catch (error) {
                 console.warn('加载索引概览失败:', error);
             } finally {
@@ -106,63 +126,22 @@ const component = /*@__PURE__*/ _defineComponent({
                 totalTerms: 0
             };
             try {
-                // 统一转发显式哨兵，后端走聚合分支
-                const targetKb = selectedKbId.value || '__all__';
-                const response = await bm25IndexApi.indexAll(targetKb);
-                const result = response.data;
-                const jobId = result.jobId;
-
-                if (jobId) {
-                    indexProgress.value = {
-                        progressPercent: 10,
-                        status: 'default',
-                        message: result.message || '正在后台构建 BM25 词法倒排索引...',
-                        totalDocuments: result.totalDocuments || 0,
-                        totalTerms: result.totalTerms || 0
-                    };
-                    const pollTimer = setInterval(async () => {
-                        try {
-                            const jobRes = await indexJobsApi.getJob(jobId);
-                            const job = jobRes.data;
-                            if (job) {
-                                const pct = job.progressPercent || (job.totalFiles > 0 ? Math.round((job.processedFiles / job.totalFiles) * 100) : 50);
-                                indexProgress.value = {
-                                    progressPercent: Math.min(100, Math.max(pct, 5)),
-                                    status: job.status === 'Failed' ? 'error' : (job.status === 'Succeeded' || job.status === 'Completed' ? 'success' : 'default'),
-                                    message: job.errors?.length ? job.errors.join('; ') : (job.currentFile || `正在构建: ${job.processedFiles} / ${job.totalFiles}`),
-                                    totalDocuments: job.totalFiles || result.totalDocuments || 0,
-                                    totalTerms: result.totalTerms || 0
-                                };
-                                if (job.status === 'Succeeded' || job.status === 'Completed') {
-                                    clearInterval(pollTimer);
-                                    indexing.value = false;
-                                    message.success('词法索引建立完成');
-                                    await loadSummary();
-                                } else if (job.status === 'Failed' || job.status === 'Cancelled') {
-                                    clearInterval(pollTimer);
-                                    indexing.value = false;
-                                    message.error(`词法索引构建终止: ${job.status}`);
-                                    await loadSummary();
-                                }
-                            }
-                        } catch {
-                            clearInterval(pollTimer);
-                            indexing.value = false;
-                            await loadSummary();
-                        }
-                    }, 1000);
-                } else {
-                    indexProgress.value = {
-                        progressPercent: result.progressPercent || 100,
-                        status: 'success',
-                        message: result.message,
-                        totalDocuments: result.totalDocuments,
-                        totalTerms: result.totalTerms
-                    };
-                    message.success('词法索引建立完成');
-                    await loadSummary();
-                    indexing.value = false;
+                const kbIds = selectedKbId.value && selectedKbId.value !== '__all__'
+                    ? [selectedKbId.value]
+                    : knowledgeBases.value.map(k => k.id);
+                for (const kbId of kbIds) {
+                    await knowledgeBasesApi.backfillLexicalIndex(kbId);
                 }
+                indexProgress.value = {
+                    progressPercent: 100,
+                    status: 'success',
+                    message: '词法索引补齐任务已提交',
+                    totalDocuments: 0,
+                    totalTerms: 0
+                };
+                message.success('词法索引建立完成');
+                await loadSummary();
+                indexing.value = false;
             } catch (error) {
                 console.error('词法索引建立失败:', error);
                 indexProgress.value = {
@@ -180,16 +159,18 @@ const component = /*@__PURE__*/ _defineComponent({
         const handleClear = async () => {
             clearing.value = true;
             try {
-                // 原实现把「全部」折叠成 null，后端据此选中第一个库 → 页面显示单库数字。
-        // 现在统一转发显式哨兵，后端才能走聚合分支。
-                const targetKb = selectedKbId.value || '__all__';
-                await bm25IndexApi.clearIndex(targetKb);
-                message.success('词法索引已清空');
+                const kbIds = selectedKbId.value && selectedKbId.value !== '__all__'
+                    ? [selectedKbId.value]
+                    : knowledgeBases.value.map(k => k.id);
+                for (const kbId of kbIds) {
+                    await knowledgeBasesApi.repairLexicalIndex(kbId);
+                }
+                message.success('词法索引已重建/修复');
                 showClearDialog.value = false;
                 await loadSummary();
             } catch (error) {
                 console.error('清空失败:', error);
-                message.error(`清空失败: ${error.response?.data?.error || error.message}`);
+                message.error(`操作失败: ${error.response?.data?.error || error.message}`);
             } finally {
                 clearing.value = false;
             }
@@ -202,40 +183,21 @@ const component = /*@__PURE__*/ _defineComponent({
             }
             searching.value = true;
             try {
-                // 如果选定了知识库，走知识库 FTS5 词法检索
-                if (selectedKbId.value && selectedKbId.value !== '__all__') {
-                    const start = performance.now();
-                    const req = knowledgeBaseRequest(searchForm.value.query, [selectedKbId.value], searchForm.value.topK, 'Lexical');
-                    const res = await knowledgeBaseSearchApi.search(req);
-                    const mapped = knowledgeBaseResponse(res.data, 'Lexical');
-                    searchDuration.value = Math.round(performance.now() - start);
-                    searchResults.value = (mapped.chunks || []).map((c, idx) => ({
-                        rank: idx + 1,
-                        chunkId: c.refId,
-                        content: c.content,
-                        score: c.score,
-                        source: c.filePath
-                    }));
-                } else if (selectedKbId.value === '__all__' && knowledgeBases.value.length > 0) {
-                    const start = performance.now();
-                    const allKbIds = knowledgeBases.value.map(k => k.id);
-                    const req = knowledgeBaseRequest(searchForm.value.query, allKbIds, searchForm.value.topK, 'Lexical');
-                    const res = await knowledgeBaseSearchApi.search(req);
-                    const mapped = knowledgeBaseResponse(res.data, 'Lexical');
-                    searchDuration.value = Math.round(performance.now() - start);
-                    searchResults.value = (mapped.chunks || []).map((c, idx) => ({
-                        rank: idx + 1,
-                        chunkId: c.refId,
-                        content: c.content,
-                        score: c.score,
-                        source: c.filePath
-                    }));
-                } else {
-                    const response = await bm25IndexApi.search(searchForm.value.query, searchForm.value.topK);
-                    const result = response.data;
-                    searchResults.value = result.results || [];
-                    searchDuration.value = result.durationMs || 0;
-                }
+                const targetKbIds = selectedKbId.value && selectedKbId.value !== '__all__'
+                    ? [selectedKbId.value]
+                    : knowledgeBases.value.map(k => k.id);
+                const start = performance.now();
+                const req = knowledgeBaseRequest(searchForm.value.query, targetKbIds, searchForm.value.topK, 'Lexical');
+                const res = await knowledgeBaseSearchApi.search(req);
+                const mapped = knowledgeBaseResponse(res.data, 'Lexical');
+                searchDuration.value = Math.round(performance.now() - start);
+                searchResults.value = (mapped.chunks || []).map((c, idx) => ({
+                    rank: idx + 1,
+                    chunkId: c.refId,
+                    content: c.content,
+                    score: c.score,
+                    source: c.filePath
+                }));
             } catch (error) {
                 console.error('词法搜索失败:', error);
                 message.error(`搜索失败: ${error.response?.data?.error || error.message}`);

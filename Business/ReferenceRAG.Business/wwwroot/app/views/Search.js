@@ -3,7 +3,7 @@ import { ref, computed, onMounted, onActivated, onDeactivated, onUnmounted, watc
 import { useRouter } from 'vue-router';
 import { useMessage } from 'naive-ui';
 import { SearchOutline, ArrowDownOutline, OpenOutline, CloseOutline, RefreshOutline, GitMergeOutline, CubeOutline, LayersOutline, OptionsOutline, BookOutline } from '@vicons/ionicons5';
-import { aiQueryApi, sourcesApi, pathsApi, knowledgeBasesApi, knowledgeBaseSearchApi } from '/app/api/index.js';
+import { sourcesApi, pathsApi, knowledgeBasesApi, knowledgeBaseSearchApi } from '/app/api/index.js';
 import { loadKbSpecMap, kbOptionLabel } from '/shared/kb-label.js';
 import { enableLexicalSearchTemplate, knowledgeBaseRequest, knowledgeBaseResponse, knowledgeBaseIndexSummary, recallChannelLabel } from '/app/views/lexical-search-template.js';
 import { SearchHitAdapter } from '/app/services/reader/SearchHitAdapter.js';
@@ -310,41 +310,26 @@ const component = /*@__PURE__*/ _defineComponent({
             searched.value = true;
             searchError.value = '';
             try {
-                if (!knowledgeBasesResolved || selectedKbIds.value.length || knowledgeBases.value.length > 0) {
-                    const effectiveFolders = new Set(searchOptions.value.folders);
-                    if (searchOptions.value.sources.length > 0) {
-                        for (const sName of searchOptions.value.sources) {
-                            const found = paths.value.find(p => p.name === sName);
-                            if (found?.rootPath) effectiveFolders.add(found.rootPath);
-                            if (found?.folders?.length) found.folders.forEach(f => effectiveFolders.add(f));
-                        }
+                const effectiveFolders = new Set(searchOptions.value.folders);
+                if (searchOptions.value.sources.length > 0) {
+                    for (const sName of searchOptions.value.sources) {
+                        const found = paths.value.find(p => p.name === sName);
+                        if (found?.rootPath) effectiveFolders.add(found.rootPath);
+                        if (found?.folders?.length) found.folders.forEach(f => effectiveFolders.add(f));
                     }
-                    const folderList = Array.from(effectiveFolders);
-                    const response = await knowledgeBaseSearchApi.search(knowledgeBaseRequest(
-                        searchQuery.value, selectedKbIds.value, searchOptions.value.topK, mode,
-                        folderList, selectedDocumentIds.value), requestConfig);
-                    if (searchRequest !== controller) return;
-                    searchResponse.value = knowledgeBaseResponse(response.data, mode);
-                    const failed = response.data.failedKnowledgeBaseIds ?? [];
-                    if (failed.length)
-                        message?.warning?.(`知识库检索失败：${failed.map(id => knowledgeBases.value.find(kb => kb.id === id)?.name || id).join('、')}`);
-                    if (response.data.degradationReason)
-                        message?.warning?.(response.data.degradationReason);
-                    return;
                 }
-                const response = await aiQueryApi.query({
-                    query: searchQuery.value,
-                    mode,
-                    topK: searchOptions.value.topK,
-                    enableRerank: searchOptions.value.enableRerank,
-                    sources: searchOptions.value.sources.length > 0 ? searchOptions.value.sources : undefined,
-                    filters: searchOptions.value.folders.length > 0 ? { folders: searchOptions.value.folders } : undefined
-                }, requestConfig);
+                const folderList = Array.from(effectiveFolders);
+                const response = await knowledgeBaseSearchApi.search(knowledgeBaseRequest(
+                    searchQuery.value, selectedKbIds.value, searchOptions.value.topK, mode,
+                    folderList, selectedDocumentIds.value), requestConfig);
                 if (searchRequest !== controller) return;
-                searchResponse.value = response.data;
-                if (response.data?.stats?.isDegraded) {
-                    message?.warning?.(`⚡ 向量模型暂时不可用，已自动平滑降级至本地极速词法检索 (${response.data.stats.degradeReason || '模型未就绪'})`, { duration: 6000 });
-                }
+                searchResponse.value = knowledgeBaseResponse(response.data, mode);
+                const failed = response.data.failedKnowledgeBaseIds ?? [];
+                if (failed.length)
+                    message?.warning?.(`知识库检索失败：${failed.map(id => knowledgeBases.value.find(kb => kb.id === id)?.name || id).join('、')}`);
+                if (response.data.degradationReason)
+                    message?.warning?.(response.data.degradationReason);
+                return;
             }
             catch (error) {
                 if (searchRequest !== controller) return;
@@ -386,13 +371,7 @@ const component = /*@__PURE__*/ _defineComponent({
                     };
                     return;
                 }
-                const response = await aiQueryApi.drilldown({
-                    query: searchQuery.value,
-                    refIds: [chunk.refId || ''],
-                    mode: searchResponse.value?.mode,
-                    sources: searchOptions.value.sources.length > 0 ? searchOptions.value.sources : undefined
-                });
-                drilldownResponse.value = response.data;
+                drilldownResponse.value = { error: '缺少有效证据引用（citationRef），请重新搜索后展开。' };
             }
             catch (error) {
                 console.error('Drilldown failed:', error);
