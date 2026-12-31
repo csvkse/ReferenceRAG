@@ -57,6 +57,9 @@ public sealed record KnowledgeEvidenceHit(
     [JsonPropertyName("scoreTrace")]
     public ScoreTrace? ScoreTrace { get; init; }
 
+    [JsonPropertyName("parentExcerpt")]
+    public string? ParentExcerpt { get; init; }
+
     [JsonPropertyName("documentId")]
     public string DocumentId => CitationRef.DocumentId;
 
@@ -140,7 +143,8 @@ public sealed record KnowledgeBaseSearchRequest(
     [property: JsonPropertyName("dateTo")] string? DateTo = null,
     [property: JsonPropertyName("category")] string? Category = null,
     [property: JsonPropertyName("sourceId")] string? SourceId = null,
-    [property: JsonPropertyName("multiHopAssistProvider")] string? MultiHopAssistProvider = null)
+    [property: JsonPropertyName("multiHopAssistProvider")] string? MultiHopAssistProvider = null,
+    [property: JsonPropertyName("expandParentContext")] bool ExpandParentContext = false)
 {
     [JsonIgnore]
     public SearchCaller? Caller { get; init; }

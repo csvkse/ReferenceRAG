@@ -1180,6 +1180,47 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             }
 
             ReferenceRAG.Core.Features.Feedback.HitHistoryPersistenceWorker.AmbientRecorder?.TryRecordHits(hitLogs);
+
+            // Phase 2 动态父窗口展开（Sentence-Window / Parent-Child）：按需合并相邻 ordinal ± 1 切片，不破坏 Child 精确行号 CitationRef
+            if (request.ExpandParentContext && hits.Count > 0)
+            {
+                int parentExpandedCount = 0;
+                var expandedHits = new List<KnowledgeEvidenceHit>(hits.Count);
+                foreach (var h in hits)
+                {
+                    string? parentExcerpt = null;
+                    try
+                    {
+                        await using var lease = await _storageManager.AcquireLeaseAsync(h.KnowledgeBaseId, StorageAccess.ReadOnly, ct);
+                        var center = await lease.Store.GetChunkByIdAsync(h.ChunkId, ct);
+                        if (center != null)
+                        {
+                            var pageIdx = Math.Max(1, (center.Ordinal / 10) + 1);
+                            var (pageChunks, _) = await lease.Store.GetChunksAsync(center.DocumentId, pageIdx, 10, enabledOnly: true, ct: ct);
+                            var window = pageChunks
+                                .Where(c => Math.Abs(c.Ordinal - center.Ordinal) <= 1)
+                                .OrderBy(c => c.Ordinal)
+                                .Select(c => c.Text?.Trim())
+                                .Where(t => !string.IsNullOrWhiteSpace(t))
+                                .ToList();
+                            if (window.Count > 1)
+                            {
+                                var merged = string.Join("\n", window);
+                                parentExcerpt = merged.Length > 1800 ? merged[..1800] : merged;
+                                parentExpandedCount++;
+                            }
+                        }
+                    }
+                    catch
+                    {
+                        // 父窗口展开失败静默兜底，保留原 Child Excerpt
+                    }
+                    expandedHits.Add(parentExcerpt != null ? h with { ParentExcerpt = parentExcerpt } : h);
+                }
+                hits = expandedHits;
+                assemblySpan.AddAttribute("parentExpandedCount", parentExpandedCount.ToString());
+            }
+
             assemblySpan.SetOutput(hits.Count);
         }
 

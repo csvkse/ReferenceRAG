@@ -1,8 +1,16 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Net.Http.Headers;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Threading;
+using System.Threading.Tasks;
 
 namespace ReferenceRAG.Infrastructure.Features.KnowledgeBase.Chunking;
 
@@ -132,6 +140,129 @@ public sealed class ClassicsStructureAdapter : IDocumentStructureAdapter
     }
 }
 
+/// <summary>Markdown/技术文档结构适配器：解析 H1-H6 标题栈作为层次上下文。</summary>
+public sealed class MarkdownStructureAdapter : IDocumentStructureAdapter
+{
+    private static readonly Regex MdHeadingRegex = new(@"^(#{1,6})\s+(.+?)\s*#*$", RegexOptions.Compiled);
+    public string DocumentType => "markdown";
+
+    public bool CanHandle(DocumentStructureInput input)
+        => string.Equals(input.DocumentProfile, "markdown", StringComparison.OrdinalIgnoreCase)
+           || (input.SourceKey?.EndsWith(".md", StringComparison.OrdinalIgnoreCase) == true);
+
+    public DocumentStructureMap ExtractStructure(DocumentStructureInput input)
+    {
+        var bookTitle = NovelStructureAdapter.ResolveTitle(input);
+        var headings = new List<(int StartLine, string? Volume, string? Chapter)>();
+        var stack = new string?[6];
+        var lines = input.FullText.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var m = MdHeadingRegex.Match(lines[i].TrimEnd('\r'));
+            if (!m.Success) continue;
+            var level = Math.Clamp(m.Groups[1].Value.Length, 1, 6) - 1;
+            stack[level] = m.Groups[2].Value.Trim();
+            for (int k = level + 1; k < 6; k++) stack[k] = null;
+            var path = string.Join(" > ", stack.Where(s => !string.IsNullOrWhiteSpace(s)));
+            if (!string.IsNullOrWhiteSpace(path))
+                headings.Add((i + 1, null, path));
+        }
+        return new DocumentStructureMap(DocumentType, bookTitle, headings, Array.Empty<string>());
+    }
+}
+
+/// <summary>代码/API 结构适配器：提取 class/interface/record/def/function 签名作为上下文。</summary>
+public sealed class CodeStructureAdapter : IDocumentStructureAdapter
+{
+    private static readonly Regex SymbolRegex = new(@"^\s*(?:public|private|internal|protected|export|async|static|\s)*(?:class|interface|record|struct|function|def)\s+([A-Za-z_][A-Za-z0-9_]*)", RegexOptions.Compiled);
+    private static readonly string[] CodeExts = { ".cs", ".ts", ".js", ".mjs", ".py", ".go", ".rs", ".java" };
+    public string DocumentType => "code";
+
+    public bool CanHandle(DocumentStructureInput input)
+        => string.Equals(input.DocumentProfile, "code", StringComparison.OrdinalIgnoreCase)
+           || CodeExts.Any(ext => input.SourceKey?.EndsWith(ext, StringComparison.OrdinalIgnoreCase) == true);
+
+    public DocumentStructureMap ExtractStructure(DocumentStructureInput input)
+    {
+        var bookTitle = Path.GetFileName(input.SourceKey ?? string.Empty);
+        if (string.IsNullOrWhiteSpace(bookTitle)) bookTitle = NovelStructureAdapter.ResolveTitle(input);
+        var headings = new List<(int StartLine, string? Volume, string? Chapter)>();
+        var lines = input.FullText.Split('\n');
+        for (int i = 0; i < lines.Length; i++)
+        {
+            var m = SymbolRegex.Match(lines[i]);
+            if (m.Success) headings.Add((i + 1, null, m.Groups[1].Value));
+        }
+        return new DocumentStructureMap(DocumentType, bookTitle, headings, Array.Empty<string>());
+    }
+}
+
+/// <summary>可选小模型上下文摘要增强器（Phase 3）：带内容哈希缓存与超时 Fail-Open 降级回规则前缀。</summary>
+public sealed class LlmContextualEnricher
+{
+    private static readonly HttpClient SharedHttp = new() { Timeout = TimeSpan.FromSeconds(10) };
+    private static readonly ConcurrentDictionary<string, string> PrefixCache = new(StringComparer.Ordinal);
+    private static readonly StructureRuleContextEnricher FallbackEnricher = new();
+
+    public async Task<string?> BuildContextPrefixAsync(
+        ChunkStructureAnchor anchor,
+        string chunkText,
+        string? baseUrl,
+        string? apiKey,
+        string model = "Qwen/Qwen2.5-7B-Instruct",
+        CancellationToken ct = default)
+    {
+        var rulePrefix = FallbackEnricher.BuildContextPrefix(anchor, chunkText);
+        if (string.IsNullOrWhiteSpace(baseUrl) || string.IsNullOrWhiteSpace(apiKey) || string.IsNullOrWhiteSpace(chunkText))
+            return rulePrefix;
+
+        var cacheKey = ComputeHash($"{rulePrefix}|{chunkText[..Math.Min(200, chunkText.Length)]}");
+        if (PrefixCache.TryGetValue(cacheKey, out var cached)) return cached;
+
+        try
+        {
+            var url = baseUrl.TrimEnd('/') + "/chat/completions";
+            var payload = JsonSerializer.Serialize(new
+            {
+                model,
+                temperature = 0.1,
+                max_tokens = 64,
+                messages = new[]
+                {
+                    new { role = "system", content = "用一句不超过45字的中文概括该片段在全文中的位置、主语和核心主题，用于检索上下文前缀。只输出这一句话。" },
+                    new { role = "user", content = $"{rulePrefix}\n{(chunkText.Length > 400 ? chunkText[..400] : chunkText)}" }
+                }
+            });
+            using var req = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            };
+            req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
+            using var resp = await SharedHttp.SendAsync(req, ct);
+            if (resp.IsSuccessStatusCode)
+            {
+                using var doc = JsonDocument.Parse(await resp.Content.ReadAsStringAsync(ct));
+                var summary = (doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "").Trim();
+                if (!string.IsNullOrWhiteSpace(summary))
+                {
+                    var combined = string.IsNullOrWhiteSpace(rulePrefix) ? $"[{summary}]" : $"{rulePrefix} {summary}";
+                    if (combined.Length > 140) combined = combined[..140];
+                    if (PrefixCache.Count < 8192) PrefixCache[cacheKey] = combined;
+                    return combined;
+                }
+            }
+        }
+        catch
+        {
+            // Fail-Open 回退到规则前缀
+        }
+        return rulePrefix;
+    }
+
+    private static string ComputeHash(string s)
+        => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(s)))[..16];
+}
+
 /// <summary>通用/Markdown 文档结构适配器：直接复用 HeadingPath 与文档标题。</summary>
 public sealed class GenericStructureAdapter : IDocumentStructureAdapter
 {
@@ -179,6 +310,8 @@ public static class DocumentContextEnrichmentPipeline
     {
         new NovelStructureAdapter(),
         new ClassicsStructureAdapter(),
+        new MarkdownStructureAdapter(),
+        new CodeStructureAdapter(),
         new GenericStructureAdapter()
     };
 
