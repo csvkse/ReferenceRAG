@@ -619,12 +619,47 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
 
     public async Task<RerankResult> RerankBatchAsync(string query, IEnumerable<string> documents, CancellationToken cancellationToken = default)
     {
-        await EnsureReadyAsync(cancellationToken);
-        var sw = Stopwatch.StartNew();
-        var res = await _stateMachine.ExecuteInferenceAsync(adapter => adapter.RerankBatchAsync(query, documents, cancellationToken), cancellationToken);
-        sw.Stop();
-        SearchTraceContext.RecordRerank(sw.ElapsedMilliseconds);
-        return res;
+        var docList = documents as IReadOnlyCollection<string> ?? documents.ToList();
+        using var inferSpan = TimingScope.Begin("rerank.infer", SpanCategory.ModelLoad, "重排模型推理");
+        inferSpan.SetInput(docList.Count);
+        inferSpan.AddAttribute("model", _modelName);
+
+        var wasLoaded = _stateMachine.IsReady && _stateMachine.CurrentAdapter != null;
+        try
+        {
+            await EnsureReadyAsync(cancellationToken);
+            if (!wasLoaded && _stateMachine.IsReady)
+            {
+                inferSpan.MarkColdStart();
+            }
+
+            var backend = CurrentAdapter switch
+            {
+                OnnxRerankAdapter => "onnx",
+                ReferenceRAG.Core.Features.ModelManagement.Adapters.LlamaRerankAdapter => "llama",
+                ReferenceRAG.Core.Features.ModelManagement.Adapters.OpenAiRerankAdapter => "openai",
+                _ => "fallback"
+            };
+            inferSpan.AddAttribute("backend", backend);
+
+            var sw = Stopwatch.StartNew();
+            var res = await _stateMachine.ExecuteInferenceAsync(adapter => adapter.RerankBatchAsync(query, docList, cancellationToken), cancellationToken);
+            sw.Stop();
+            SearchTraceContext.RecordRerank(sw.ElapsedMilliseconds);
+
+            inferSpan.SetOutput(res.Documents.Count);
+            inferSpan.AddAttribute("status", res.Degraded ? "degraded" : "measured");
+            if (res.Degraded)
+            {
+                inferSpan.AddAttribute("reason", res.DegradationReason ?? "model_degraded");
+            }
+            return res;
+        }
+        catch (Exception ex)
+        {
+            inferSpan.Fail(ex);
+            throw;
+        }
     }
 
     public async Task<bool> ReloadModelAsync(string path, string name)

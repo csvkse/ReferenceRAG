@@ -439,7 +439,27 @@ public sealed record ScoreTrace(
     double? Lexical = null, int? LexicalRank = null, int? Hop = null,
     double? Vector = null, int? VectorRank = null,
     double? LexicalContribution = null, double? VectorContribution = null,
-    int? RrfRank = null, double? RrfWeight = null, double? RrfContribution = null);
+    int? RrfRank = null, double? RrfWeight = null, double? RrfContribution = null,
+    int? PreRerankRank = null, double? RerankScore = null,
+    int? RerankRank = null, int? RankDelta = null);
+
+/// <summary>
+/// 单库召回阶段的日期与元数据过滤剪枝统计（值类型，热路径零堆分配）。
+/// </summary>
+public readonly record struct RecallFilterStats(
+    int PreFilterCandidates,
+    int PostFilterCandidates,
+    int FilteredByDate,
+    int FilteredByCategory,
+    int FilteredBySource,
+    string Granularity = "chunk",
+    bool IsExact = true)
+{
+    public static RecallFilterStats Empty => default;
+
+    public bool HasAnyFilterActivity =>
+        PreFilterCandidates > 0 || FilteredByDate > 0 || FilteredByCategory > 0 || FilteredBySource > 0;
+}
 
 /// <summary>
 /// 某库检索返回的快照
@@ -456,7 +476,8 @@ public sealed record RecallSnapshot(
     /// <summary>本次召回是否触发了「召回地板」（宽松兜底）层，供上层透出给前端提示。</summary>
     bool UsedRecallFloor = false,
     RecallChannel ExecutedChannels = RecallChannel.None,
-    bool VectorCoverageIncomplete = false);
+    bool VectorCoverageIncomplete = false,
+    RecallFilterStats? FilterStats = null);
 
 public sealed class IncompleteVectorCoverageException() :
     InvalidOperationException("知识库存在未向量化分块，禁止向量检索。");

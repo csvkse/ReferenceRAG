@@ -328,7 +328,7 @@ public readonly struct TimingScope : IDisposable
         {
             activity.SetTag("search.input", _state.Input);
             activity.SetTag("search.output", _state.Output);
-            foreach (var key in new[] { "mode", "status", "reason", "channels", "hop" })
+            foreach (var key in new[] { "mode", "status", "reason", "channels", "hop", "model", "kbId" })
                 if (_state.Attributes?.TryGetValue(key, out var value) == true)
                     activity.SetTag("search." + key, value);
             activity.Dispose();

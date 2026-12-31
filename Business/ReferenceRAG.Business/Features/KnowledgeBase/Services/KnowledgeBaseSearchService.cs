@@ -8,6 +8,7 @@ using ReferenceRAG.Core.Features.Search.Fusion;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
 using ReferenceRAG.Core.Tracing;
+using ReferenceRAG.Core.Tracing.Diagnostics;
 using ReferenceRAG.Infrastructure.Features.Resilience;
 
 namespace ReferenceRAG.Business.Features.KnowledgeBase.Services;
@@ -25,6 +26,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
     private readonly IEmbeddingService? _embeddingService;
     private readonly IEmbeddingAdapterResolver? _adapterResolver;
     private readonly IKnowledgeBaseService? _kbService;
+    private readonly IRerankService? _rerankService;
+    private readonly ISearchTraceRingBuffer? _traceRingBuffer;
     private readonly ResilienceCircuitBreaker _circuitBreaker;
 
     public KnowledgeBaseSearchService(
@@ -36,7 +39,9 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         IEmbeddingService? embeddingService = null,
         ResilienceCircuitBreaker? circuitBreaker = null,
         IEmbeddingAdapterResolver? adapterResolver = null,
-        IKnowledgeBaseService? kbService = null)
+        IKnowledgeBaseService? kbService = null,
+        IRerankService? rerankService = null,
+        ISearchTraceRingBuffer? traceRingBuffer = null)
     {
         _catalog = catalog ?? throw new ArgumentNullException(nameof(catalog));
         _storageManager = storageManager ?? throw new ArgumentNullException(nameof(storageManager));
@@ -46,6 +51,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         _embeddingService = embeddingService;
         _adapterResolver = adapterResolver;
         _kbService = kbService;
+        _rerankService = rerankService;
+        _traceRingBuffer = traceRingBuffer;
         _circuitBreaker = circuitBreaker ?? new ResilienceCircuitBreaker(failureThreshold: 3, breakDuration: TimeSpan.FromSeconds(30));
     }
 
@@ -68,11 +75,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         root.AddAttribute("traceId", timeline.TraceId);
         root.AddAttribute("queryLength", request.Query?.Length.ToString());
 
+        var capture = new TraceCaptureContext();
         KnowledgeBaseSearchResponse response;
         try
         {
             root.AddAttribute("mode", request.Mode);
-            response = await SearchUnifiedCoreAsync(request, traceId, sw, warnings, ct);
+            response = await SearchUnifiedCoreAsync(request, traceId, sw, warnings, capture, ct);
             root.SetOutput(response.Hits.Count);
             root.AddAttribute("status", response.Completeness);
         }
@@ -82,7 +90,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             root.Dispose();
             if (ownsTimeline)
             {
-                try { ex.Data["SearchTimingChain"] = timeline.Complete(); }
+                try
+                {
+                    var errChain = timeline.Complete(sw.ElapsedMilliseconds);
+                    ex.Data["SearchTimingChain"] = errChain;
+                    TryRecordToRingBuffer(request, response: null, errChain, capture, sw.ElapsedMilliseconds, ex);
+                }
                 finally { timelineScope.Dispose(); }
             }
             throw;
@@ -94,10 +107,129 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         {
             var chain = timeline.Complete((long)response.ElapsedMs);
             response = response with { TimingChain = chain };
+            TryRecordToRingBuffer(request, response, chain, capture, (long)response.ElapsedMs, error: null);
             timelineScope.Dispose();
         }
 
         return response;
+    }
+
+    private sealed class TraceCaptureContext
+    {
+        public IReadOnlyList<string> KnowledgeBaseIds { get; set; } = Array.Empty<string>();
+        public RecallFilterStats? AggregatedFilterStats { get; set; }
+        public bool RerankExecuted { get; set; }
+        public bool RerankDegraded { get; set; }
+    }
+
+    private void TryRecordToRingBuffer(
+        KnowledgeBaseSearchRequest request,
+        KnowledgeBaseSearchResponse? response,
+        TimingChain chain,
+        TraceCaptureContext capture,
+        long totalMs,
+        Exception? error)
+    {
+        if (_traceRingBuffer == null || !_traceRingBuffer.Options.Enabled) return;
+
+        try
+        {
+            var opts = _traceRingBuffer.Options;
+            var (preview, hash, qLen) = TraceRedactionHelper.RedactQuery(request.Query, opts);
+            var sanitizedChain = TraceRedactionHelper.SanitizeTimingChain(chain, opts);
+
+            IReadOnlyList<HitScoreTraceSummary> hitTraces = Array.Empty<HitScoreTraceSummary>();
+            if (response != null && response.Hits.Count > 0)
+            {
+                var maxHits = Math.Clamp(opts.MaxHitTracesPerRecord, 1, 50);
+                var count = Math.Min(response.Hits.Count, maxHits);
+                var arr = new HitScoreTraceSummary[count];
+                for (int i = 0; i < count; i++)
+                {
+                    var h = response.Hits[i];
+                    arr[i] = new HitScoreTraceSummary(
+                        Rank: i + 1,
+                        KnowledgeBaseId: h.KnowledgeBaseId,
+                        DocumentId: h.DocumentId,
+                        ChunkId: h.CitationRef.ChunkId,
+                        FinalScore: h.Score,
+                        Channels: h.Channels,
+                        ScoreTrace: h.ScoreTrace);
+                }
+                hitTraces = arr;
+            }
+
+            var record = new SearchTraceRecord
+            {
+                TraceId = chain.TraceId,
+                RecordedAtUtc = DateTimeOffset.UtcNow,
+                EntryPoint = ResolveEntryPoint(request),
+                RequestedMode = response?.RequestedMode ?? request.Mode ?? "auto",
+                Outcome = error != null ? "error" : (response?.Outcome ?? "no_match"),
+                Completeness = error != null ? "error" : (response?.Completeness ?? "complete"),
+                QueryPreview = preview,
+                QueryHash = hash,
+                QueryLength = qLen,
+                KnowledgeBaseIds = capture.KnowledgeBaseIds.Count > 0
+                    ? capture.KnowledgeBaseIds
+                    : (request.KnowledgeBaseIds ?? Array.Empty<string>()),
+                TotalMs = totalMs,
+                HitCount = response?.Hits.Count ?? 0,
+                Degraded = response?.Degraded ?? false,
+                IndexDegraded = response?.IndexDegraded ?? false,
+                EarlyPruned = response?.EarlyPruned ?? false,
+                RerankExecuted = capture.RerankExecuted,
+                RerankDegraded = capture.RerankDegraded,
+                DegradationReason = response?.DegradationReason,
+                ErrorType = error?.GetType().Name,
+                AggregatedFilterStats = capture.AggregatedFilterStats,
+                TimingChain = sanitizedChain,
+                HitTraces = hitTraces
+            };
+
+            _traceRingBuffer.Record(record);
+        }
+        catch (Exception ex)
+        {
+            _logger?.LogDebug(ex, "[KnowledgeBaseSearchService] 写入 SearchTraceRingBuffer 失败（已忽略，不影响检索主链路）");
+        }
+    }
+
+    private static string ResolveEntryPoint(KnowledgeBaseSearchRequest request)
+    {
+        var source = request.Caller?.ClientId;
+        if (string.IsNullOrWhiteSpace(source)) return "kb_search";
+        if (source.Contains("mcp", StringComparison.OrdinalIgnoreCase)) return "mcp";
+        if (source.Contains("chat", StringComparison.OrdinalIgnoreCase)) return "chat";
+        if (source.Contains("workflow", StringComparison.OrdinalIgnoreCase)) return "workflow";
+        return "kb_search";
+    }
+
+    private static RecallFilterStats? AggregateFilterStats(IReadOnlyList<RecallSnapshot> snapshots)
+    {
+        int pre = 0, post = 0, byDate = 0, byCat = 0, bySrc = 0;
+        bool any = false;
+        string? granularity = null;
+        bool exact = true;
+
+        foreach (var s in snapshots)
+        {
+            if (s.FilterStats is not { HasAnyFilterActivity: true } fs) continue;
+            any = true;
+            pre += fs.PreFilterCandidates;
+            post += fs.PostFilterCandidates;
+            byDate += fs.FilteredByDate;
+            byCat += fs.FilteredByCategory;
+            bySrc += fs.FilteredBySource;
+            granularity ??= fs.Granularity;
+            if (!string.Equals(granularity, fs.Granularity, StringComparison.Ordinal))
+                granularity = "mixed";
+            exact &= fs.IsExact;
+        }
+
+        return any
+            ? new RecallFilterStats(pre, post, byDate, byCat, bySrc, granularity ?? "chunk", exact)
+            : null;
     }
 
     /// <summary>
@@ -117,6 +249,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         string traceId,
         Stopwatch sw,
         List<string> warnings,
+        TraceCaptureContext capture,
         CancellationToken ct)
     {
         if (string.IsNullOrWhiteSpace(request.Query))
@@ -533,6 +666,15 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         : null;
                     recallSpan.AddAttribute("channels", string.Join(",", completedChannels));
                     recallSpan.AddAttribute("reason", reasonCode);
+                    if (snapshot.FilterStats is { HasAnyFilterActivity: true } filterStats)
+                    {
+                        recallSpan.AddAttribute("preFilterCandidates", filterStats.PreFilterCandidates.ToString());
+                        recallSpan.AddAttribute("postFilterCandidates", filterStats.PostFilterCandidates.ToString());
+                        recallSpan.AddAttribute("filteredByDate", filterStats.FilteredByDate.ToString());
+                        recallSpan.AddAttribute("filteredByCategory", filterStats.FilteredByCategory.ToString());
+                        recallSpan.AddAttribute("filteredBySource", filterStats.FilteredBySource.ToString());
+                        recallSpan.AddAttribute("filterGranularity", filterStats.Granularity);
+                    }
                     return (KbId: kbId, Success: true, Snapshot: (RecallSnapshot?)snapshot, PlannedChannels: (IReadOnlyList<string>)plannedChannels, CompletedChannels: (IReadOnlyList<string>)completedChannels, ReasonCode: reasonCode);
                 }
             }
@@ -601,6 +743,9 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             ? new RrfSearchFusionStrategy(k: 60, query: request.Query)
             : _fusionStrategy;
 
+        capture.KnowledgeBaseIds = effectiveKbIds;
+        capture.AggregatedFilterStats = AggregateFilterStats(snapshots);
+
         IReadOnlyList<RecallItem> fusedItems;
         var fusionSpan = TimingScope.Begin("fusion.rrf", SpanCategory.Cpu, "RRF 多路融合");
         try
@@ -612,6 +757,131 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         finally
         {
             fusionSpan.Dispose();
+        }
+
+        // 可选 Rerank 重排阶段（记录 rerank.execute Span 及 ScoreTrace 排名跃迁）
+        var rerankEnabled = _rerankService != null && (_configManager == null || (_configManager.Load()?.Rerank?.Enabled ?? false));
+        if (rerankEnabled && fusedItems.Count > 1)
+        {
+            var rerankSpan = TimingScope.Begin("rerank.execute", SpanCategory.Phase, "重排阶段");
+            rerankSpan.SetInput(fusedItems.Count);
+            rerankSpan.AddAttribute("model", _rerankService!.ModelName);
+            try
+            {
+                var candidateTexts = fusedItems.Select(x => x.Text).ToList();
+                var rerankResult = await _rerankService.RerankBatchAsync(request.Query, candidateTexts, ct);
+
+                if (rerankResult.Degraded)
+                {
+                    capture.RerankDegraded = true;
+                    isDegraded = true;
+                    var reason = string.IsNullOrWhiteSpace(rerankResult.DegradationReason)
+                        ? "rerank_model_degraded"
+                        : rerankResult.DegradationReason;
+                    degradationReason ??= reason;
+                    warnings.Add($"rerank: {reason}");
+                    rerankSpan.AddAttribute("status", "degraded");
+                    rerankSpan.AddAttribute("reason", reason);
+                    rerankSpan.SetOutput(fusedItems.Count);
+                }
+                else
+                {
+                    var measuredScores = new Dictionary<int, double>();
+                    foreach (var doc in rerankResult.Documents)
+                    {
+                        if (doc.Index >= 0 && doc.Index < fusedItems.Count
+                            && doc.ScoreKind == RerankScoreKind.Measured
+                            && doc.RelevanceScore.HasValue)
+                        {
+                            measuredScores[doc.Index] = doc.RelevanceScore.Value;
+                        }
+                    }
+
+                    if (measuredScores.Count == 0)
+                    {
+                        capture.RerankDegraded = true;
+                        isDegraded = true;
+                        degradationReason ??= "rerank_no_measured_scores";
+                        warnings.Add("rerank: rerank_no_measured_scores");
+                        rerankSpan.AddAttribute("status", "degraded");
+                        rerankSpan.AddAttribute("reason", "rerank_no_measured_scores");
+                        rerankSpan.SetOutput(fusedItems.Count);
+                    }
+                    else
+                    {
+                        var ranked = new List<(RecallItem Item, int PreRank, double? RerankScore)>(fusedItems.Count);
+                        for (int i = 0; i < fusedItems.Count; i++)
+                        {
+                            measuredScores.TryGetValue(i, out var score);
+                            ranked.Add((fusedItems[i], i + 1, measuredScores.ContainsKey(i) ? score : (double?)null));
+                        }
+
+                        ranked.Sort((a, b) =>
+                        {
+                            var hasA = a.RerankScore.HasValue;
+                            var hasB = b.RerankScore.HasValue;
+                            if (hasA != hasB) return hasB.CompareTo(hasA);
+                            if (hasA && hasB)
+                            {
+                                var cmp = b.RerankScore!.Value.CompareTo(a.RerankScore!.Value);
+                                if (cmp != 0) return cmp;
+                            }
+                            return a.PreRank.CompareTo(b.PreRank);
+                        });
+
+                        var reordered = new List<RecallItem>(ranked.Count);
+                        int reorderedCount = 0;
+                        int maxRankShift = 0;
+
+                        for (int newIdx = 0; newIdx < ranked.Count; newIdx++)
+                        {
+                            var (item, preRank, rScore) = ranked[newIdx];
+                            var rerankRank = newIdx + 1;
+                            var rankDelta = preRank - rerankRank;
+                            if (rankDelta != 0) reorderedCount++;
+                            var absShift = Math.Abs(rankDelta);
+                            if (absShift > maxRankShift) maxRankShift = absShift;
+
+                            var updatedTrace = (item.ScoreTrace ?? new ScoreTrace()) with
+                            {
+                                PreRerankRank = preRank,
+                                RerankScore = rScore,
+                                RerankRank = rerankRank,
+                                RankDelta = rankDelta
+                            };
+
+                            reordered.Add(item with
+                            {
+                                Score = rScore ?? item.Score,
+                                ScoreTrace = updatedTrace
+                            });
+                        }
+
+                        fusedItems = reordered;
+                        capture.RerankExecuted = true;
+                        rerankSpan.AddAttribute("status", "ok");
+                        rerankSpan.AddAttribute("reorderedCount", reorderedCount.ToString());
+                        rerankSpan.AddAttribute("maxRankShift", maxRankShift.ToString());
+                        rerankSpan.SetOutput(fusedItems.Count);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                rerankSpan.Fail(ex);
+                rerankSpan.AddAttribute("status", "error");
+                rerankSpan.AddAttribute("reason", ex.GetType().Name);
+                rerankSpan.SetOutput(fusedItems.Count);
+                capture.RerankDegraded = true;
+                isDegraded = true;
+                degradationReason ??= $"rerank_error: {ex.Message}";
+                warnings.Add($"rerank: {ex.GetType().Name}");
+                _logger?.LogWarning(ex, "[KnowledgeBaseSearchService] 重排执行异常，已降级保持原序");
+            }
+            finally
+            {
+                rerankSpan.Dispose();
+            }
         }
 
         List<KnowledgeEvidenceHit> hits;

@@ -243,7 +243,23 @@ public sealed class InMemoryTensorProjectionPool
         out List<RecallItem> results,
         DocumentMetadataFilter? metadataFilter = null)
     {
+        return TryScanSimd(queryVector, targetConnectorId, authorizeDocument, topK, out results, out _, metadataFilter);
+    }
+
+    /// <summary>
+    /// SIMD 硬件指令集批量比对全量连续内存向量，并输出零堆分配的元数据过滤剪枝统计。
+    /// </summary>
+    public bool TryScanSimd(
+        ReadOnlySpan<float> queryVector,
+        string? targetConnectorId,
+        Func<string, string, string?, bool>? authorizeDocument,
+        int topK,
+        out List<RecallItem> results,
+        out RecallFilterStats filterStats,
+        DocumentMetadataFilter? metadataFilter = null)
+    {
         results = new List<RecallItem>();
+        filterStats = RecallFilterStats.Empty;
         var snap = _activeSnapshot;
         if (snap == null || snap.Count == 0 || snap.Dimensions != queryVector.Length)
         {
@@ -256,10 +272,18 @@ public sealed class InMemoryTensorProjectionPool
 
         bool hasDateFrom = metadataFilter?.DateFromUtc.HasValue == true;
         bool hasDateTo = metadataFilter?.DateToUtc.HasValue == true;
+        bool hasDateFilter = hasDateFrom || hasDateTo;
         long dateFromMs = hasDateFrom ? metadataFilter!.DateFromEpochMs!.Value : long.MinValue;
         long dateToMs = hasDateTo ? metadataFilter!.DateToEpochMs!.Value : long.MaxValue;
         string? filterCategory = string.IsNullOrWhiteSpace(metadataFilter?.Category) ? null : metadataFilter!.Category;
         string? filterSourceId = string.IsNullOrWhiteSpace(metadataFilter?.SourceId) ? null : metadataFilter!.SourceId;
+        bool trackFilterStats = hasDateFilter || filterCategory != null || filterSourceId != null;
+
+        int preFilter = 0;
+        int postFilter = 0;
+        int filteredByDate = 0;
+        int filteredByCategory = 0;
+        int filteredBySource = 0;
 
         // 临时存储所有得分
         var scoredList = new List<(int Index, double Score)>(Math.Min(count, 1024));
@@ -276,21 +300,32 @@ public sealed class InMemoryTensorProjectionPool
                 continue;
             }
 
-            // 日期范围、分类与来源 O(1) 前置过滤下推（在 SIMD 向量计算前剪枝）
-            if (hasDateFrom || hasDateTo)
+            if (trackFilterStats)
             {
-                var docMs = snap.DocDateEpochMs[i];
-                if (docMs == long.MinValue) continue;
-                if (hasDateFrom && docMs < dateFromMs) continue;
-                if (hasDateTo && docMs > dateToMs) continue;
-            }
-            if (filterCategory != null && !string.Equals(snap.Categories[i], filterCategory, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-            if (filterSourceId != null && !string.Equals(snap.SourceIds[i], filterSourceId, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
+                preFilter++;
+
+                // 日期范围、分类与来源 O(1) 前置过滤下推（在 SIMD 向量计算前剪枝，固定短路顺序：Date -> Category -> Source）
+                if (hasDateFilter)
+                {
+                    var docMs = snap.DocDateEpochMs[i];
+                    if (docMs == long.MinValue || (hasDateFrom && docMs < dateFromMs) || (hasDateTo && docMs > dateToMs))
+                    {
+                        filteredByDate++;
+                        continue;
+                    }
+                }
+                if (filterCategory != null && !string.Equals(snap.Categories[i], filterCategory, StringComparison.OrdinalIgnoreCase))
+                {
+                    filteredByCategory++;
+                    continue;
+                }
+                if (filterSourceId != null && !string.Equals(snap.SourceIds[i], filterSourceId, StringComparison.OrdinalIgnoreCase))
+                {
+                    filteredBySource++;
+                    continue;
+                }
+
+                postFilter++;
             }
 
             var docVectorSpan = matrixSpan.Slice(i * d, d);
@@ -300,6 +335,18 @@ public sealed class InMemoryTensorProjectionPool
             {
                 scoredList.Add((i, sim));
             }
+        }
+
+        if (trackFilterStats)
+        {
+            filterStats = new RecallFilterStats(
+                PreFilterCandidates: preFilter,
+                PostFilterCandidates: postFilter,
+                FilteredByDate: filteredByDate,
+                FilteredByCategory: filteredByCategory,
+                FilteredBySource: filteredBySource,
+                Granularity: "chunk",
+                IsExact: true);
         }
 
         // 取 Top-K

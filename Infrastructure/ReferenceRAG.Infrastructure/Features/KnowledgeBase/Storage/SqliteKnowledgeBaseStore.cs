@@ -2484,10 +2484,88 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             scopeClause = " AND EXISTS (SELECT 1 FROM authorized_kb_documents a WHERE a.id=d.id)";
         }
 
+        RecallFilterStats? docFilterStats = null;
+        RecallFilterStats? simdFilterStats = null;
+
         if (request.DocumentIds == null && !effectiveMetaFilter.IsEmpty)
         {
+            var baseFolderClause = folderClause;
+            var baseFolderParams = folderParams.ToList();
+
+            // 单次条件聚合统计文档级过滤剪枝漏斗（互斥短路顺序与 SIMD 路径一致：Date -> Category -> Source）
+            using (var filterSpan = TimingScope.Begin("kb.metadata.filter", SpanCategory.SubPhase, "元数据前置过滤统计"))
+            {
+                var hasDate = (effectiveMetaFilter.DateFromEpochMs.HasValue || effectiveMetaFilter.DateToEpochMs.HasValue) ? 1 : 0;
+                var catVal = string.IsNullOrWhiteSpace(effectiveMetaFilter.Category) ? null : effectiveMetaFilter.Category.Trim();
+                var srcVal = string.IsNullOrWhiteSpace(effectiveMetaFilter.SourceId) ? null : effectiveMetaFilter.SourceId.Trim();
+
+                using var statsCmd = conn.CreateCommand();
+                statsCmd.Transaction = tx;
+                statsCmd.CommandText = $@"SELECT
+                    COUNT(*) AS pre_cnt,
+                    COALESCE(SUM(CASE WHEN (@has_date = 1) AND (d.doc_date_epoch_ms IS NULL
+                        OR (@date_from IS NOT NULL AND d.doc_date_epoch_ms < @date_from)
+                        OR (@date_to IS NOT NULL AND d.doc_date_epoch_ms > @date_to)) THEN 1 ELSE 0 END), 0) AS by_date,
+                    COALESCE(SUM(CASE WHEN NOT ((@has_date = 1) AND (d.doc_date_epoch_ms IS NULL
+                        OR (@date_from IS NOT NULL AND d.doc_date_epoch_ms < @date_from)
+                        OR (@date_to IS NOT NULL AND d.doc_date_epoch_ms > @date_to)))
+                        AND (@cat IS NOT NULL AND (d.category IS NULL OR LOWER(d.category) != LOWER(@cat))) THEN 1 ELSE 0 END), 0) AS by_category,
+                    COALESCE(SUM(CASE WHEN NOT ((@has_date = 1) AND (d.doc_date_epoch_ms IS NULL
+                        OR (@date_from IS NOT NULL AND d.doc_date_epoch_ms < @date_from)
+                        OR (@date_to IS NOT NULL AND d.doc_date_epoch_ms > @date_to)))
+                        AND NOT (@cat IS NOT NULL AND (d.category IS NULL OR LOWER(d.category) != LOWER(@cat)))
+                        AND (@src IS NOT NULL AND (d.source_id IS NULL OR LOWER(d.source_id) != LOWER(@src))) THEN 1 ELSE 0 END), 0) AS by_source
+                    FROM documents d
+                    WHERE (@connector IS NULL OR d.connector_id = @connector) {scopeClause} {baseFolderClause}";
+                statsCmd.Parameters.AddWithValue("@connector", (object?)request.ConnectorId ?? DBNull.Value);
+                statsCmd.Parameters.AddWithValue("@has_date", hasDate);
+                statsCmd.Parameters.AddWithValue("@date_from", (object?)effectiveMetaFilter.DateFromEpochMs ?? DBNull.Value);
+                statsCmd.Parameters.AddWithValue("@date_to", (object?)effectiveMetaFilter.DateToEpochMs ?? DBNull.Value);
+                statsCmd.Parameters.AddWithValue("@cat", (object?)catVal ?? DBNull.Value);
+                statsCmd.Parameters.AddWithValue("@src", (object?)srcVal ?? DBNull.Value);
+                foreach (var p in baseFolderParams)
+                    statsCmd.Parameters.AddWithValue(p.ParameterName, p.Value);
+
+                using var statsReader = await statsCmd.ExecuteReaderAsync(ct);
+                if (await statsReader.ReadAsync(ct))
+                {
+                    var preCnt = statsReader.GetInt32(0);
+                    var byDate = statsReader.GetInt32(1);
+                    var byCat = statsReader.GetInt32(2);
+                    var bySrc = statsReader.GetInt32(3);
+                    var postCnt = Math.Max(0, preCnt - byDate - byCat - bySrc);
+                    docFilterStats = new RecallFilterStats(
+                        PreFilterCandidates: preCnt,
+                        PostFilterCandidates: postCnt,
+                        FilteredByDate: byDate,
+                        FilteredByCategory: byCat,
+                        FilteredBySource: bySrc,
+                        Granularity: "document",
+                        IsExact: true);
+                    filterSpan.SetInput(preCnt);
+                    filterSpan.SetOutput(postCnt);
+                    filterSpan.AddAttribute("preFilterCandidates", preCnt.ToString());
+                    filterSpan.AddAttribute("postFilterCandidates", postCnt.ToString());
+                    filterSpan.AddAttribute("filteredByDate", byDate.ToString());
+                    filterSpan.AddAttribute("filteredByCategory", byCat.ToString());
+                    filterSpan.AddAttribute("filteredBySource", bySrc.ToString());
+                    filterSpan.AddAttribute("filterGranularity", "document");
+                }
+            }
+
             folderClause += metaClause;
             folderParams.AddRange(metaParams);
+
+            if (docFilterStats is { PostFilterCandidates: 0 })
+            {
+                return new RecallSnapshot(
+                    KnowledgeBaseId, readRevision, contentGeneration, vectorGeneration,
+                    Array.Empty<RecallItem>(),
+                    Degraded: !lexicalReady,
+                    DegradationReason: lexicalReady ? null : $"词法索引补齐中 ({lexicalStatus.ProgressPercent}%)，已降级为关键词扫描召回",
+                    ExecutedChannels: RecallChannel.None,
+                    FilterStats: docFilterStats);
+            }
 
             // 选择性自适应下推：探测匹配元数据过滤的文档基数
             // - 0 篇：直接短路返回空快照（0ms FTS/SIMD 零开销）
@@ -2518,7 +2596,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                     Array.Empty<RecallItem>(),
                     Degraded: !lexicalReady,
                     DegradationReason: lexicalReady ? null : $"词法索引补齐中 ({lexicalStatus.ProgressPercent}%)，已降级为关键词扫描召回",
-                    ExecutedChannels: RecallChannel.None);
+                    ExecutedChannels: RecallChannel.None,
+                    FilterStats: docFilterStats);
             }
 
             if (matchedDocIds.Count <= 256)
@@ -2762,7 +2841,18 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                         effectiveSimdAuth,
                         request.TopK,
                         out simdItems,
+                        out var scanStats,
                         effectiveMetaFilter.IsEmpty ? null : effectiveMetaFilter);
+                    if (simdScanned && scanStats.HasAnyFilterActivity)
+                    {
+                        simdFilterStats = scanStats;
+                        dense.AddAttribute("preFilterCandidates", scanStats.PreFilterCandidates.ToString());
+                        dense.AddAttribute("postFilterCandidates", scanStats.PostFilterCandidates.ToString());
+                        dense.AddAttribute("filteredByDate", scanStats.FilteredByDate.ToString());
+                        dense.AddAttribute("filteredByCategory", scanStats.FilteredByCategory.ToString());
+                        dense.AddAttribute("filteredBySource", scanStats.FilteredBySource.ToString());
+                        dense.AddAttribute("filterGranularity", scanStats.Granularity);
+                    }
                 }
                 if (simdScanned)
                 {
@@ -2877,7 +2967,8 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             UsedRecallFloor: usedRecallFloorHit,
             ExecutedChannels: (useLexicalRecall ? RecallChannel.Lexical : RecallChannel.None)
                 | (useVectorRecall ? RecallChannel.Vector : RecallChannel.None),
-            VectorCoverageIncomplete: !hasVectorCoverage);
+            VectorCoverageIncomplete: !hasVectorCoverage,
+            FilterStats: simdFilterStats ?? docFilterStats);
 
     }
 

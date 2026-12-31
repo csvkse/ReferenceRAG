@@ -8,6 +8,7 @@ using ReferenceRAG.Core.Features.Schedules;
 using ReferenceRAG.Core.Features.Workflows;
 using ReferenceRAG.Core.Interfaces;
 using ReferenceRAG.Core.Services;
+using ReferenceRAG.Core.Tracing.Diagnostics;
 using ReferenceRAG.Core.Tracing.Persistence;
 using ReferenceRAG.Infrastructure.Features.FileSystem;
 using ReferenceRAG.Infrastructure.Features.Security;
@@ -58,6 +59,9 @@ public static class StorageExtensions
 
         // SearchTracePersistence: data/system/search_traces.db（独立 WAL 分库 + 非阻塞微批 + 状态机熔断）
         services.AddSearchTracePersistence();
+
+        // SearchTraceDiagnostics: L1 内存并发有界无锁环形缓冲（1024 槽位，全入口 100% 即时回查与聚合）
+        services.AddSearchTraceDiagnostics();
 
         // SearchFeedback & HitHistory: data/system/search_feedback.db（独立 WAL 分库 + 内存 O(1) 评分缓存 + 异步命中日志）
         services.AddSearchFeedbackAndHitHistory();

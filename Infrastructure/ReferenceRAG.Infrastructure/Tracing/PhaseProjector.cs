@@ -28,6 +28,14 @@ public static class PhaseProjector
 
         var bm25 = SumPrefix("kb.fts.match", "kb.lexical.like-fallback", "kb.lexical.match");
 
+        // 避免 rerank.execute 与其子 Span rerank.infer 重复累加导致重排耗时翻倍
+        var hasRerankExecute = chain.Spans.Any(s => string.Equals(s.Name, "rerank.execute", StringComparison.Ordinal));
+        var rerankMs = hasRerankExecute
+            ? chain.Spans
+                .Where(s => string.Equals(s.Name, "rerank.execute", StringComparison.Ordinal))
+                .Sum(s => s.DurationMs)
+            : SumPrefix("rerank.");
+
         return new SearchPhaseStats
         {
             ModelLoadMs = SumPrefix("model.load"),
@@ -37,7 +45,7 @@ public static class PhaseProjector
             VectorMs = SumPrefix("vector.search"),
             HybridMs = SumPrefix("fusion."),
             GraphMs = SumPrefix("graph."),
-            RerankMs = SumPrefix("rerank."),
+            RerankMs = rerankMs,
             LexicalIndexMs = lexicalIndexBuild,
             LockWaitMs = chain.Spans.Sum(s => s.WaitMs),
             // 分类总量用 SelfMs，避免父子同类 Span 重复计数导致「IO 合计 > 总耗时」
