@@ -153,15 +153,7 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 );
                 CREATE INDEX IF NOT EXISTS idx_chunk_vectors_doc ON chunk_vectors(document_id);
 
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks USING fts5(
-                    chunk_id UNINDEXED,
-                    document_id UNINDEXED,
-                    text,
-                    content='',
-                    contentless_delete=1
-                );
-
-                -- 词法倒排索引：与 chunks 配合使用，已停写冗余旧表 fts_chunks，避免双写与双倍存储放大。
+                -- 词法倒排索引：与 chunks 配合使用，已移除停写冗余旧表 fts_chunks，避免双写与双倍存储放大。
                 -- detail 必须保持 full：contentless 配合 detail=column 时 bm25() 恒为 0（排序信号全失），
                 -- 且 NEAR 与短语查询会直接报 detail!=full 不支持，被降级 catch 吞成空结果。
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_chunks_lexical USING fts5(

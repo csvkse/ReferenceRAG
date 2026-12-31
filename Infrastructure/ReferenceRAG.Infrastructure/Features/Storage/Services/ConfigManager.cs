@@ -44,7 +44,8 @@ public class ConfigManager
     private static readonly JsonSerializerOptions _readOptions = new()
     {
         PropertyNameCaseInsensitive = true,
-        ReadCommentHandling = JsonCommentHandling.Skip
+        ReadCommentHandling = JsonCommentHandling.Skip,
+        UnmappedMemberHandling = System.Text.Json.Serialization.JsonUnmappedMemberHandling.Skip
     };
 
     private static readonly JsonSerializerOptions _writeOptions = new()

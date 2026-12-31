@@ -676,14 +676,14 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
 
     public async Task<bool> ApplyConfigurationAsync(RerankConfig config, CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("[LazyRerank] 应用新配置: Mode={Mode}, Model={Name}, Path={Path}, Cuda={UseCuda}, Enabled={Enabled}, ApiUrl={ApiUrl}",
-            config.Mode, config.ModelName, config.ModelPath, config.UseCuda, config.Enabled, config.ApiBaseUrl);
+        _logger.LogInformation("[LazyRerank] 应用新配置: Mode={Mode}, Backend={Backend}, Model={Name}, Path={Path}, Cuda={UseCuda}, Enabled={Enabled}, ApiUrl={ApiUrl}",
+            config.Mode, config.ActiveBackend, config.ModelName, config.ModelPath, config.Acceleration.IsEnabled, config.Enabled, config.ApiBaseUrl);
 
         _modelName = config.ModelName ?? "";
         _modelPath = config.ModelPath ?? "";
         _acceleration = config.Acceleration;
-        _useCuda = config.UseCuda;
-        _deviceId = config.CudaDeviceId;
+        _useCuda = config.Acceleration.IsEnabled;
+        _deviceId = config.Acceleration.DeviceId;
 
         if (!config.Enabled)
         {
@@ -693,9 +693,12 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
 
         if (_stateMachine.IsReady)
         {
+            var isOpenAi = string.Equals(config.Mode, "openai", StringComparison.OrdinalIgnoreCase)
+                || string.Equals(config.ActiveBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase);
+            var effectiveMode = isOpenAi ? "openai" : config.Mode;
             var success = await _stateMachine.TwoPhaseReloadAsync(async () =>
             {
-                var strategy = ModelBackendStrategyFactory.ResolveStrategy(_modelPath, config.Mode);
+                var strategy = ModelBackendStrategyFactory.ResolveStrategy(_modelPath, effectiveMode);
                 return await strategy.CreateRerankAdapterAsync(_modelPath, _modelName, config, _memoryManager, cancellationToken);
             }, cancellationToken);
 
