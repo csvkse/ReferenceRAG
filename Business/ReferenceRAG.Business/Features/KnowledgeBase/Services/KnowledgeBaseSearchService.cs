@@ -496,12 +496,13 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     var kbUseLexical = plannedChannels.Contains("lexical");
                     var kbQueryVector = plannedChannels.Contains("vector") ? kbResolvedQueryVector : null;
 
+                    var effectiveAllowDegrade = request.AllowDegrade || (mode == "auto" && kbUseLexical);
                     var snapshot = await lease.Store.RecallAsync(new RecallRequest(
                         Query: request.Query,
                         TopK: topKCandidate,
                         QueryVector: kbQueryVector,
                         UseLexicalTokenizer: kbUseLexical,
-                        AllowDegrade: request.AllowDegrade,
+                        AllowDegrade: effectiveAllowDegrade,
                         ConnectorId: request.ConnectorId,
                         Folders: effectiveFolders.Count > 0 ? effectiveFolders : null,
                         DocumentIds: documentIds,
