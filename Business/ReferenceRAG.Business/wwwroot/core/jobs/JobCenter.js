@@ -107,11 +107,6 @@ class JobCenterEngine {
           await this._handleJobFinished(source.normalize(data));
         });
       }
-      for (const [eventName, action] of Object.entries(source.legacyEvents || {})) {
-        if (action === 'sync') {
-          this.connection.on(eventName, async () => { await this.syncActiveJobs(); });
-        }
-      }
     }
   }
 

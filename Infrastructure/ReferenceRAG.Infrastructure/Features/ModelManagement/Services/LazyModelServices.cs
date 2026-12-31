@@ -570,25 +570,6 @@ internal sealed class LazyRerankService : IRerankService, IModelRetentionPolicyT
                     || string.Equals(currentRerank?.ActiveBackend, "OpenAiApi", StringComparison.OrdinalIgnoreCase);
                 var effectiveMode = isOpenAi ? "openai" : mode;
 
-                if (_legacyFactory != null &&
-                    !isOpenAi &&
-                    !_modelPath.EndsWith(".gguf", StringComparison.OrdinalIgnoreCase))
-                {
-                    var legacyService = _legacyFactory();
-                    var options = new RerankOptions
-                    {
-                        ModelPath = _modelPath,
-                        ModelName = _modelName,
-                        Acceleration = _acceleration,
-                        UseCuda = _useCuda,
-                        CudaDeviceId = _deviceId,
-                        CudaLibraryPath = cfg?.Embedding?.CudaLibraryPath
-                    };
-                    var adapter = new OnnxRerankAdapter(options, _memoryManager);
-                    await adapter.InitializeAsync(cancellationToken);
-                    return adapter;
-                }
-
                 var config = currentRerank ?? new RerankConfig
                 {
                     ModelName = _modelName,

@@ -79,9 +79,9 @@ stateDiagram-v2
 
 ```mermaid
 flowchart LR
-    P1["Phase 1 (1天)<br/>移除 CrossKnowledgeBaseSearchRequest<br/>与 legacyEvents"] --> P2["Phase 2 (1-2天)<br/>移除 UseCuda/Obsolete 字段<br/>与 LazyRerankService._legacyFactory"]
-    P2 --> P3["Phase 3 (1天)<br/>ConfigManager Schema v3 一次性迁移<br/>移除顶层扁平旧配置与 SynchronizeModelUrnBindings 覆盖"]
-    P3 --> P4["Phase 4 (0.5天)<br/>停建冗余 fts_chunks 旧表<br/>清理 isLegacySnapshot 前端过滤"]
+    P1["Phase 1 (已启动)<br/>移除 LazyRerankService._legacyFactory<br/>与前端 legacyEvents"] --> P2["Phase 2 (1天)<br/>ConfigManager Schema v3 一次性迁移<br/>备份 config.json.v2.bak 并保持未知键跳过"]
+    P2 --> P3["Phase 3 (1-2天)<br/>移除 UseCuda/Obsolete 字段<br/>同步清理 Settings.js 与旧测试夹具"]
+    P3 --> P4["Phase 4 (0.5天)<br/>全仓替换 CrossKnowledgeBaseSearchRequest<br/>停建冗余 fts_chunks 旧表"]
 ```
 
 ### 各阶段验收门禁（Software Engineering Gates）

@@ -10,8 +10,6 @@ export const IndexJobSource = {
     progress: 'IndexProgress',
     completed: 'IndexCompleted'
   },
-  // 旧版完成事件仅触发一次对账
-  legacyEvents: { IndexComplete: 'sync' },
 
   normalize(raw) {
     const data = raw || {};
