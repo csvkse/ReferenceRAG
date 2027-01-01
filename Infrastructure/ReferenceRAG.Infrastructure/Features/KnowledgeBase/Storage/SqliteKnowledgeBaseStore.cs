@@ -1096,6 +1096,14 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
         finally { _writeGate.Release(); }
     }
 
+    private static async Task<bool> HasLegacyFtsTableAsync(SqliteConnection conn, SqliteTransaction? tx, CancellationToken ct)
+    {
+        using var cmd = conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='fts_chunks' LIMIT 1;";
+        return await cmd.ExecuteScalarAsync(ct) != null;
+    }
+
     private static async Task<bool> HasLexicalIndexAsync(SqliteConnection conn, SqliteTransaction tx, CancellationToken ct)
     {        using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
@@ -1513,11 +1521,18 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 cleanLexical.Parameters.AddWithValue("@id", docId);
                 await cleanLexical.ExecuteNonQueryAsync(ct);
             }
+            if (await HasLegacyFtsTableAsync(conn, tx, ct))
+            {
+                using var cleanLegacyFts = conn.CreateCommand();
+                cleanLegacyFts.Transaction = tx;
+                cleanLegacyFts.CommandText = "DELETE FROM fts_chunks WHERE document_id = @doc_id;";
+                cleanLegacyFts.Parameters.AddWithValue("@doc_id", docId);
+                await cleanLegacyFts.ExecuteNonQueryAsync(ct);
+            }
             using (var cleanCmd = conn.CreateCommand())
             {
                 cleanCmd.Transaction = tx;
                 cleanCmd.CommandText = @"
-                    DELETE FROM fts_chunks WHERE document_id = @doc_id;
                     DELETE FROM chunk_vectors WHERE document_id = @doc_id;
                     DELETE FROM chunks WHERE document_id = @doc_id;
                 ";
@@ -3165,10 +3180,18 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             await lexicalDelete.ExecuteNonQueryAsync(ct);
         }
 
+        if (await HasLegacyFtsTableAsync(conn, tx, ct))
+        {
+            using var legacyDelete = conn.CreateCommand();
+            legacyDelete.Transaction = tx;
+            legacyDelete.CommandText = "DELETE FROM fts_chunks WHERE document_id = @doc_id;";
+            legacyDelete.Parameters.AddWithValue("@doc_id", docId);
+            await legacyDelete.ExecuteNonQueryAsync(ct);
+        }
+
         using var cmd = conn.CreateCommand();
         cmd.Transaction = tx;
         cmd.CommandText = """
-            DELETE FROM fts_chunks WHERE document_id = @doc_id;
             DELETE FROM chunk_vectors WHERE document_id = @doc_id;
             DELETE FROM chunks WHERE document_id = @doc_id;
             DELETE FROM documents WHERE id = @doc_id;
@@ -4060,10 +4083,18 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await cleanLex.ExecuteNonQueryAsync(ct);
             }
 
+            if (await HasLegacyFtsTableAsync(conn, tx, ct))
+            {
+                using var cleanLegacyFts = conn.CreateCommand();
+                cleanLegacyFts.Transaction = tx;
+                cleanLegacyFts.CommandText = "DELETE FROM fts_chunks WHERE document_id = @doc_id;";
+                cleanLegacyFts.Parameters.AddWithValue("@doc_id", documentId);
+                await cleanLegacyFts.ExecuteNonQueryAsync(ct);
+            }
+
             using var cleanCmd = conn.CreateCommand();
             cleanCmd.Transaction = tx;
             cleanCmd.CommandText = @"
-                DELETE FROM fts_chunks WHERE document_id = @doc_id;
                 DELETE FROM chunk_vectors WHERE document_id = @doc_id;
                 DELETE FROM chunks WHERE document_id = @doc_id;
                 DELETE FROM documents WHERE id = @doc_id;
@@ -4113,10 +4144,18 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await cleanLex.ExecuteNonQueryAsync(ct);
             }
 
+            if (await HasLegacyFtsTableAsync(conn, tx, ct))
+            {
+                using var cleanLegacyFts = conn.CreateCommand();
+                cleanLegacyFts.Transaction = tx;
+                cleanLegacyFts.CommandText = "DELETE FROM fts_chunks WHERE document_id IN (SELECT id FROM documents WHERE connector_id = @c_id);";
+                cleanLegacyFts.Parameters.AddWithValue("@c_id", connectorId);
+                await cleanLegacyFts.ExecuteNonQueryAsync(ct);
+            }
+
             using var cleanCmd = conn.CreateCommand();
             cleanCmd.Transaction = tx;
             cleanCmd.CommandText = @"
-                DELETE FROM fts_chunks WHERE document_id IN (SELECT id FROM documents WHERE connector_id = @c_id);
                 DELETE FROM chunk_vectors WHERE document_id IN (SELECT id FROM documents WHERE connector_id = @c_id);
                 DELETE FROM chunks WHERE document_id IN (SELECT id FROM documents WHERE connector_id = @c_id);
                 DELETE FROM documents WHERE connector_id = @c_id;
@@ -4787,8 +4826,9 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
             }
 
             // 2. 更新词法 FTS（已停写冗余 fts_chunks，仅保留清理以兼容旧库）
-            using (var cleanFts = conn.CreateCommand())
+            if (await HasLegacyFtsTableAsync(conn, tx, ct))
             {
+                using var cleanFts = conn.CreateCommand();
                 cleanFts.Transaction = tx;
                 cleanFts.CommandText = "DELETE FROM fts_chunks WHERE chunk_id = @id;";
                 cleanFts.Parameters.AddWithValue("@id", chunkId);
@@ -4931,11 +4971,19 @@ public sealed partial class SqliteKnowledgeBaseStore : IKnowledgeBaseStore, IGra
                 await cleanLex.ExecuteNonQueryAsync(ct);
             }
 
+            if (await HasLegacyFtsTableAsync(conn, tx, ct))
+            {
+                using var cleanLegacyFts = conn.CreateCommand();
+                cleanLegacyFts.Transaction = tx;
+                cleanLegacyFts.CommandText = "DELETE FROM fts_chunks WHERE chunk_id = @id;";
+                cleanLegacyFts.Parameters.AddWithValue("@id", chunkId);
+                await cleanLegacyFts.ExecuteNonQueryAsync(ct);
+            }
+
             using var cleanCmd = conn.CreateCommand();
             cleanCmd.Transaction = tx;
             cleanCmd.CommandText = @"
                 DELETE FROM chunk_vectors WHERE chunk_id = @id;
-                DELETE FROM fts_chunks WHERE chunk_id = @id;
                 DELETE FROM chunks WHERE id = @id;
             ";
             cleanCmd.Parameters.AddWithValue("@id", chunkId);

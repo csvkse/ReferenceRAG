@@ -589,6 +589,11 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             }
         }
 
+        // 可选 Rerank 重排阶段（支持 LazyRerankService 按需懒加载，不前置检查 IsLoaded 以免阻断首次加载）
+        var rerankEnabled = _rerankService != null
+            && (_configManager == null || (_configManager.Load()?.Rerank?.Enabled ?? false));
+        var experiment = request.Experiment;
+        var budget = SearchCandidateBudget.Resolve(request.TopK, mode, rerankEnabled, experiment?.Arm);
         var snapshots = new List<RecallSnapshot>();
         var executions = new List<KnowledgeBaseExecutionRecord>();
         var effectiveKbIds = kbDefs.Keys.ToList();
@@ -673,7 +678,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     {
                         effectiveFolders.Add(request.PathPrefix);
                     }
-                    var topKCandidate = Math.Min(120, Math.Max(40, 5 * request.TopK));
+                    var topKCandidate = budget.Recall;
                     var kbUseLexical = plannedChannels.Contains("lexical");
                     var kbQueryVector = plannedChannels.Contains("vector") ? kbResolvedQueryVector : null;
 
@@ -906,17 +911,15 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             throw new InvalidOperationException("知识库检索执行失败，所有知识库均无法完成检索。");
         }
 
+        var preserveChannelTopN = rerankEnabled && snapshots.Count > 1 ? 2 : 0;
         var strategy = _fusionStrategy is RrfSearchFusionStrategy
-            ? new RrfSearchFusionStrategy(k: 60, query: request.Query)
+            ? new RrfSearchFusionStrategy(k: 60, query: request.Query, preserveChannelTopN: preserveChannelTopN)
             : _fusionStrategy;
 
         capture.KnowledgeBaseIds = effectiveKbIds;
         capture.AggregatedFilterStats = AggregateFilterStats(snapshots);
 
-        // 可选 Rerank 重排阶段（支持 LazyRerankService 按需懒加载，不前置检查 IsLoaded 以免阻断首次加载）
-        var rerankEnabled = _rerankService != null
-            && (_configManager == null || (_configManager.Load()?.Rerank?.Enabled ?? false));
-        var fusionTopK = rerankEnabled ? Math.Min(40, Math.Max(request.TopK * 3, 30)) : request.TopK;
+        var fusionTopK = budget.Fusion;
 
         IReadOnlyList<RecallItem> fusedItems;
         var fusionSpan = TimingScope.Begin("fusion.rrf", SpanCategory.Cpu, "RRF 多路融合");
@@ -926,6 +929,21 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             fusionSpan.AddAttribute("snapshots", string.Join(",", snapshots.Select(s => $"{s.KnowledgeBaseId}:{s.Items.Count}")));
             fusedItems = strategy.Fuse(snapshots, fusionTopK);
             fusionSpan.SetOutput(fusedItems.Count);
+            if (experiment != null)
+            {
+                fusionSpan.AddAttribute("arm", experiment.Arm);
+                fusionSpan.AddAttribute("policy", budget.Reason);
+                fusionSpan.AddAttribute("budget", $"{budget.Recall},{budget.Fusion},{budget.Rerank}");
+                fusionSpan.AddAttribute("scope", experiment.Tag(string.Join(",", effectiveKbIds) + "|" +
+                    string.Join(",", request.DocumentIds ?? Array.Empty<string>()) + "|" + request.PathPrefix));
+                foreach (var snapshot in snapshots)
+                {
+                    var id = experiment.Tag(snapshot.KnowledgeBaseId);
+                    fusionSpan.AddAttribute("recall." + id, experiment.Snapshot(snapshot));
+                    fusionSpan.AddAttribute("count." + id, snapshot.Items.Count.ToString());
+                }
+                fusionSpan.AddAttribute("fused", experiment.Ranking(fusedItems));
+            }
         }
         finally
         {
@@ -942,11 +960,12 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
         if (rerankEnabled && fusedItems.Count > 1)
         {
             var rerankSpan = TimingScope.Begin("rerank.execute", SpanCategory.Phase, "重排阶段");
-            rerankSpan.SetInput(fusedItems.Count);
+            var sent = Math.Min(fusedItems.Count, budget.Rerank);
+            rerankSpan.SetInput(sent);
             rerankSpan.AddAttribute("model", _rerankService!.ModelName);
             try
             {
-                var candidateTexts = fusedItems.Select(x => x.Text).ToList();
+                var candidateTexts = fusedItems.Take(sent).Select(x => x.Text).ToList();
                 var rerankResult = await _rerankService.RerankBatchAsync(request.Query, candidateTexts, ct);
 
                     if (rerankResult.Degraded)
@@ -968,7 +987,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     var measuredScores = new Dictionary<int, double>();
                     foreach (var doc in rerankResult.Documents)
                     {
-                        if (doc.Index >= 0 && doc.Index < fusedItems.Count
+                        if (doc.Index >= 0 && doc.Index < sent
                             && doc.ScoreKind == RerankScoreKind.Measured
                             && doc.RelevanceScore.HasValue)
                         {
@@ -976,6 +995,8 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                         }
                     }
 
+                    rerankSpan.AddAttribute("measured", measuredScores.Count.ToString());
+                    rerankSpan.AddAttribute("missing", (sent - measuredScores.Count).ToString());
                     if (measuredScores.Count == 0)
                     {
                         capture.RerankDegraded = true;
@@ -989,7 +1010,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                     else
                     {
                         var ranked = new List<(RecallItem Item, int PreRank, double? RerankScore)>(fusedItems.Count);
-                        for (int i = 0; i < fusedItems.Count; i++)
+                        for (int i = 0; i < sent; i++)
                         {
                             measuredScores.TryGetValue(i, out var score);
                             ranked.Add((fusedItems[i], i + 1, measuredScores.ContainsKey(i) ? score : (double?)null));
@@ -1036,6 +1057,7 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
                             });
                         }
 
+                        if (sent < fusedItems.Count) reordered.AddRange(fusedItems.Skip(sent));
                         fusedItems = reordered;
                         capture.RerankExecuted = true;
                         rerankSpan.AddAttribute("status", "ok");
@@ -1059,20 +1081,21 @@ public sealed class KnowledgeBaseSearchService : IKnowledgeBaseSearchService
             }
             finally
             {
+                if (experiment != null) rerankSpan.AddAttribute("ranked", experiment.Ranking(fusedItems));
                 rerankSpan.Dispose();
             }
         }
 
         if (fusedItems.Count > 0)
         {
-            var traceLimit = Math.Min(fusedItems.Count, 30);
+            var traceLimit = Math.Min(fusedItems.Count, experiment == null ? 30 : 40);
             for (int i = 0; i < traceLimit; i++)
             {
                 var item = fusedItems[i];
                 var kbIdVal = item.KnowledgeBaseId ?? string.Empty;
                 var k = $"{kbIdVal}::{item.ChunkId}";
                 postFusionRankMap.TryGetValue(k, out var preRank);
-                var postRerankRank = capture.RerankExecuted ? (int?)(i + 1) : null;
+                var postRerankRank = capture.RerankExecuted && i < budget.Rerank ? (int?)(i + 1) : null;
                 var droppedBy = i >= request.TopK ? "top_k_cutoff" : null;
                 capture.CandidateTraces.Add(new CandidateTraceSummary(
                     kbIdVal,

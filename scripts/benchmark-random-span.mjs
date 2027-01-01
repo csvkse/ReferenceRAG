@@ -1,11 +1,24 @@
+import {stages} from './lib/recall-benchmark/stages.mjs'
 import {parseArgs} from 'node:util'
 import {mkdirSync,writeFileSync,readFileSync} from 'node:fs'
 import {hash,random,query,path,inside,grade,escaped,metrics,diagnose} from './lib/recall-benchmark/core.mjs'
 
-const strings='base api-prefix seed kb document modes dimensions buckets strategies samples-per-bucket top-k concurrency low-rank-threshold baseline out-dir gate-hit5 gate-p95-ms assist-provider'
-const flags='dry-run-sample probe-single-doc gate-zero-leak'
+const strings='base api-prefix seed kb document modes dimensions buckets strategies samples-per-bucket top-k concurrency low-rank-threshold baseline out-dir gate-hit5 gate-p95-ms assist-provider rewrites arm'
+const flags='dry-run-sample probe-single-doc gate-zero-leak abc'
 const options=Object.fromEntries((strings+' '+flags).split(' ').map(k=>[k,{type:flags.split(' ').includes(k)?'boolean':'string'}]))
 const {values:o}=parseArgs({options,allowNegative:true})
+// Freeze the pfd71 matrix independently of the exploratory benchmark defaults.
+if(o.abc){
+  const matrix={seed:'20261231',kb:'b14c48d0d3c448e0,ea1023d391924081,f03087fac6b84b8b',
+    modes:'lexical,semantic,auto',dimensions:'single_doc,single_kb,cross_kb',
+    buckets:'head,middle,tail,chunk_boundary',strategies:'exact_span,semantic_question,zero_overlap_semantic',
+    'samples-per-bucket':'2','top-k':'10'}
+  for(const [key,value] of Object.entries(matrix)){
+    if(o[key]!==undefined&&o[key]!==value)throw Error('ABC requires --'+key+' '+value)
+    o[key]=value
+  }
+  o.rewrites??=new URL('./lib/recall-benchmark/abc-rewrites.json',import.meta.url)
+}
 function list(key,allowed,defaults=allowed){
   const values=[...new Set((o[key]??defaults).split(','))]
   if(values.some(v=>!allowed.split(',').includes(v))) throw Error(key)
@@ -31,7 +44,12 @@ const base=(o.base??'http://127.0.0.1:5124').replace(/\/$/,'')
 let prefix=o['api-prefix']??'/api'
 const headers={'Content-Type':'application/json'}
 async function api(route,body){
-  const r=await fetch(base+prefix+'/'+route,{headers,method:body?'POST':'GET',redirect:'error',
+  let requestHeaders=headers
+  if(route==='knowledge-base-search'&&o.arm){
+    if(!/^E[0-4]$/.test(o.arm)||!process.env.RR_EXPERIMENT_TICKET||!process.env.RR_EXPERIMENT_SALT)throw Error('Missing experiment credentials')
+    requestHeaders={...headers,'X-Recall-Ticket':process.env.RR_EXPERIMENT_TICKET}
+  }
+  const r=await fetch(base+prefix+'/'+route,{headers:requestHeaders,method:body?'POST':'GET',redirect:'error',
     signal:AbortSignal.timeout(30000),body:JSON.stringify(body)})
   if(!r.ok)throw Object.assign(Error('HTTP '+r.status),{status:r.status})
   return JSON.parse(await r.text(),(_,v)=>v&&typeof v==='object'&&!Array.isArray(v)?
@@ -84,9 +102,15 @@ async function sample(d,bucket,strategy){
     bucket,strategy,q}
 }
 const rewriteCache=new Map()
+const fixed=o.rewrites?JSON.parse(readFileSync(o.rewrites,'utf8')):null
 async function rewriteZeroOverlap(text){
   const src=text.trim().slice(0,360)
   const k=hash(src)
+  if(fixed){
+    const question=fixed[k]
+    if(typeof question!=='string'||!question.trim())throw Error('Missing fixed rewrite '+k)
+    return question.trim()
+  }
   if(rewriteCache.has(k))return rewriteCache.get(k)
   const apiKey=process.env.REWRITE_API_KEY||''
   const apiUrl=process.env.REWRITE_API_URL||'https://api.siliconflow.cn/v1/chat/completions'
@@ -112,7 +136,7 @@ async function rewriteZeroOverlap(text){
       }
     }catch{}
   }
-  if(!out) out='这段论述所表达的核心思想与原理是什么'
+  if(!out)throw Error('Rewrite unavailable. Supply --rewrites or configure REWRITE_API_KEY')
   rewriteCache.set(k,out)
   return out
 }
@@ -193,6 +217,8 @@ async function run(g){
     r.ms=Math.round(performance.now()-t)
     if(g.invalid){r.error='expected_400';return r}
     r.rank=rank(s)
+    r.strictRank=s.hits.findIndex(h=>h.knowledgeBaseId===g.kb&&h.documentId===g.doc&&g.ids.includes(h.chunkId))+1
+    if(o.arm)r.stages=stages(g,s.timingChain,o.arm,process.env.RR_EXPERIMENT_SALT)
     r.docRank=s.hits.findIndex(h=>grade(g,h)>0)+1
     r.serverMs=s.elapsedMs
     r.executions=s.executions?.map(({knowledgeBaseId,status,completedChannels,reasonCode})=>
@@ -205,8 +231,15 @@ async function run(g){
     r.before=trace?.preRerankRank
     r.rrf=trace?.rrfRank
     r.traceId=s.timingChain?.traceId??s.traceId
+    let diag
+    if(o.abc){
+      if(!r.traceId)throw Error('Missing trace')
+      diag=await api('diagnostics/traces/'+encodeURIComponent(r.traceId))
+      if(typeof diag.degraded!=='boolean')throw Error('Missing degradation status')
+      r.degraded=!!(diag.degraded||diag.indexDegraded||diag.rerankDegraded)
+    }
     if(r.leak||r.partial||!g.negative&&(!r.rank||r.rank>low)){
-      const diag=r.traceId?await api('diagnostics/traces/'+encodeURIComponent(r.traceId)).catch(()=>null):null
+      diag??=r.traceId?await api('diagnostics/traces/'+encodeURIComponent(r.traceId)).catch(()=>null):null
       r.traceAvailable=!!diag
       r.coverageGap=JSON.stringify([diag,s.timingChain,s.executions]).includes('vector_coverage_incomplete')
       if(!g.negative&&!g.filters.documentIds&&o['probe-single-doc']!==false)
@@ -225,12 +258,25 @@ async function main(){
     if(!health.ok || !health.headers.get('content-type')?.includes('json'))prefix='/plugins/reference-rag/api'
   }
   const {cases,skipped}=await plan()
+  const previous=o.baseline?JSON.parse(readFileSync(o.baseline,'utf8')):null
+  if(previous&&(previous.seed!==seed||previous.topK!==topK||previous.rows?.length!==cases.length||
+    cases.some((g,i)=>previous.rows[i].caseId!==redact(g).caseId)))
+    throw Error('Baseline mismatch: seed, topK, query or scope changed')
+  if(o.abc&&(!fixed||skipped.length||cases.length!==72||
+    ['lexical','semantic','auto'].some(m=>cases.filter(g=>g.mode===m).length!==24)||
+    ['exact_span','semantic_question','zero_overlap_semantic'].some((s,i)=>
+      cases.filter(g=>g.mode==='auto'&&g.strategy===s).length!==[9,9,6][i])))
+    throw Error('ABC requires fixed rewrites and the complete 72-case matrix')
   mkdirSync(out,{recursive:true})
   const save=(name,obj)=>writeFileSync(out+'/'+name,typeof obj==='string'?obj:JSON.stringify(obj,null,2),{mode:0o600})
   save('cases.json',{seed,cases:cases.map(redact),skipped})
   console.log(out,cases.length,'requests',skipped.length,'skipped')
   if(!cases.length)return 2
   if(o['dry-run-sample'])return 0
+  if(o.arm){
+    const probe=await run(cases.find(g=>g.mode==='auto')??cases[0])
+    if(probe.error||!probe.stages)throw Error('Experiment preflight failed: '+(probe.error??'missing stages'))
+  }
   const rows=[]
   let index=0
   await Promise.all(Array.from({length:workers},async()=>{
@@ -242,7 +288,7 @@ async function main(){
     if(one&&!one.error&&!r.error)r.rankDrop=(r.rank||topK+1)-(one.rank||topK+1)
   }
   const overall=metrics(rows,topK),groups={}
-  const baseline=o.baseline?JSON.parse(readFileSync(o.baseline,'utf8')).groups:{}
+  const baseline=previous?.groups??{}
   for(const key of ['dimension','mode','bucket','strategy','kb']){
     for(const [name,values] of Object.entries(Object.groupBy(rows,r=>r[key]))){
       const id=key+'='+name,m=metrics(values,topK)
@@ -255,13 +301,20 @@ async function main(){
     if(baseline[id])m.deltaHit5=m.hit5-baseline[id].hit5
     groups[id]=m
   }
-  save('report.json',{seed,topK,overall,groups,skipped,rows})
+  const auto=groups['mode=auto']
+  const abcFailed=o.abc&&(auto.hit5<.9||auto.p95>=1500||
+    groups['mode_strategy=auto&exact_span'].hit5!==1||
+    groups['mode_strategy=auto&zero_overlap_semantic'].hit5!==1||
+    rows.some(r=>r.leak||r.error||r.partial||r.degraded))
+  if(o.abc)console.log({abcFailed,autoHit5:auto.hit5,autoP95:auto.p95,degraded:rows.filter(r=>r.degraded).length})
+  save('report.json',{seed,topK,overall,groups,skipped,rows,abcFailed})
   save('report.md',['# Random span benchmark','', 'Seed '+seed+' · Top '+topK+' · Skipped '+skipped.length,'',
     '|Group|N|Hit@1|Hit@3|Hit@5|Hit@10|MRR|nDCG|P95 ms|Errors|Leaks|',
     '|---|---|---|---|---|---|---|---|---|---|---|',
     ...Object.entries({overall,...groups}).map(([id,m])=>'|'+[id,m.n,m.hit1,m.hit3,m.hit5,m.hit10,m.mrr,m.ndcg,m.p95,m.errors,m.leaks]
       .map(x=>typeof x==='number'?+x.toFixed(4):x).join('|')+'|')].join('\n'))
   console.log(overall)
+  if(o.abc)return abcFailed?1:0
   return overall.errors||overall.partial||overall.leaks&&o['gate-zero-leak']!==false||overall.hit5<gate||overall.p95>limit?1:0
 }
 main().then(code=>process.exitCode=code).catch(e=>{console.error(e.message);process.exitCode=2})

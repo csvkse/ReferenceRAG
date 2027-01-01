@@ -7,6 +7,7 @@ using ReferenceRAG.Core.Features.DocumentExtraction.Metadata;
 using ReferenceRAG.Core.Features.DocumentExtraction.Services;
 using ReferenceRAG.Core.Features.DocumentExtraction.Strategies;
 using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
+using ReferenceRAG.Infrastructure.Features.KnowledgeBase.Chunking;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
 using ReferenceRAG.Core.Features.ModelManagement.Adapters;
@@ -385,6 +386,14 @@ public sealed class KnowledgeBaseSyncWorker
                             }
                         }
                         chunks = sanitizedChunks;
+                    }
+
+                    // 零成本入库侧结构上下文增强（书名/卷/章/标题路径写入 EmbeddingText，原文 Text 保持不变）
+                    if (chunks.Count > 0)
+                    {
+                        chunks = DocumentContextEnrichmentPipeline.EnrichChunks(
+                            chunks,
+                            new DocumentStructureInput(change.SourceKey, extractResult.Title, textContent));
                     }
 
                     string docStatus = "Success";

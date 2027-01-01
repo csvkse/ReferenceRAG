@@ -90,7 +90,7 @@ public sealed class SearchTraceObservabilityTests : IDisposable
     [Fact]
     public async Task RingBuffer_ConcurrentWritesAndReads_RespectsCapacityAndEviction()
     {
-        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64 });
+        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64, EnablePersistence = false });
         Assert.Equal(64, ring.Capacity);
 
         const int writerCount = 16;
@@ -138,7 +138,8 @@ public sealed class SearchTraceObservabilityTests : IDisposable
         var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions
         {
             Capacity = 64,
-            SlowQueryThresholdMs = 300
+            SlowQueryThresholdMs = 300,
+            EnablePersistence = false
         });
 
         ring.Record(CreateRecord("t1", totalMs: 40, kbId: "kb_a",
@@ -341,7 +342,7 @@ public sealed class SearchTraceObservabilityTests : IDisposable
     [Fact]
     public async Task SearchService_RerankMeasured_EmitsSpansUpdatesScoreTraceAndRecordsRingBuffer()
     {
-        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64 });
+        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64, EnablePersistence = false });
         var rerankMock = new Mock<IRerankService>();
         rerankMock.SetupGet(x => x.ModelName).Returns("mock-bge-reranker");
         rerankMock.Setup(x => x.RerankBatchAsync(It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
@@ -424,7 +425,7 @@ public sealed class SearchTraceObservabilityTests : IDisposable
     [Fact]
     public async Task SearchService_RerankDegraded_PreservesOrderLeavesNullScoresAndMarksDegraded()
     {
-        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64 });
+        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64, EnablePersistence = false });
         var rerankMock = new Mock<IRerankService>();
         rerankMock.SetupGet(x => x.ModelName).Returns("mock-degraded-reranker");
         rerankMock.Setup(x => x.RerankBatchAsync(It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
@@ -458,10 +459,63 @@ public sealed class SearchTraceObservabilityTests : IDisposable
         Assert.Equal(1, ring.BuildSummary().Degradation.RerankDegradedCount);
     }
 
+    [Fact]
+    public async Task ExperimentCapsRerankAndPreservesUnscoredOrder()
+    {
+        var ticket = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32));
+        var digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(ticket)));
+        var path = Path.Combine(AppContext.BaseDirectory, ".recall-experiment");
+        var expiry = DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 60;
+        using (var file = new StreamWriter(File.Open(path, FileMode.CreateNew)))
+            file.WriteLine($"{digest} E2 {expiry} {new string('0',64)}");
+        RecallExperiment? grant;
+        try
+        {
+            Assert.Null(RecallExperiment.Open(new string('0',64)));
+            grant = RecallExperiment.Open(ticket);
+            Assert.NotNull(grant);
+        }
+        finally { File.Delete(path); }
+        Assert.Null(RecallExperiment.Open(ticket));
+
+        var ring = new SearchTraceRingBuffer(new SearchTraceRingBufferOptions { Capacity = 64, EnablePersistence = false });
+        var model = new Mock<IRerankService>();
+        int sent = 0;
+        model.Setup(x => x.RerankBatchAsync(It.IsAny<string>(), It.IsAny<IEnumerable<string>>(), It.IsAny<CancellationToken>()))
+            .Returns<string,IEnumerable<string>,CancellationToken>((_,docs,_) =>
+            {
+                sent = docs.Count();
+                return Task.FromResult(new RerankResult
+                {
+                    Documents = new List<RerankDocument>
+                    {
+                        new() { Index = 29, Document = "a", ScoreKind = RerankScoreKind.Measured, RelevanceScore = .8 },
+                        new() { Index = 28, Document = "b", ScoreKind = RerankScoreKind.Measured, RelevanceScore = .8 },
+                        new() { Index = 31, Document = "invalid", ScoreKind = RerankScoreKind.Measured, RelevanceScore = 1 }
+                    }
+                });
+            });
+        var service = CreateSearchServiceWithStubStore(model.Object, ring, null, 40);
+        var req = new KnowledgeBaseSearchRequest("test", KnowledgeBaseIds: new[] { "kb_test" }, TopK: 10)
+            { Caller = new SearchCaller("test", IsAdmin:true), Experiment = grant };
+        var result = await service.SearchAsync(req);
+        Assert.Equal(30, sent);
+        Assert.Equal(10, result.Hits.Count);
+        Assert.Equal(new[] {"chk_29","chk_30","chk_1"}, result.Hits.Take(3).Select(h=>h.CitationRef.ChunkId));
+        var attr = result.TimingChain!.Spans.Single(x=>x.Name=="rerank.execute").Attributes!;
+        Assert.Equal("28", attr["missing"]);
+        var tail = attr["ranked"].Split(';').Skip(30).Select(x=>x.Split(',')[0]);
+        Assert.Equal(Enumerable.Range(31,10).Select(i=>grant!.Tag($"kb_test:chk_{i}")), tail);
+        var normal = await service.SearchAsync(req with {Experiment = null});
+        Assert.DoesNotContain(normal.TimingChain!.Spans, x=>x.Attributes?.ContainsKey("ranked")==true);
+        await Assert.ThrowsAsync<UnauthorizedAccessException>(()=>service.SearchAsync(req with
+            {Caller = new SearchCaller("limited", IsAdmin:false, AuthorizedKnowledgeBaseIds:new[]{"other"})}));
+    }
+
     private static KnowledgeBaseSearchService CreateSearchServiceWithStubStore(
         IRerankService rerankService,
         ISearchTraceRingBuffer ringBuffer,
-        RecallFilterStats? filterStats)
+        RecallFilterStats? filterStats, int count = 3)
     {
         var kbDef = new KnowledgeBaseDefinition(
             Id: "kb_test",
@@ -484,6 +538,10 @@ public sealed class SearchTraceObservabilityTests : IDisposable
             new RecallItem("chk_2", "doc_2", "b.md", "observability rerank test second candidate", 8.0, ScoreKind.BM25, 1, "conn_1", Channels: RecallChannel.Lexical, KnowledgeBaseId: "kb_test") { ScoreTrace = new ScoreTrace(Lexical: 8.0, LexicalRank: 2) },
             new RecallItem("chk_3", "doc_3", "c.md", "observability rerank test third candidate", 6.0, ScoreKind.BM25, 1, "conn_1", Channels: RecallChannel.Lexical, KnowledgeBaseId: "kb_test") { ScoreTrace = new ScoreTrace(Lexical: 6.0, LexicalRank: 3) }
         };
+
+        if (count > 3)
+            recallItems = Enumerable.Range(1,count).Select(i=>recallItems[0] with
+                { ChunkId=$"chk_{i}", DocumentId=$"doc_{i}", Text=$"sample {i}", Score=100-i }).ToArray();
 
         var storeMock = new Mock<IKnowledgeBaseStore>();
         storeMock.Setup(x => x.RecallAsync(It.IsAny<RecallRequest>(), It.IsAny<CancellationToken>()))

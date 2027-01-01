@@ -1502,6 +1502,7 @@ public class KnowledgeBaseSearchController : ControllerBase
             request = request with
             {
                 Caller = caller,
+                Experiment = RecallExperiment.Open(ControllerContext.HttpContext?.Request.Headers["X-Recall-Ticket"].ToString()),
                 AuthorizedSourceNames = allowedSources
             };
 

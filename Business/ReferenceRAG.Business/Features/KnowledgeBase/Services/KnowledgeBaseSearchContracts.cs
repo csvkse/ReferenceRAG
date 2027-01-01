@@ -150,6 +150,9 @@ public sealed record KnowledgeBaseSearchRequest(
     public SearchCaller? Caller { get; init; }
 
     [JsonIgnore]
+    public RecallExperiment? Experiment { get; init; }
+
+    [JsonIgnore]
     public IReadOnlyList<string>? AuthorizedSourceNames { get; init; }
 
     public static implicit operator KnowledgeBaseSearchRequest(CrossKnowledgeBaseSearchRequest old) => new(

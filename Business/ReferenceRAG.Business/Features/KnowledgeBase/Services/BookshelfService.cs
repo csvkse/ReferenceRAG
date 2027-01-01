@@ -6,6 +6,7 @@ using ReferenceRAG.Core.Features.DocumentExtraction.Domain;
 using ReferenceRAG.Core.Features.DocumentExtraction.Extractors;
 using ReferenceRAG.Core.Features.DocumentExtraction.Services;
 using ReferenceRAG.Core.Features.DocumentExtraction.Strategies;
+using ReferenceRAG.Infrastructure.Features.KnowledgeBase.Chunking;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
@@ -646,6 +647,12 @@ public sealed class BookshelfService : IBookshelfService
         // 在写锁外完成切片与噪音过滤
         var rawChunks = KnowledgeBaseSyncWorker.ChunkTextWithSpec(extractResult.ExtractedText, chunkSpec, _markdownChunker);
         var sanitized = rawChunks.Where(c => !NoiseChunkDetector.IsCorruptedOrPdfSyntaxNoise(c.Text)).ToList();
+        if (sanitized.Count > 0)
+        {
+            sanitized = DocumentContextEnrichmentPipeline.EnrichChunks(
+                sanitized,
+                new DocumentStructureInput(doc.SourceKey, extractResult.Title ?? doc.Title, extractResult.ExtractedText));
+        }
 
         var parseStatus = sanitized.Count == 0 && rawChunks.Count > 0 ? "QualityRejected" : "Success";
         var diagMsg = parseStatus == "QualityRejected" ? "切片未通过噪音质量门禁" : null;

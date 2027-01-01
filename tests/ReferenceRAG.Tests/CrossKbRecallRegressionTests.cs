@@ -123,8 +123,8 @@ public class CrossKbRecallRegressionTests
         var lex = fused.Single(f => f.ChunkId == "lex-0");
         var vec = fused.Single(f => f.ChunkId == "vec-0");
 
-        // (wBm25, wVector) = (0.25, 0.75)，按最大权重归一后仍保持 1:3 的贡献比例。
+        // (wBm25, wVector) = (0.42, 0.58)，归一后保持权重比并计入名次折扣。
         Assert.True(vec.Score > lex.Score);
-        Assert.Equal(3.0 * 61 / 62, vec.Score / lex.Score, 6);
+        Assert.Equal((0.58 / 0.42) * 61 / 62, vec.Score / lex.Score, 6);
     }
 }

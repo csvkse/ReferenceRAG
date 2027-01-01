@@ -25,4 +25,7 @@ public sealed class SearchTraceRingBufferOptions
 
     /// <summary>仅保留 Top-K 命中的 ID 与 ScoreTrace 摘要，严禁存储正文 Excerpt。</summary>
     public int MaxHitTracesPerRecord { get; set; } = 20;
+
+    /// <summary>是否启用慢查询/降级记录的本地 JSONL 滚动持久化（单元测试可关闭以隔离磁盘状态）。</summary>
+    public bool EnablePersistence { get; set; } = true;
 }

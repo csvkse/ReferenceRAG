@@ -10,13 +10,15 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
 {
     private readonly int _k;
     private readonly string? _query;
+    private readonly int _preserveChannelTopN;
 
     public ScoreKind ScoreKind => ScoreKind.RRF;
 
-    public RrfSearchFusionStrategy(int k = 60, string? query = null)
+    public RrfSearchFusionStrategy(int k = 60, string? query = null, int preserveChannelTopN = 0)
     {
         _k = k > 0 ? k : 60;
         _query = query;
+        _preserveChannelTopN = Math.Max(0, preserveChannelTopN);
     }
 
     public IReadOnlyList<RecallItem> Fuse(IReadOnlyList<RecallSnapshot> snapshots, int topK)
@@ -68,11 +70,39 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
             }
         }
 
-        return merged.Values
+        var ranked = merged.Values
             .OrderByDescending(v => v.TotalScore)
             .ThenByDescending(v => v.Item.Score)
             .ThenBy(v => v.Item.ChunkId)
-            .Take(topK)
+            .ToList();
+
+        var selected = ranked.Take(topK).ToList();
+
+        // 跨库单路高名次保底：当多库融合且开启保底（用于喂给 Rerank）时，
+        // 若某库单路 Top-N（如词法/向量前 2）因跨库稀释被挤出 topK，
+        // 仅替换尾部有限槽位（不超过 topK/5 且最多 6 个），确保重排器有机会评估。
+        if (_preserveChannelTopN > 0 && snapshots.Count > 1 && ranked.Count > topK)
+        {
+            var maxPreserve = Math.Min(6, Math.Max(1, topK / 5));
+            var rescued = ranked
+                .Skip(topK)
+                .Where(v => IsSingleChannelLeader(v.Item.ScoreTrace, _preserveChannelTopN))
+                .OrderBy(v => BestSingleChannelRank(v.Item.ScoreTrace))
+                .ThenByDescending(v => v.TotalScore)
+                .Take(maxPreserve)
+                .ToList();
+
+            if (rescued.Count > 0 && selected.Count > rescued.Count)
+            {
+                var replaceStart = selected.Count - rescued.Count;
+                for (int i = 0; i < rescued.Count; i++)
+                {
+                    selected[replaceStart + i] = rescued[i];
+                }
+            }
+        }
+
+        return selected
             .Select(v => v.Item with
             {
                 Score = v.TotalScore,
@@ -84,6 +114,18 @@ public sealed class RrfSearchFusionStrategy : ISearchFusionStrategy
                 KnowledgeBaseId = v.Item.KnowledgeBaseId ?? v.KbId
             })
             .ToList();
+    }
+
+    private static bool IsSingleChannelLeader(ScoreTrace? trace, int topN) =>
+        trace != null && (
+            (trace.LexicalRank is > 0 && trace.LexicalRank <= topN) ||
+            (trace.VectorRank is > 0 && trace.VectorRank <= topN));
+
+    private static int BestSingleChannelRank(ScoreTrace? trace)
+    {
+        var lex = trace?.LexicalRank is > 0 ? trace.LexicalRank.Value : int.MaxValue;
+        var vec = trace?.VectorRank is > 0 ? trace.VectorRank.Value : int.MaxValue;
+        return Math.Min(lex, vec);
     }
 
     private static double ItemRawWeight(RecallItem item, double wBm25, double wVector) =>

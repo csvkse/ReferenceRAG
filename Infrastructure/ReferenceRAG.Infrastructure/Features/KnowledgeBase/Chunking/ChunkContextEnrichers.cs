@@ -1,3 +1,4 @@
+using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
@@ -335,4 +336,30 @@ public static class DocumentContextEnrichmentPipeline
 
     public static string ComposeIndexText(string? contextPrefix, string rawText)
         => string.IsNullOrWhiteSpace(contextPrefix) ? rawText : $"{contextPrefix}\n{rawText}";
+
+    /// <summary>
+    /// 零成本结构化上下文增强：为切片的 EmbeddingText 注入书名/卷/章/标题路径前缀，
+    /// 保持原始 Text 不变，避免破坏原文展示与精确原文匹配。
+    /// </summary>
+    public static List<ChunkData> EnrichChunks(IReadOnlyList<ChunkData> chunks, DocumentStructureInput input)
+    {
+        if (chunks == null || chunks.Count == 0) return new List<ChunkData>();
+        var map = Analyze(input);
+        var result = new List<ChunkData>(chunks.Count);
+        for (int i = 0; i < chunks.Count; i++)
+        {
+            var c = chunks[i];
+            var prefix = BuildPrefix(map, c.StartLine, c.HeadingPath, c.Text);
+            var baseEmbed = c.EmbeddingText ?? c.Text;
+            if (!string.IsNullOrWhiteSpace(prefix) && !baseEmbed.StartsWith(prefix, StringComparison.Ordinal))
+            {
+                result.Add(c with { EmbeddingText = ComposeIndexText(prefix, baseEmbed) });
+            }
+            else
+            {
+                result.Add(c);
+            }
+        }
+        return result;
+    }
 }

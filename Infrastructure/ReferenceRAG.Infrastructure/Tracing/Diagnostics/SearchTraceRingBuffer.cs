@@ -55,8 +55,11 @@ public sealed class SearchTraceRingBuffer : ISearchTraceRingBuffer
         var cap = NormalizePowerOfTwo(Math.Clamp(Options.Capacity, 64, 4096));
         _slots = new SearchTraceRecord?[cap];
         _mask = cap - 1;
-        _persistPath = ResolvePersistPath();
-        TryLoadPersistedTraces();
+        if (Options.EnablePersistence)
+        {
+            _persistPath = ResolvePersistPath();
+            TryLoadPersistedTraces();
+        }
     }
 
     /// <summary>

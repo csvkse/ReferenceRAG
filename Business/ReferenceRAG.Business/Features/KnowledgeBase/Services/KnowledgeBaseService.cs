@@ -3,6 +3,7 @@ using ReferenceRAG.Core.Interfaces;
 using Microsoft.Extensions.Logging;
 using ReferenceRAG.Business.Features.Indexing.Contracts;
 using ReferenceRAG.Core.Features.KnowledgeBase.Connectors;
+using ReferenceRAG.Infrastructure.Features.KnowledgeBase.Chunking;
 using ReferenceRAG.Core.Features.KnowledgeBase.Domain;
 using ReferenceRAG.Core.Features.KnowledgeBase.Jobs;
 using ReferenceRAG.Core.Features.KnowledgeBase.Storage;
@@ -1402,6 +1403,14 @@ public sealed class KnowledgeBaseService : IKnowledgeBaseService
         List<float[]>? vectors = null;
         string embeddingStatus = isPureLexical || !enableEmbedding ? "NotRequired" : "Pending";
         string? embeddingWarning = null;
+        // 零成本入库侧结构上下文增强（书名/卷/章/标题路径写入 EmbeddingText，原文 Text 保持不变）
+        if (sanitizedChunks.Count > 0)
+        {
+            sanitizedChunks = DocumentContextEnrichmentPipeline.EnrichChunks(
+                sanitizedChunks,
+                new DocumentStructureInput(doc.SourceKey, doc.Title, textContent));
+        }
+
         int embeddedCount = 0;
         if (enableEmbedding && !isPureLexical && (_adapterResolver != null || _modelRouter != null) && sanitizedChunks.Count > 0)
         {
